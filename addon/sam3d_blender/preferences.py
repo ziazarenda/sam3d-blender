@@ -53,7 +53,9 @@ class SAM3D_AP_preferences(bpy.types.AddonPreferences):
     )
 
     def draw(self, context):
-        layout = self.layout
+        self.draw_into(self.layout, context)
+
+    def draw_into(self, layout, context):
         layout.prop(self, "repo_root")
         layout.prop(self, "executable")
         if self.executable == "custom":

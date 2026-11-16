@@ -17,7 +17,9 @@ class SAM3D_PT_panel(bpy.types.Panel):
     bl_category = "SAM3D"
 
     def draw(self, context):
-        layout = self.layout
+        self.draw_into(self.layout, context)
+
+    def draw_into(self, layout, context):
         settings = context.scene.sam3d_pose
 
         column = layout.column(align=True)
@@ -74,7 +76,9 @@ class SAM3D_PT_face_panel(bpy.types.Panel):
     bl_category = "SAM3D"
 
     def draw(self, context):
-        layout = self.layout
+        self.draw_into(self.layout, context)
+
+    def draw_into(self, layout, context):
         settings = context.scene.sam3d_pose
 
         column = layout.column(align=True)
@@ -89,7 +93,7 @@ class SAM3D_PT_face_panel(bpy.types.Panel):
         mapping.label(text="Shape keys")
         mapping.prop(settings, "custom_face_map")
 
-        layout.operator("sam3d.estimate_face", icon="FACE")
+        layout.operator("sam3d.estimate_face", icon="FACE_MAPS")
 
         if settings.last_face_result:
             layout.label(text=settings.last_face_result, icon="CHECKMARK")

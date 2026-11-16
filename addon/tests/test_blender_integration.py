@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import sys
 
 import bpy
@@ -158,6 +159,131 @@ def test_face_application(face_path: str) -> None:
     bpy.data.objects.remove(mesh, do_unlink=True)
 
 
+def _valid_icons() -> set:
+    parameter = bpy.types.UILayout.bl_rna.functions["operator"].parameters["icon"]
+    return {item.identifier for item in parameter.enum_items}
+
+
+class _MockLayout:
+    """A stand-in for bpy.types.UILayout that validates every call.
+
+    Blender only rejects bad keyword arguments when a panel is drawn, so the
+    panel is drawn against this mock to catch them in a headless run.
+    """
+
+    def __init__(self, icons: set):
+        self.icons = icons
+        self.operators = []
+        self.properties = []
+
+    def _icon(self, icon):
+        if icon is not None:
+            check(icon in self.icons, f"unknown UI icon {icon!r}")
+
+    def label(self, text="", icon="NONE", **kwargs):
+        self._icon(icon)
+
+    def prop(self, data, prop, **kwargs):
+        self._icon(kwargs.get("icon"))
+        self.properties.append(prop)
+
+    def operator(self, idname, **kwargs):
+        self._icon(kwargs.get("icon"))
+        self.operators.append(idname)
+        check(
+            hasattr(bpy.ops, idname.split(".")[0]),
+            f"the panel calls the unknown operator {idname!r}",
+        )
+
+    def row(self, **kwargs):
+        return self
+
+    def column(self, **kwargs):
+        return self
+
+    def column_flow(self, **kwargs):
+        return self
+
+    def box(self, **kwargs):
+        return self
+
+    def split(self, **kwargs):
+        return self
+
+    def separator(self, **kwargs):
+        pass
+
+    def menu(self, **kwargs):
+        return self
+
+    def use_property_split(self, *args, **kwargs):
+        pass
+
+    def template_list(self, *args, **kwargs):
+        pass
+
+
+def test_panel_draw() -> None:
+    """Both panels must be able to draw without an invalid argument."""
+    icons = _valid_icons()
+
+    scene = bpy.context.scene
+    settings = scene.sam3d_pose
+    settings.image_path = ""
+    settings.last_result = "ok"
+    settings.last_face_result = "ok"
+
+    for panel_class in (sam3d_blender.panels.SAM3D_PT_panel, sam3d_blender.panels.SAM3D_PT_face_panel):
+        layout = _MockLayout(icons)
+        # Blender panel types cannot be instantiated, but draw_into() is a
+        # plain method that does not touch self.
+        panel_class.draw_into(None, layout, bpy.context)
+        check(len(layout.operators) > 0, f"{panel_class.__name__} draws no operator")
+        for operator in layout.operators:
+            check(
+                operator.startswith("sam3d."),
+                f"{panel_class.__name__} calls the foreign operator {operator!r}",
+            )
+
+    # The preferences page must draw as well.
+    class _FakePreferences:
+        repo_root = ""
+        executable = "cuda"
+        custom_executable = ""
+        provider = "cuda"
+        verify_hashes = True
+        timeout = 180
+        extra_args = ""
+
+    preferences = sam3d_blender.preferences.SAM3D_AP_preferences
+    layout = _MockLayout(icons)
+    preferences.draw_into(_FakePreferences(), layout, bpy.context)
+    check(len(layout.properties) > 0, "the preferences page draws no property")
+
+
+def test_icons() -> None:
+    """Every icon used by the panels must exist in this Blender version."""
+    function = bpy.types.UILayout.bl_rna.functions["operator"]
+    parameter = function.parameters["icon"]
+    valid = {item.identifier for item in parameter.enum_items}
+    check("FACE" not in valid, "the icon FACE unexpectedly exists; FACE_MAPS is the safe choice")
+
+    package = REPO / "addon" / "sam3d_blender"
+    pattern = re.compile(r'icon\s*=\s*"([^"]+)"')
+    for path in sorted(package.glob("*.py")):
+        for icon in pattern.findall(path.read_text(encoding="utf-8")):
+            check(icon in valid, f"{path.name} uses the unknown icon {icon!r}")
+
+
+def test_operators_registered() -> None:
+    """Every operator the panels call must exist."""
+    for name in ("estimate_pose", "estimate_face", "reset_pose"):
+        check(
+            hasattr(bpy.types, f"SAM3D_OT_{name}"),
+            f"the operator {name} is missing",
+        )
+
+
 def main() -> int:
     args = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
     assets = pathlib.Path(__file__).resolve().parent / "assets"
@@ -166,9 +292,20 @@ def main() -> int:
         # SAM 3D Body model bundle.
         args = [str(assets / "pose_fixture.json"), str(assets / "face_fixture.json")]
 
-    # The extension must import cleanly inside Blender.
+    # The extension must import and register cleanly inside Blender.
     check(hasattr(sam3d_blender, "register"), "the extension does not expose register()")
 
+    registered = False
+    try:
+        sam3d_blender.register()
+        registered = True
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"register() failed: {exc}")
+
+    test_icons()
+    if registered:
+        test_operators_registered()
+        test_panel_draw()
     test_pose_application(args[0])
     test_face_application(args[1])
 
@@ -177,6 +314,9 @@ def main() -> int:
             print("FAIL:", message)
         print(f"{len(FAILURES)} check(s) failed")
         return 1
+
+    if registered:
+        sam3d_blender.unregister()
 
     print("Blender integration test passed")
     return 0
