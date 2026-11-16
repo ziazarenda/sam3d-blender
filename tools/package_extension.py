@@ -17,14 +17,21 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 import re
+import shutil
 import sys
+import tempfile
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "addon" / "sam3d_blender"
 MANIFEST = PACKAGE / "blender_manifest.toml"
+
+# Written next to the package so the installed extension knows where the
+# engine checkout, the models and the built binary live.
+CONFIG_NAME = "sam3d_blender.json"
 
 
 def manifest_version() -> str:
@@ -62,11 +69,27 @@ def main() -> int:
     if not files:
         raise SystemExit(f"No files found in {PACKAGE}")
 
-    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
+    # Stage the package so the generated configuration does not end up in the
+    # source tree.
+    with tempfile.TemporaryDirectory(prefix="sam3d_extension_") as staging:
+        staged = pathlib.Path(staging) / PACKAGE.name
+        staged.mkdir(parents=True)
         for path in files:
-            bundle.write(path, path.relative_to(PACKAGE.parent))
+            target = staged / path.relative_to(PACKAGE)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
 
-    print(f"Wrote {archive} ({archive.stat().st_size / 1024:.1f} KiB, {len(files)} files)")
+        (staged / CONFIG_NAME).write_text(
+            json.dumps({"repo_root": str(ROOT)}, indent=2) + "\n", encoding="utf-8"
+        )
+
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
+            for path in sorted(staged.rglob("*")):
+                if path.is_file():
+                    bundle.write(path, path.relative_to(staged.parent))
+
+    print(f"Wrote {archive} ({archive.stat().st_size / 1024:.1f} KiB)")
+    print(f"Baked repository root: {ROOT}")
     print("Install it in Blender with Edit > Preferences > Add-ons > Install from Disk")
     return 0
 

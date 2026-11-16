@@ -65,8 +65,26 @@ Install the zip through **Edit > Preferences > Add-ons > Install from Disk**,
 then open the sidebar in the 3D viewport (**N** panel → **SAM3D** tab).
 
 The extension never loads ONNX Runtime into Blender: it runs `sam3d-cli` in a
-subprocess and applies the JSON result.  Set the repository root and the
-binary in the extension preferences.
+subprocess and applies the JSON result.
+
+### Setup
+
+Everything the extension needs lives in the `sam3d-blender` checkout: the
+built `sam3d-cli` binary and the `models/` directory.  The packaged zip bakes
+the path of the checkout it was built from into
+`sam3d_blender/sam3d_blender.json`, so the extension finds it on its own.
+Open the extension preferences to confirm:
+
+* **Edit > Preferences > Add-ons > SAM 3D Blender**
+
+The page shows a live status for the binary, the body bundle and the face
+models, and lists what is still missing.  **Auto-detect** searches the usual
+places for the checkout if the baked path is wrong, and the repository root
+can always be set by hand.
+
+The viewport panel repeats the same status: when something is missing it
+shows a **Setup required** box with a **Setup** button instead of failing
+silently when you press *Estimate pose*.
 
 | Panel | What it does |
 |---|---|

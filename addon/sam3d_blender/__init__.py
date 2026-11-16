@@ -31,6 +31,8 @@ from . import cli, face_applier, operators, panels, pose_applier, preferences, p
 _CLASSES = (
     preferences.SAM3D_AP_preferences,
     props.SAM3D_PG_settings,
+    operators.SAM3D_OT_detect_repo,
+    operators.SAM3D_OT_open_preferences,
     operators.SAM3D_OT_estimate_pose,
     operators.SAM3D_OT_estimate_face,
     operators.SAM3D_OT_reset_pose,
