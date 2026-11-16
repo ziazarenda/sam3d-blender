@@ -196,4 +196,35 @@ if(BUILD_TESTING)
     set_tests_properties(cli_verify PROPERTIES SKIP_RETURN_CODE 77)
 
     add_test(NAME cli_usage COMMAND sam3d-cli --help)
+
+    # The Blender extension logic that does not need bpy (rig presets, the
+    # blendshape alias table) is covered by a plain Python test.
+    add_test(
+        NAME extension_logic
+        COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/addon/tests/test_extension_logic.py
+    )
+
+    # The Blender integration test needs a Blender binary; it is skipped when
+    # none is installed.  The usual system paths are searched explicitly
+    # because the sandboxed CMake configuration hides them.
+    set(_blender_hints)
+    if(DEFINED ENV{BLENDER_EXECUTABLE})
+        list(APPEND _blender_hints "$ENV{BLENDER_EXECUTABLE}")
+    endif()
+    find_program(
+        BLENDER_EXECUTABLE
+        NAMES blender
+        PATHS /usr/bin /usr/local/bin /snap/bin /opt/blender
+        HINTS ${_blender_hints}
+    )
+    if(BLENDER_EXECUTABLE)
+        add_test(
+            NAME blender_integration
+            COMMAND ${BLENDER_EXECUTABLE} --background --factory-startup
+                --python ${CMAKE_CURRENT_SOURCE_DIR}/addon/tests/test_blender_integration.py
+        )
+        set_tests_properties(blender_integration PROPERTIES
+            PASS_REGULAR_EXPRESSION "Blender integration test passed"
+        )
+    endif()
 endif()

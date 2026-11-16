@@ -1,0 +1,23 @@
+schema_version = "1.0.0"
+
+id = "sam3d_blender"
+version = "0.1.0"
+name = "SAM 3D Blender"
+tagline = "Body and face capture from a reference image"
+maintainer = "Daniel Adrian <truedaniyyel@gmail.com>"
+type = "add-on"
+
+website = "https://github.com/truedaniyyel/sam3d-blender"
+
+tags = ["Object", "Pose", "Animation"]
+
+blender_version_min = "4.2.0"
+
+license = ["SPDX:GPL-3.0-or-later"]
+
+# The extension is pure Python: it drives the sam3d-cli binary, which runs in
+# its own process so that ONNX Runtime, CUDA and the model weights never
+# touch Blender's interpreter.
+
+[permissions]
+files = "Import and export the pose JSON produced by sam3d-cli"
