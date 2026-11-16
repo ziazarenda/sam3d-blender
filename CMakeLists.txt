@@ -55,6 +55,7 @@ add_library(sam3d_core STATIC
     engine/src/face/face_detector.cpp
     engine/src/face/face_landmarker.cpp
     engine/src/face/face_pipeline.cpp
+    engine/src/retargeting/makehuman/default_rig_retargeter.cpp
 )
 target_include_directories(sam3d_core PUBLIC engine/src)
 target_include_directories(sam3d_core SYSTEM PRIVATE third_party/stb)
@@ -68,6 +69,8 @@ target_link_libraries(sam3d_core PUBLIC
 
 add_executable(sam3d-cli
     engine/src/app/main.cpp
+    engine/src/app/cli_options.cpp
+    engine/src/app/commands.cpp
 )
 target_compile_features(sam3d-cli PRIVATE cxx_std_20)
 set_target_properties(sam3d-cli PROPERTIES CXX_EXTENSIONS OFF)
@@ -154,6 +157,14 @@ if(BUILD_TESTING)
         PASS_REGULAR_EXPRESSION "\"mouthSmileLeft\""
     )
 
+    add_executable(makehuman_retarget_test engine/tests/retargeting/makehuman_retarget_test.cpp)
+    target_link_libraries(makehuman_retarget_test PRIVATE sam3d_core)
+    add_test(
+        NAME makehuman_retarget
+        COMMAND makehuman_retarget_test
+            ${CMAKE_CURRENT_SOURCE_DIR}/models/sam3d-body-vith/metadata/manifest.json
+    )
+
     add_test(
         NAME cli_face_out
         COMMAND sam3d-cli --face
@@ -161,4 +172,28 @@ if(BUILD_TESTING)
             --face-models ${CMAKE_CURRENT_SOURCE_DIR}/models/face-landmarker
             --out ${CMAKE_CURRENT_BINARY_DIR}/cli_face_output.json
     )
+
+    # The SAM 3D Body bundle is a large optional download; the CLI reports
+    # "missing bundle" with exit code 77 so that ctest can skip the test.
+    add_test(
+        NAME cli_infer
+        COMMAND sam3d-cli --infer
+            ${CMAKE_CURRENT_SOURCE_DIR}/models/sam3d-body-vith/weights
+            ${CMAKE_CURRENT_SOURCE_DIR}/models/sam3d-body-vith/metadata/manifest.json
+            ${CMAKE_CURRENT_SOURCE_DIR}/engine/tests/assets/portrait.jpg
+            --face
+            --face-models ${CMAKE_CURRENT_SOURCE_DIR}/models/face-landmarker
+            --out ${CMAKE_CURRENT_BINARY_DIR}/cli_infer_output.json
+    )
+    set_tests_properties(cli_infer PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_test(
+        NAME cli_verify
+        COMMAND sam3d-cli --verify
+            ${CMAKE_CURRENT_SOURCE_DIR}/models/sam3d-body-vith/weights
+            ${CMAKE_CURRENT_SOURCE_DIR}/models/sam3d-body-vith/metadata/manifest.json
+    )
+    set_tests_properties(cli_verify PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_test(NAME cli_usage COMMAND sam3d-cli --help)
 endif()

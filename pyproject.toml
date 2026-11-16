@@ -38,6 +38,9 @@ verify-body = "./build/sam3d-cli --verify models/sam3d-body-vith/weights models/
 verify-full = "./build/sam3d-cli --verify models/sam3d-body-vith/weights models/sam3d-body-vith/metadata/manifest.json --full"
 face = "./build/sam3d-cli --face"
 face-cuda = "./build-cuda/sam3d-cli --face --provider cuda"
+infer = "./build/sam3d-cli --infer models/sam3d-body-vith/weights models/sam3d-body-vith/metadata/manifest.json"
+infer-cuda = "./build-cuda/sam3d-cli --infer models/sam3d-body-vith/weights models/sam3d-body-vith/metadata/manifest.json"
+providers = "./build/sam3d-cli --providers"
 
 [tool.pixi.feature.cpu]
 platforms = ["linux-64", "linux-aarch64", "osx-arm64", "win-64"]

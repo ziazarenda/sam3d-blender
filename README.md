@@ -37,6 +37,24 @@ pixi run face <image> --out result.json     # write the JSON payload to a file
 The JSON payload contains the detection box, the 478 landmarks in image pixel
 coordinates and the 52 ARKit blendshape coefficients.
 
+### Body inference
+
+```fish
+pixi run infer <image>                      # SAM 3D Body on a still image
+pixi run infer <image> --detect             # run the YOLOX person detector first
+pixi run infer <image> --hands              # enable the hand branch
+pixi run infer <image> --face               # also run the face pipeline
+pixi run infer <image> --makehuman-out mh.json   # MakeHuman / MPFB2 bone poses
+pixi run infer <image> --mhr-obj scene.obj        # export the MHR mesh
+pixi run infer <image> --profile            # print timings
+```
+
+`pixi run verify` checks the SHA-256 integrity of the downloaded model bundle
+and `pixi run providers` lists the available ONNX Runtime execution providers.
+
+Run `sam3d-cli --help` for the full option list.
+
+
 ## Model download
 
 ```fish
