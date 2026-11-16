@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-import os
-
 import bpy
 
-from . import cli, face_applier
+from . import cli, face_applier, operators
+
+
+def _preferences(context):
+    """The extension preferences, or None when they cannot be reached."""
+    return operators._preferences(context)
 
 
 class SAM3D_PT_panel(bpy.types.Panel):
@@ -50,16 +53,21 @@ class SAM3D_PT_panel(bpy.types.Panel):
             detection.prop(settings, "det_nms")
             detection.prop(settings, "max_people")
 
-        prefs = None
-        entry = context.preferences.addons.get(__name__.rsplit(".", 1)[0])
-        if entry:
-            prefs = entry.preferences
-
-        if prefs is not None:
-            binary = cli.find_executable(prefs, cli.repo_root(prefs))
-            if not os.path.isfile(binary):
-                layout.label(text="Binary not found", icon="ERROR")
-                layout.label(text=binary)
+        # Setup: show what is missing instead of failing silently later on.
+        prefs = _preferences(context)
+        if prefs is None:
+            setup = layout.box()
+            setup.label(text="Extension is not configured", icon="ERROR")
+            setup.operator("sam3d.open_preferences", icon="PREFERENCES")
+        else:
+            problems = cli.setup_problems(prefs)
+            if problems:
+                setup = layout.box()
+                setup.label(text="Setup required", icon="ERROR")
+                for problem in problems:
+                    setup.label(text=problem)
+                setup.operator("sam3d.open_preferences", icon="PREFERENCES")
+                setup.operator("sam3d.detect_repo", icon="FILE_REFRESH")
 
         layout.operator("sam3d.estimate_pose", icon="ARMATURE_DATA")
         layout.operator("sam3d.reset_pose", icon="LOOP_BACK")
@@ -92,6 +100,16 @@ class SAM3D_PT_face_panel(bpy.types.Panel):
         mapping = layout.box()
         mapping.label(text="Shape keys")
         mapping.prop(settings, "custom_face_map")
+
+        prefs = _preferences(context)
+        if prefs is None:
+            setup = layout.box()
+            setup.label(text="Extension is not configured", icon="ERROR")
+            setup.operator("sam3d.open_preferences", icon="PREFERENCES")
+        elif not cli.describe_setup(prefs)["face_models_ok"]:
+            setup = layout.box()
+            setup.label(text="Face models are missing", icon="ERROR")
+            setup.operator("sam3d.open_preferences", icon="PREFERENCES")
 
         layout.operator("sam3d.estimate_face", icon="FACE_MAPS")
 

@@ -11,12 +11,20 @@ from . import cli
 
 
 class SAM3D_AP_preferences(bpy.types.AddonPreferences):
-    bl_idname = __name__
+    # Must be the *package* name, not this module's name: Blender keys the
+    # add-on entry by the package ("sam3d_blender" when loaded from the
+    # source tree, "bl_ext.<repo>.sam3d_blender" when installed as an
+    # extension).  Using __name__ here silently leaves entry.preferences
+    # unset, which made every operator report "open the preferences first".
+    bl_idname = __package__
 
     repo_root: StringProperty(
         name="Repository root",
         subtype="DIR_PATH",
-        description="The sam3d-blender checkout that holds the models and the built binary",
+        description=(
+            "The sam3d-blender folder that holds the models/ directory and the "
+            "built sam3d-cli binary.  Use Auto-detect if you are not sure."
+        ),
     )
     executable: EnumProperty(
         name="Binary",
@@ -28,9 +36,14 @@ class SAM3D_AP_preferences(bpy.types.AddonPreferences):
         ),
         default="cuda",
     )
-    custom_executable: StringProperty(name="Custom binary", subtype="FILE_PATH")
+    custom_executable: StringProperty(
+        name="Custom binary",
+        subtype="FILE_PATH",
+        description="Path to sam3d-cli when the Binary setting is Custom",
+    )
     provider: EnumProperty(
         name="Execution provider",
+        description="Which ONNX Runtime execution provider to use",
         items=(
             ("cuda", "CUDA", "NVIDIA GPU"),
             ("cpu", "CPU", "Always available"),
@@ -45,7 +58,13 @@ class SAM3D_AP_preferences(bpy.types.AddonPreferences):
         description="Hashes the whole model bundle each time. Costs about a second; disable while iterating.",
         default=True,
     )
-    timeout: IntProperty(name="Timeout (seconds)", default=180, min=10, max=3600)
+    timeout: IntProperty(
+        name="Timeout (seconds)",
+        description="How long a single inference may take",
+        default=180,
+        min=10,
+        max=3600,
+    )
     extra_args: StringProperty(
         name="Extra CLI arguments",
         description="Appended to every sam3d-cli invocation",
@@ -56,18 +75,47 @@ class SAM3D_AP_preferences(bpy.types.AddonPreferences):
         self.draw_into(self.layout, context)
 
     def draw_into(self, layout, context):
-        layout.prop(self, "repo_root")
-        layout.prop(self, "executable")
-        if self.executable == "custom":
-            layout.prop(self, "custom_executable")
-        layout.prop(self, "provider")
-        layout.prop(self, "verify_hashes")
-        layout.prop(self, "timeout")
-        layout.prop(self, "extra_args")
+        layout.label(text="SAM 3D needs the engine checkout and the models.", icon="INFO")
+        layout.label(
+            text="Point the repository root at the sam3d-blender folder, then press Auto-detect."
+        )
 
-        binary = cli.find_executable(self, cli.repo_root(self))
-        if os.path.isfile(binary):
-            layout.label(text="Binary: " + binary, icon="CHECKMARK")
-        else:
-            layout.label(text="Binary not found", icon="ERROR")
-            layout.label(text=binary)
+        box = layout.box()
+        box.prop(self, "repo_root")
+        row = box.row()
+        row.operator("sam3d.detect_repo", icon="FILE_REFRESH")
+
+        status = cli.describe_setup(self)
+        problems = cli.setup_problems(self)
+
+        layout.box().label(text="Status")
+        checks = layout.box()
+        checks.label(
+            text=("Binary: " + status["binary"]) if status["binary_ok"]
+            else ("Binary missing: " + status["binary"]),
+            icon="CHECKMARK" if status["binary_ok"] else "ERROR",
+        )
+        checks.label(
+            text=("Body models: " + status["bundle"]) if status["bundle_ok"]
+            else ("Body models missing: " + status["bundle"]),
+            icon="CHECKMARK" if status["bundle_ok"] else "ERROR",
+        )
+        checks.label(
+            text=("Face models: " + status["face_models"]) if status["face_models_ok"]
+            else ("Face models missing: " + status["face_models"]),
+            icon="CHECKMARK" if status["face_models_ok"] else "ERROR",
+        )
+
+        for problem in problems:
+            box = layout.box()
+            box.label(text=problem, icon="ERROR")
+
+        options = layout.box()
+        options.label(text="Options")
+        options.prop(self, "executable")
+        if self.executable == "custom":
+            options.prop(self, "custom_executable")
+        options.prop(self, "provider")
+        options.prop(self, "verify_hashes")
+        options.prop(self, "timeout")
+        options.prop(self, "extra_args")

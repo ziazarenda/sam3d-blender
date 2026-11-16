@@ -277,11 +277,68 @@ def test_icons() -> None:
 
 def test_operators_registered() -> None:
     """Every operator the panels call must exist."""
-    for name in ("estimate_pose", "estimate_face", "reset_pose"):
+    for name in ("estimate_pose", "estimate_face", "reset_pose", "detect_repo", "open_preferences"):
         check(
             hasattr(bpy.types, f"SAM3D_OT_{name}"),
             f"the operator {name} is missing",
         )
+
+
+def test_preferences_reachable() -> None:
+    """Blender must hand the operators the extension preferences.
+
+    This is the regression test for the ``bl_idname = __name__`` bug: with the
+    wrong id Blender never binds the AddonPreferences to the add-on entry, so
+    ``entry.preferences`` stays None and every operator refuses to run.
+    """
+    from sam3d_blender import operators
+
+    entry = bpy.context.preferences.addons.get("sam3d_blender")
+    check(entry is not None, "the add-on entry was not created")
+    if entry is None:
+        return
+
+    check(
+        entry.preferences is not None,
+        "the add-on entry has no preferences; bl_idname does not match the package",
+    )
+    check(
+        sam3d_blender.preferences.SAM3D_AP_preferences.bl_idname
+        == sam3d_blender.__package__,
+        "bl_idname must be the package name",
+    )
+
+    prefs = operators._preferences(bpy.context)
+    check(prefs is not None, "_preferences() cannot find the extension preferences")
+    if prefs is None:
+        return
+
+    # The preferences must carry a usable setup description.
+    status = sam3d_blender.cli.describe_setup(prefs)
+    check(bool(status["root"]), "the setup status has no repository root")
+    check(
+        isinstance(sam3d_blender.cli.setup_problems(prefs), list),
+        "setup_problems() does not return a list",
+    )
+
+
+def test_detect_repo_operator() -> None:
+    """The auto-detect operator must find this checkout."""
+    from sam3d_blender import operators
+
+    prefs = operators._preferences(bpy.context)
+    if prefs is None:
+        check(False, "no preferences to run the auto-detect operator with")
+        return
+
+    before = prefs.repo_root
+    result = bpy.ops.sam3d.detect_repo()
+    check("FINISHED" in result, f"detect_repo returned {result}")
+    check(
+        sam3d_blender.cli.looks_like_repo(prefs.repo_root),
+        f"detect_repo set an invalid repository root: {prefs.repo_root!r}",
+    )
+    prefs.repo_root = before
 
 
 def main() -> int:
@@ -297,14 +354,27 @@ def main() -> int:
 
     registered = False
     try:
-        sam3d_blender.register()
+        # Enable it the way Blender does, so that the add-on entry and the
+        # preferences object are created exactly like in a real install.
+        import addon_utils
+
+        addon_utils.enable("sam3d_blender", default_set=True, persistent=False)
         registered = True
     except Exception as exc:  # noqa: BLE001
-        check(False, f"register() failed: {exc}")
+        check(False, f"enabling the extension failed: {exc}")
+
+    if not registered:
+        try:
+            sam3d_blender.register()
+            registered = True
+        except Exception as exc:  # noqa: BLE001
+            check(False, f"register() failed: {exc}")
 
     test_icons()
     if registered:
         test_operators_registered()
+        test_preferences_reachable()
+        test_detect_repo_operator()
         test_panel_draw()
     test_pose_application(args[0])
     test_face_application(args[1])
@@ -316,7 +386,12 @@ def main() -> int:
         return 1
 
     if registered:
-        sam3d_blender.unregister()
+        try:
+            import addon_utils
+
+            addon_utils.disable("sam3d_blender", default_set=True)
+        except Exception:  # noqa: BLE001
+            sam3d_blender.unregister()
 
     print("Blender integration test passed")
     return 0

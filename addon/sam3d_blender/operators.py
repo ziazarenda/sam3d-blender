@@ -8,12 +8,39 @@ import tempfile
 
 import bpy
 
-from . import cli, face_applier, pose_applier, rigs
+from . import cli, face_applier, pose_applier, preferences as preferences_module, rigs
 
 
 def _preferences(context):
-    entry = context.preferences.addons.get(__name__.rsplit(".", 1)[0])
-    return entry.preferences if entry else None
+    """Returns the extension preferences, or None when they are missing.
+
+    Blender keys the add-on entry by the package name, which differs between
+    a source checkout ("sam3d_blender") and an installed extension
+    ("bl_ext.<repo>.sam3d_blender").  __package__ is correct in both cases.
+    """
+    entry = context.preferences.addons.get(__package__)
+    if entry is not None and entry.preferences is not None:
+        return entry.preferences
+
+    # Fall back to any add-on entry whose preferences are ours.  This covers
+    # the case where the extension was loaded under a different module name.
+    for candidate in context.preferences.addons:
+        preferences = getattr(candidate, "preferences", None)
+        if preferences is not None and isinstance(
+            preferences, preferences_module.SAM3D_AP_preferences
+        ):
+            return preferences
+
+    return None
+
+
+def _open_preferences(context):
+    """Opens the extension preferences page."""
+    try:
+        bpy.ops.preferences.addon_show(module=__package__)
+        return True
+    except (RuntimeError, TypeError):
+        return False
 
 
 def _model_paths(root: str):
@@ -34,6 +61,47 @@ def _select_only(context, obj):
         context.view_layer.objects.active = obj
 
 
+class SAM3D_OT_detect_repo(bpy.types.Operator):
+    bl_idname = "sam3d.detect_repo"
+    bl_label = "Auto-detect repository"
+    bl_description = (
+        "Search the usual places for the sam3d-blender checkout that holds the "
+        "models and the built sam3d-cli binary"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        prefs = _preferences(context)
+        if prefs is None:
+            self.report({"ERROR"}, "The extension preferences are not available")
+            return {"CANCELLED"}
+
+        root = cli.detect_root()
+        if not root:
+            self.report(
+                {"ERROR"},
+                "No sam3d-blender checkout found; set the repository root by hand",
+            )
+            return {"CANCELLED"}
+
+        prefs.repo_root = root
+        self.report({"INFO"}, "Repository root set to " + root)
+        return {"FINISHED"}
+
+
+class SAM3D_OT_open_preferences(bpy.types.Operator):
+    bl_idname = "sam3d.open_preferences"
+    bl_label = "Setup"
+    bl_description = "Open the SAM 3D extension preferences"
+    bl_options = {"REGISTER"}
+
+    def execute(self, context):
+        if not _open_preferences(context):
+            self.report({"ERROR"}, "Cannot open the preferences page")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
 class SAM3D_OT_estimate_pose(bpy.types.Operator):
     bl_idname = "sam3d.estimate_pose"
     bl_label = "Estimate pose from image"
@@ -50,7 +118,11 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
         settings = context.scene.sam3d_pose
         prefs = _preferences(context)
         if prefs is None:
-            self.report({"ERROR"}, "Open the extension preferences first")
+            self.report(
+                {"ERROR"},
+                "The extension preferences are not available; reopen the "
+                "extension in Preferences > Add-ons",
+            )
             return {"CANCELLED"}
 
         image = bpy.path.abspath(settings.image_path or "")
@@ -98,12 +170,14 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
             bbox = tuple(float(v) for v in box)
 
         work_dir = tempfile.mkdtemp(prefix="sam3d_pose_")
-        out_json = os.path.join(work_dir, "pose.json")
+        out_json = os.path.join(work_dir, "output.json")
+        pose_json = os.path.join(work_dir, "pose.json")
 
         try:
-            data = runner.infer(
+            result = runner.infer(
                 image=image,
                 output_path=out_json,
+                pose_path=pose_json,
                 bundle=bundle,
                 manifest=manifest,
                 detector_manifest=detector if bbox is None else "",
@@ -117,9 +191,19 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
 
-        settings.last_command = " ".join(runner.command(["--infer", bundle, manifest, image]))
+        settings.last_command = " ".join(
+            runner.command(["--infer", bundle, manifest, image])
+        )
 
-        people = data.get("people") or [data]
+        data = result.get("output") or {}
+        pose = result.get("pose") or {}
+
+        # The retargeted document holds one entry per detected person; the
+        # first one is the person the panel works on.
+        people = pose.get("people") or ([pose] if pose else [])
+        if not people:
+            self.report({"ERROR"}, "The engine did not find a person in the image")
+            return {"CANCELLED"}
         person = people[0]
 
         _select_only(context, armature)
@@ -174,7 +258,11 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
         settings = context.scene.sam3d_pose
         prefs = _preferences(context)
         if prefs is None:
-            self.report({"ERROR"}, "Open the extension preferences first")
+            self.report(
+                {"ERROR"},
+                "The extension preferences are not available; reopen the "
+                "extension in Preferences > Add-ons",
+            )
             return {"CANCELLED"}
 
         image = bpy.path.abspath(settings.image_path or "")

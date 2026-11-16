@@ -6,6 +6,7 @@ Run with:  pixi run python addon/tests/test_extension_logic.py
 from __future__ import annotations
 
 import importlib.util
+import json
 import pathlib
 import sys
 
@@ -22,6 +23,7 @@ def _load(name: str):
 
 rigs = _load("rigs")
 face_applier = _load("face_applier")
+cli = _load("cli")
 
 failures: list[str] = []
 
@@ -103,6 +105,78 @@ def test_scores_from_result() -> None:
         {"blendshape_names": ["jawOpen"], "blendshape_scores": [0.75]}
     )
     check(scores.get("jawOpen") == 0.75, "positional blendshape scores not extracted")
+
+
+def test_infer_asks_for_the_retargeted_pose() -> None:
+    """The body inference must write the MakeHuman pose document.
+
+    ``sam3d-cli --out`` only contains the raw SAM 3D tensors; the retargeted
+    bone rotations live in ``--makehuman-out``.  The pose applier needs the
+    second one, so the bridge has to ask for both.
+    """
+    import tempfile
+
+    runner = cli.Sam3dCli(executable="/bin/true", repo_root=tempfile.gettempdir())
+    seen: dict = {}
+
+    def fake_run(args):
+        seen["args"] = list(args)
+        out = args[args.index("--out") + 1]
+        pose = args[args.index("--makehuman-out") + 1]
+        with open(out, "w", encoding="utf-8") as handle:
+            json.dump({"active_provider": "CUDA"}, handle)
+        with open(pose, "w", encoding="utf-8") as handle:
+            json.dump({"bone_world_rotations": {"root": [1.0, 0.0, 0.0, 0.0]}}, handle)
+        return cli.Sam3dResult(0, "", "")
+
+    runner.run = fake_run
+
+    with tempfile.TemporaryDirectory() as work:
+        result = runner.infer(
+            image="image.png",
+            output_path=work + "/output.json",
+            pose_path=work + "/pose.json",
+            bundle=work + "/bundle",
+            manifest=work + "/manifest.json",
+        )
+
+    check("--makehuman-out" in seen["args"], "infer() must ask for the retargeted pose")
+    check(
+        result["output"].get("active_provider") == "CUDA",
+        "infer() must return the raw inference document",
+    )
+    check(
+        "root" in result["pose"].get("bone_world_rotations", {}),
+        "infer() must return the retargeted pose document",
+    )
+
+
+def test_infer_without_pose_path_still_runs() -> None:
+    """The face-only path must not require a pose document."""
+    import tempfile
+
+    runner = cli.Sam3dCli(executable="/bin/true", repo_root=tempfile.gettempdir())
+    seen: dict = {}
+
+    def fake_run(args):
+        seen["args"] = list(args)
+        out = args[args.index("--out") + 1]
+        with open(out, "w", encoding="utf-8") as handle:
+            json.dump({"faces": []}, handle)
+        return cli.Sam3dResult(0, "", "")
+
+    runner.run = fake_run
+
+    with tempfile.TemporaryDirectory() as work:
+        result = runner.infer(
+            image="image.png",
+            output_path=work + "/output.json",
+            bundle=work + "/bundle",
+            manifest=work + "/manifest.json",
+        )
+
+    check("--makehuman-out" not in seen["args"], "infer() must not force a pose document")
+    check(result["pose"] == {}, "infer() must return an empty pose without a pose path")
 
 
 def main() -> int:
