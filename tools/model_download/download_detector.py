@@ -1,0 +1,72 @@
+"""Download and SHA-256 verify the Apache-2.0 YOLOX-S ONNX person detector."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+URL = "https://huggingface.co/hr16/yolox-onnx/resolve/main/yolox_s.onnx"
+EXPECTED_SHA256 = "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Download YOLOX-S ONNX detector.")
+    parser.add_argument("--dest", type=Path, default=Path("models/detectors/yolox_s.onnx"))
+    parser.add_argument("--manifest", type=Path, default=Path("models/detectors/manifest.json"))
+    args = parser.parse_args()
+
+    args.dest.parent.mkdir(parents=True, exist_ok=True)
+    if args.dest.is_file() and sha256_file(args.dest).lower() == EXPECTED_SHA256:
+        print(f"[OK]   {args.dest}")
+    else:
+        part = args.dest.with_suffix(".onnx.part")
+        print(f"[GET]  {args.dest} <- {URL}")
+        req = urllib.request.Request(URL, headers={"User-Agent": "sam3d-makehuman-downloader/1.0"})
+        hasher = hashlib.sha256()
+        total = 0
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp, part.open("wb") as out:
+                while chunk := resp.read(1024 * 1024):
+                    out.write(chunk)
+                    hasher.update(chunk)
+                    total += len(chunk)
+        except urllib.error.URLError as exc:
+            part.unlink(missing_ok=True)
+            raise RuntimeError(f"Download failed: {exc}") from exc
+
+        actual = hasher.hexdigest().lower()
+        if actual != EXPECTED_SHA256:
+            part.unlink(missing_ok=True)
+            raise RuntimeError(f"SHA-256 mismatch: expected {EXPECTED_SHA256}, got {actual}")
+        part.replace(args.dest)
+        print(f"[OK]   downloaded {total} bytes")
+
+    manifest = {
+        "schema_version": 1,
+        "model": "yolox_s",
+        "license": "Apache-2.0",
+        "source": "https://huggingface.co/hr16/yolox-onnx",
+        "path": args.dest.name,
+        "bytes": args.dest.stat().st_size,
+        "sha256": EXPECTED_SHA256,
+        "person_class_id": 0,
+    }
+    args.manifest.write_text(json.dumps(manifest, indent=2) + chr(10), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

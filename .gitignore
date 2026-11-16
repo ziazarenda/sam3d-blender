@@ -1,0 +1,8 @@
+.pixi/
+build/
+build-cuda/
+cmake-build-*/
+models/
+__pycache__/
+*.pyc
+.idea/
