@@ -1,0 +1,164 @@
+cmake_minimum_required(VERSION 3.25)
+
+project(sam3d_blender
+    VERSION 0.1.0
+    DESCRIPTION "Self-contained SAM 3D Body + Face pose engine for Blender"
+    LANGUAGES CXX
+)
+
+# Keep CMake strictly inside the Pixi environment (never touch host system libs)
+if(DEFINED ENV{CONDA_PREFIX})
+    if(WIN32)
+        set(_pixi_prefixes "$ENV{CONDA_PREFIX}/Library;$ENV{CONDA_PREFIX}")
+        set(_pixi_bins "$ENV{CONDA_PREFIX}/Library/bin;$ENV{CONDA_PREFIX}/Scripts;$ENV{CONDA_PREFIX}")
+    else()
+        set(_pixi_prefixes "$ENV{CONDA_PREFIX}")
+        set(_pixi_bins "$ENV{CONDA_PREFIX}/bin")
+    endif()
+    set(CMAKE_PREFIX_PATH "${_pixi_prefixes}" CACHE PATH "" FORCE)
+    set(CMAKE_PROGRAM_PATH "${_pixi_bins}" CACHE PATH "" FORCE)
+    set(CMAKE_FIND_USE_CMAKE_SYSTEM_PATH OFF)
+    set(CMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH OFF)
+    set(CMAKE_FIND_USE_CMAKE_ENVIRONMENT_PATH OFF)
+    set(CMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY OFF)
+    set(CMAKE_FIND_USE_CMAKE_PACKAGE_REGISTRY OFF)
+
+    if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
+        set(CMAKE_INSTALL_PREFIX "$ENV{CONDA_PREFIX}" CACHE PATH "" FORCE)
+    endif()
+endif()
+
+find_package(onnxruntime CONFIG REQUIRED)
+get_target_property(_ort_inc onnxruntime::onnxruntime INTERFACE_INCLUDE_DIRECTORIES)
+if(_ort_inc)
+    foreach(_dir IN LISTS _ort_inc)
+        if(EXISTS "${_dir}/core/session/onnxruntime_cxx_api.h" AND NOT EXISTS "${_dir}/onnxruntime_cxx_api.h")
+            target_include_directories(onnxruntime::onnxruntime SYSTEM INTERFACE "${_dir}/core/session")
+        endif()
+    endforeach()
+endif()
+find_package(nlohmann_json CONFIG REQUIRED)
+find_package(OpenSSL CONFIG REQUIRED COMPONENTS Crypto)
+
+add_library(sam3d_core STATIC
+    engine/src/inference/ort_backend.cpp
+    engine/src/inference/image_io.cpp
+    engine/src/inference/crop_batch.cpp
+    engine/src/inference/person_detector.cpp
+    engine/src/sam3d/model_manifest.cpp
+    engine/src/sam3d/file_integrity.cpp
+    engine/src/sam3d/rotations.cpp
+    engine/src/sam3d/mhr_runtime.cpp
+    engine/src/sam3d/mhr_params.cpp
+    engine/src/sam3d/body_runner.cpp
+    engine/src/face/face_resample.cpp
+    engine/src/face/face_detector.cpp
+    engine/src/face/face_landmarker.cpp
+    engine/src/face/face_pipeline.cpp
+)
+target_include_directories(sam3d_core PUBLIC engine/src)
+target_include_directories(sam3d_core SYSTEM PRIVATE third_party/stb)
+target_compile_features(sam3d_core PUBLIC cxx_std_20)
+set_target_properties(sam3d_core PROPERTIES CXX_EXTENSIONS OFF)
+target_link_libraries(sam3d_core PUBLIC
+    onnxruntime::onnxruntime
+    nlohmann_json::nlohmann_json
+    OpenSSL::Crypto
+)
+
+add_executable(sam3d-cli
+    engine/src/app/main.cpp
+)
+target_compile_features(sam3d-cli PRIVATE cxx_std_20)
+set_target_properties(sam3d-cli PROPERTIES CXX_EXTENSIONS OFF)
+target_link_libraries(sam3d-cli PRIVATE sam3d_core)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_test(NAME cli_baseline COMMAND sam3d-cli)
+
+    add_executable(ort_backend_test engine/tests/inference/ort_backend_test.cpp)
+    target_link_libraries(ort_backend_test PRIVATE sam3d_core)
+    add_test(
+        NAME ort_backend
+        COMMAND ort_backend_test ${CMAKE_CURRENT_SOURCE_DIR}/engine/tests/assets/add.onnx
+    )
+
+    add_executable(image_io_test engine/tests/inference/image_io_test.cpp)
+    target_link_libraries(image_io_test PRIVATE sam3d_core)
+    add_test(
+        NAME image_io
+        COMMAND image_io_test ${CMAKE_CURRENT_SOURCE_DIR}/engine/tests/assets/pixel_1x1.png
+    )
+
+    add_executable(crop_batch_test engine/tests/inference/crop_batch_test.cpp)
+    target_link_libraries(crop_batch_test PRIVATE sam3d_core)
+    add_test(NAME crop_batch COMMAND crop_batch_test)
+
+    add_executable(person_detector_test engine/tests/inference/person_detector_test.cpp)
+    target_link_libraries(person_detector_test PRIVATE sam3d_core)
+    add_test(NAME person_detector COMMAND person_detector_test)
+
+    add_executable(model_manifest_test engine/tests/sam3d/model_manifest_test.cpp)
+    target_link_libraries(model_manifest_test PRIVATE sam3d_core)
+    add_test(NAME model_manifest COMMAND model_manifest_test)
+
+    add_executable(file_integrity_test engine/tests/sam3d/file_integrity_test.cpp)
+    target_link_libraries(file_integrity_test PRIVATE sam3d_core)
+    add_test(
+        NAME file_integrity
+        COMMAND file_integrity_test ${CMAKE_CURRENT_SOURCE_DIR}/engine/tests/assets/hash_sample.txt
+    )
+
+    add_executable(rotations_test engine/tests/sam3d/rotations_test.cpp)
+    target_link_libraries(rotations_test PRIVATE sam3d_core)
+    add_test(NAME rotations COMMAND rotations_test)
+
+    add_executable(mhr_runtime_test engine/tests/sam3d/mhr_runtime_test.cpp)
+    target_link_libraries(mhr_runtime_test PRIVATE sam3d_core)
+    add_test(NAME mhr_runtime COMMAND mhr_runtime_test)
+
+    add_executable(mhr_params_test engine/tests/sam3d/mhr_params_test.cpp)
+    target_link_libraries(mhr_params_test PRIVATE sam3d_core)
+    add_test(NAME mhr_params COMMAND mhr_params_test)
+
+    add_executable(mhr_fast_keypoints_test engine/tests/sam3d/mhr_fast_keypoints_test.cpp)
+    target_link_libraries(mhr_fast_keypoints_test PRIVATE sam3d_core)
+    add_test(NAME mhr_fast_keypoints COMMAND mhr_fast_keypoints_test)
+
+    add_executable(body_runner_test engine/tests/sam3d/body_runner_test.cpp)
+    target_link_libraries(body_runner_test PRIVATE sam3d_core)
+    add_test(NAME body_runner COMMAND body_runner_test)
+
+    add_executable(face_detector_test engine/tests/face/face_detector_test.cpp)
+    target_link_libraries(face_detector_test PRIVATE sam3d_core)
+    add_test(NAME face_detector COMMAND face_detector_test)
+
+    add_executable(face_pipeline_test engine/tests/face/face_pipeline_test.cpp)
+    target_link_libraries(face_pipeline_test PRIVATE sam3d_core)
+    add_test(
+        NAME face_pipeline
+        COMMAND face_pipeline_test
+            ${CMAKE_CURRENT_SOURCE_DIR}/engine/tests/assets/portrait.jpg
+            ${CMAKE_CURRENT_SOURCE_DIR}/engine/tests/assets/face_golden.txt
+            ${CMAKE_CURRENT_SOURCE_DIR}/models/face-landmarker
+    )
+
+    add_test(
+        NAME cli_face
+        COMMAND sam3d-cli --face
+            ${CMAKE_CURRENT_SOURCE_DIR}/engine/tests/assets/portrait.jpg
+            --face-models ${CMAKE_CURRENT_SOURCE_DIR}/models/face-landmarker
+    )
+    set_tests_properties(cli_face PROPERTIES
+        PASS_REGULAR_EXPRESSION "\"mouthSmileLeft\""
+    )
+
+    add_test(
+        NAME cli_face_out
+        COMMAND sam3d-cli --face
+            ${CMAKE_CURRENT_SOURCE_DIR}/engine/tests/assets/portrait.jpg
+            --face-models ${CMAKE_CURRENT_SOURCE_DIR}/models/face-landmarker
+            --out ${CMAKE_CURRENT_BINARY_DIR}/cli_face_output.json
+    )
+endif()
