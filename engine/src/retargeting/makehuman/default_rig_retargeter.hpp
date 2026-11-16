@@ -24,6 +24,7 @@ namespace retargeting::makehuman
     struct MakeHumanPose
     {
         std::string skeleton_type = "default";
+        std::string coordinate_frame = "makehuman_z_up";
         std::array<float, 3> root_translation{0.0f, 0.0f, 0.0f};
         bool offscreen_masked = false;
         std::vector<MakeHumanBonePose> bones;

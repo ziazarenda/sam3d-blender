@@ -531,6 +531,7 @@ namespace retargeting::makehuman
         nlohmann::json bone_world_rotations = nlohmann::json::object();
         nlohmann::json bone_rotation_modes = nlohmann::json::object();
         nlohmann::json bone_visibility = nlohmann::json::object();
+        nlohmann::json bone_parents = nlohmann::json::object();
         nlohmann::json bone_translations = nlohmann::json::object();
 
         for (const auto& bone : pose.bones)
@@ -539,18 +540,20 @@ namespace retargeting::makehuman
             bone_world_rotations[bone.name] = bone.world_quat_wxyz;
             bone_rotation_modes[bone.name] = "QUATERNION";
             bone_visibility[bone.name] = bone.visible;
+            bone_parents[bone.name] = bone.parent;
         }
         bone_translations["root"] = pose.root_translation;
 
         return {
             {"skeleton_type", pose.skeleton_type},
-            {"coordinate_frame", "makehuman_z_up"},
+            {"coordinate_frame", pose.coordinate_frame},
             {"has_ik_bones", false},
             {"offscreen_masked", pose.offscreen_masked},
             {"bone_rotations", std::move(bone_rotations)},
             {"bone_world_rotations", std::move(bone_world_rotations)},
             {"bone_rotation_modes", std::move(bone_rotation_modes)},
             {"bone_visibility", std::move(bone_visibility)},
+            {"bone_parents", std::move(bone_parents)},
             {"bone_translations", std::move(bone_translations)}
         };
     }

@@ -41,6 +41,9 @@ face-cuda = "./build-cuda/sam3d-cli --face --provider cuda"
 infer = "./build/sam3d-cli --infer models/sam3d-body-vith/weights models/sam3d-body-vith/metadata/manifest.json"
 infer-cuda = "./build-cuda/sam3d-cli --infer models/sam3d-body-vith/weights models/sam3d-body-vith/metadata/manifest.json"
 providers = "./build/sam3d-cli --providers"
+package-extension = "python tools/package_extension.py"
+test-extension = "python addon/tests/test_extension_logic.py"
+test-blender = "blender --background --factory-startup --python addon/tests/test_blender_integration.py"
 
 [tool.pixi.feature.cpu]
 platforms = ["linux-64", "linux-aarch64", "osx-arm64", "win-64"]

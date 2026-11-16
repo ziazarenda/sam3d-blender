@@ -55,6 +55,29 @@ and `pixi run providers` lists the available ONNX Runtime execution providers.
 Run `sam3d-cli --help` for the full option list.
 
 
+## Blender extension
+
+```fish
+pixi run package-extension      # writes dist/sam3d_blender-<version>.zip
+```
+
+Install the zip through **Edit > Preferences > Add-ons > Install from Disk**,
+then open the sidebar in the 3D viewport (**N** panel → **SAM3D** tab).
+
+The extension never loads ONNX Runtime into Blender: it runs `sam3d-cli` in a
+subprocess and applies the JSON result.  Set the repository root and the
+binary in the extension preferences.
+
+| Panel | What it does |
+|---|---|
+| SAM 3D Pose | Runs SAM 3D Body and applies the result to the armature |
+| SAM 3D Face | Runs the MediaPipe face pipeline and applies the 52 ARKit blendshapes |
+
+Bone names are translated through a rig preset: **MakeHuman / MPFB2** (the
+default, exact match), **Rigify (FK)**, **Auto detect** (ignores case and
+separators) or **Custom map** (a JSON object).  Shape key names are matched by
+name and through a table of common aliases; a custom map is available too.
+
 ## Model download
 
 ```fish
@@ -70,3 +93,17 @@ pixi run download-full       # models/sam3d-body-vith/ (body + hands)
   pipeline: letterbox, SSD anchors, box decoding, RoI rotation, landmark
   projection and the blendshape subset.  Validated against the official
   MediaPipe runtime to 0.14 px / 0.005 blendshape error.
+
+## Tests
+
+```fish
+pixi run test          # 22 ctest suites: engine, CLI and extension
+pixi run test-extension   # rig presets and the blendshape alias table
+pixi run test-blender     # applies a real pose to a rig inside Blender
+```
+
+The Blender integration test builds an armature from the pose's own bone
+hierarchy, applies the pose and checks that the accumulated world rotations
+reproduce the ones the retargeter produced.  It runs against the captured
+fixtures in `addon/tests/assets/`, so it does not need the model bundle.
+
