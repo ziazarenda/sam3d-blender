@@ -161,6 +161,21 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
             self.report({"ERROR"}, "No bones could be mapped; change the rig preset")
             return {"CANCELLED"}
 
+        if settings.rig_preset == "rigify":
+            # Rigify drives the limbs with IK by default and ignores the FK
+            # controls while the IK is active.
+            rigs.enable_fk(armature)
+
+        # The deltas of the retargeter are relative to the rest orientation
+        # of the MakeHuman bones.  A Rigify rig does not necessarily rest in
+        # the same pose, so the source rig is used to place the bones in the
+        # same world orientation as the MakeHuman rig.
+        source_rig = (
+            rigs.source_rig_data()
+            if settings.rig_preset == "rigify"
+            else None
+        )
+
         bbox = None
         if settings.use_manual_bbox:
             box = settings.bbox
@@ -210,7 +225,11 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
 
         try:
             applied = pose_applier.apply_pose(
-                armature, person, mapping, settings.apply_root_height
+                armature,
+                person,
+                mapping,
+                settings.apply_root_height,
+                source_rig=source_rig,
             )
         except Exception as exc:  # noqa: BLE001 - report anything the user can fix
             self.report({"ERROR"}, "Pose application failed: " + str(exc))
@@ -218,8 +237,16 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
 
         if settings.insert_keyframe:
             frame = context.scene.frame_current
+            # A source bone can drive more than one control, so the driven
+            # bones are collected first.
+            driven = set()
+            for targets in mapping.values():
+                if isinstance(targets, str):
+                    driven.add(targets)
+                else:
+                    driven.update(targets)
             for pose_bone in armature.pose.bones:
-                if pose_bone.name in mapping.values():
+                if pose_bone.name in driven:
                     pose_bone.keyframe_insert("rotation_quaternion", frame=frame)
 
         if settings.face and data.get("face"):

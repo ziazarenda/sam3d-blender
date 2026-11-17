@@ -41,21 +41,89 @@ def test_makehuman_identity() -> None:
 
 
 def test_rigify_preset() -> None:
+    """The Rigify preset has to drive the controls, not the deform bones.
+
+    A generated Rigify rig puts its deform bones behind constraints, so the
+    controls in front of them have to be moved instead.  The FK control of a
+    limb spans a whole segment, so both MakeHuman bones of that segment go
+    to the same control.
+    """
     target = [
-        "root", "spine", "spine.001", "spine.002", "spine.003", "spine.004",
-        "neck", "neck.001", "neck.002", "head",
-        "clavicle.L", "shoulder.L", "upper_arm.L", "forearm.L", "hand.L",
-        "thigh.L", "shin.L", "foot.L", "toe.L",
-        "thumb_01.L", "thumb_02.L", "thumb_03.L",
-        "pinky_01.L", "pinky_02.L", "pinky_03.L",
+        "root", "torso", "hips",
+        "tweak_spine", "tweak_spine.001", "tweak_spine.002",
+        "tweak_spine.003", "tweak_spine.004",
+        "spine_fk", "spine_fk.001", "spine_fk.002", "spine_fk.003",
+        "spine_fk.004",
+        "neck", "head",
+        "shoulder.L", "shoulder.R",
+        "upper_arm_fk.L", "upper_arm_fk.R",
+        "forearm_fk.L", "forearm_fk.R",
+        "hand_fk.L", "hand_fk.R",
+        "thigh_fk.L", "thigh_fk.R",
+        "shin_fk.L", "shin_fk.R",
+        "foot_fk.L", "foot_fk.R",
+        "toe_fk.L", "toe_fk.R",
+        "thumb.01.L", "thumb.02.L", "thumb.03.L",
+        "f_index.01.L", "f_index.02.L", "f_index.03.L",
+        "f_pinky.01.L", "f_pinky.02.L", "f_pinky.03.L",
     ]
     mapping = rigs.resolve("rigify", rigs.MAKEHUMAN_BONES, target, "")
-    check(mapping.get("upperarm01.L") == "upper_arm.L", "rigify arm mapping broken")
-    check(mapping.get("lowerarm01.L") == "forearm.L", "rigify forearm mapping broken")
-    check(mapping.get("finger1-1.L") == "thumb_01.L", "rigify thumb mapping broken")
-    check(mapping.get("finger5-1.L") == "pinky_01.L", "rigify pinky mapping broken")
-    check(mapping.get("spine04") == "spine.003", "rigify spine mapping broken")
-    check(mapping.get("toe2-1.L") == "toe.L", "rigify toe mapping broken")
+
+    check(mapping.get("upperarm01.L") == "upper_arm_fk.L", "rigify arm mapping broken")
+    check(mapping.get("upperarm02.L") == "upper_arm_fk.L", "rigify arm mapping broken")
+    check(mapping.get("lowerarm01.L") == "forearm_fk.L", "rigify forearm mapping broken")
+    check(mapping.get("wrist.L") == "hand_fk.L", "rigify wrist mapping broken")
+    check(mapping.get("upperleg01.L") == "thigh_fk.L", "rigify thigh mapping broken")
+    check(mapping.get("lowerleg01.L") == "shin_fk.L", "rigify shin mapping broken")
+    check(mapping.get("foot.L") == "foot_fk.L", "rigify foot mapping broken")
+    check(mapping.get("toe2-1.L") == "toe_fk.L", "rigify toe mapping broken")
+    check(mapping.get("finger1-1.L") == "thumb.01.L", "rigify thumb mapping broken")
+    check(mapping.get("finger2-2.L") == "f_index.02.L", "rigify index mapping broken")
+    check(mapping.get("finger5-1.L") == "f_pinky.01.L", "rigify pinky mapping broken")
+
+    # The spine is matched by position, and it has two layers: the tweak
+    # controls twist the bones, the fk controls give the spine its shape.
+    check(mapping.get("spine05") == ["tweak_spine", "spine_fk"], "rigify spine mapping broken")
+    check(mapping.get("spine04") == ["tweak_spine.001", "spine_fk.001"], "rigify spine mapping broken")
+    check(mapping.get("spine01") == ["tweak_spine.004", "spine_fk.004"], "rigify spine mapping broken")
+
+    check(mapping.get("neck03") == "neck", "rigify neck mapping broken")
+    check(mapping.get("head") == "head", "rigify head mapping broken")
+    check(mapping.get("pelvis.L") == "hips", "rigify pelvis mapping broken")
+
+
+def test_rigify_preset_does_not_drive_deform_bones() -> None:
+    """The deform bones of a Rigify rig must never be driven directly."""
+    target = [
+        "DEF-upper_arm.L", "DEF-forearm.L", "DEF-thigh.L",
+        "ORG-upper_arm.L", "MCH-upper_arm_tweak.L",
+    ]
+    mapping = rigs.resolve("rigify", rigs.MAKEHUMAN_BONES, target, "")
+    check(not mapping, "the Rigify preset must not map onto mechanism bones")
+
+
+def test_source_rig_data() -> None:
+    """The reference MakeHuman rig has to be complete enough to place bones.
+
+    The deltas of the retargeter are relative to the rest orientation of
+    the MakeHuman bones, so the reference rig is what puts a Rigify bone in
+    the same world orientation as the MakeHuman bone.
+    """
+    data = rigs.source_rig_data()
+    orientations = data.get("orientations") or {}
+    positions = data.get("positions") or {}
+
+    check(len(orientations) > 60, f"expected the MakeHuman rest orientations, got {len(orientations)}")
+    check(len(positions) > 60, f"expected the MakeHuman bone positions, got {len(positions)}")
+
+    for bone in ("upperarm01.L", "lowerarm02.R", "spine05", "finger1-1.L"):
+        check(bone in orientations, f"missing rest orientation for {bone}")
+        check(bone in positions, f"missing bone position for {bone}")
+
+    # The root and the pelvis point in directions that are a convention of
+    # the rig and not an anatomical direction, so they are left out.
+    check("root" not in orientations, "the root must keep the rest orientation of the target rig")
+    check("pelvis.L" not in orientations, "the pelvis must keep the rest orientation of the target rig")
 
 
 def test_auto_preset() -> None:
