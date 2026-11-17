@@ -168,8 +168,8 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
 
         # The deltas of the retargeter are relative to the rest orientation
         # of the MakeHuman bones.  A Rigify rig does not necessarily rest in
-        # the same pose, so the source rig is used to place the bones in the
-        # same world orientation as the MakeHuman rig.
+        # the same pose, so the source rig supplies the bone directions while
+        # the target rig keeps its own roll convention.
         source_rig = (
             rigs.source_rig_data()
             if settings.rig_preset == "rigify"
