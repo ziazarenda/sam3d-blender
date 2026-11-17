@@ -159,11 +159,12 @@ def test_pose_application_with_rest_orientations(pose_path: str) -> None:
 
 
 def test_pose_application_with_source_rig(pose_path: str) -> None:
-    """The pose of a rig that rests in another pose than the source rig.
+    """The source rig supplies direction, but not its axial roll.
 
-    The delta is relative to the rest orientation of the source bone, so the
-    target bone has to end up in ``delta * source_rest`` even when the target
-    rig rests somewhere else.
+    The delta is relative to the rest orientation of the source bone.  The
+    target bone follows the source chain's direction, while the roll around
+    that direction remains the target rig's convention.  Copying the source
+    roll would twist the mesh around joints such as the shoulder.
     """
     with open(pose_path, "r", encoding="utf-8") as handle:
         data = json.load(handle)
@@ -176,7 +177,7 @@ def test_pose_application_with_source_rig(pose_path: str) -> None:
     armature = build_armature(parents, names, roll_step=0.25)
 
     # A source rig that rests in the same bones, twisted around their own
-    # axis: the twist is what tells the two rest orientations apart.
+    # axis.  The twist must not leak into the target rig.
     orientations = {}
     positions = {}
     for bone in armature.data.bones:
@@ -200,8 +201,8 @@ def test_pose_application_with_source_rig(pose_path: str) -> None:
         if pb.name not in mapping:
             continue
         delta = Quaternion(world_raw[pb.name]).to_matrix()
-        source_rest = Quaternion(orientations[pb.name]).to_matrix()
-        expected = delta @ source_rest
+        target_rest = pb.bone.matrix_local.to_3x3()
+        expected = delta @ target_rest
         error = _world_error(pb.matrix.to_3x3(), expected)
         check(error < 1e-3, f"world orientation mismatch for {pb.name}: {error:.6f}")
 

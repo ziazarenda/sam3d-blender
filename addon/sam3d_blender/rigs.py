@@ -129,11 +129,11 @@ _RIGIFY_TORSO = {
 # The chains the spine controls can be built from, best first.
 _RIGIFY_SPINE_CHAINS = ("tweak_spine", "spine_fk", "spine")
 
-# The rest orientations of the reference MakeHuman rig, written by
-# tools/export_makehuman_rest.py.  The deltas of the retargeter are relative
-# to these orientations, so a rig that rests in a different pose than
-# MakeHuman - a Rigify human in the T-pose for example - needs them to end
-# up in the same world orientation as the MakeHuman rig.
+# The rest orientations and bone positions of the reference MakeHuman rig,
+# written by tools/export_makehuman_rest.py.  The deltas of the retargeter
+# are relative to these orientations, so a rig that rests in a different pose
+# than MakeHuman - a Rigify human in the T-pose for example - uses the source
+# bone positions to follow the source directions while keeping its own roll.
 _REST_DATA = pathlib.Path(__file__).with_name("data") / "makehuman_rest.json"
 
 # The bones whose rest orientation is a convention of the rig instead of an
@@ -153,10 +153,10 @@ def source_rig_data() -> dict:
 
     Returns ``{"orientations": {bone: (w, x, y, z)},
     "positions": {bone: ((hx, hy, hz), (tx, ty, tz))}}``.  The deltas of the
-    retargeter are relative to the rest orientations of that rig, so a rig
-    that rests in a different pose than MakeHuman - a Rigify human in the
-    T-pose for example - needs them to end up in the same world orientation
-    as the MakeHuman rig.
+    retargeter are relative to the rest orientations of that rig.  A rig that
+    rests in a different pose than MakeHuman - a Rigify human in the T-pose
+    for example - uses the source bone positions to follow the source
+    directions while preserving the target rig's roll convention.
 
     The bones listed in ``_GLOBAL_SOURCE_BONES`` are left out, because their
     rest orientation is a convention of the rig and not an anatomical

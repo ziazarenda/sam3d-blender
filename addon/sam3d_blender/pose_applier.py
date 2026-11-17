@@ -12,14 +12,16 @@ rest orientation of the bone,
 
     world_pose = delta * rest
 
-When the target rig is not the MakeHuman rig the delta still has to be
-applied to the *source* rest orientation, because that is the orientation
-the delta is relative to.  The target bone then ends up in the same world
-orientation as the source bone, even when the two rigs rest in different
-poses - a Rigify human in the T-pose and a MakeHuman in the A-pose for
-example:
+When the target rig is not the MakeHuman rig, the direction of the bone
+still comes from the *source* rig because that is the rig the delta is
+relative to.  A target bone that stands for a chain of source bones follows
+the chain's chord, even when the two rigs rest in different poses - a Rigify
+human in the T-pose and a MakeHuman in the A-pose, for example.
 
-    world_pose = delta * source_rest
+The source rig only supplies that direction.  The roll around it remains the
+roll of the target bone, because the roll of a bone is a convention of its
+rig and the mesh is bound to the target rig.  Mixing the two conventions
+twists the mesh around the joint it belongs to.
 
 Blender composes the pose of a bone as
 
@@ -27,7 +29,7 @@ Blender composes the pose of a bone as
 
 so the basis that produces the wanted world orientation is
 
-    basis = bone_rest^-1 * parent_rest * parent_pose^-1 * (delta * source_rest)
+    basis = bone_rest^-1 * parent_rest * parent_pose^-1 * desired_world
 
 The parent rest matrix matters: without it every bone whose rest orientation
 differs from its parent's is rotated by the difference, which twists the
@@ -158,31 +160,38 @@ def _same_rotation(a: Quaternion, b: Quaternion) -> bool:
     return abs(a.dot(b)) > 1.0 - 1.0e-9
 
 
-def _source_rest_matrices(source_rig: dict | None) -> dict:
+def _source_rest_matrices(source_rig: dict | None, target_rest: dict) -> dict:
     """The rest orientation to use for every target bone.
 
-    A target bone that stands for a chain of source bones is placed at the
-    orientation of the chain's *chord*: the direction from the head of the
+    A target bone that stands for a chain of source bones is swung to the
+    direction of the chain's *chord*: the direction from the head of the
     first bone of the chain to the tail of the last one.  A Rigify FK
     control spans a whole limb segment while MakeHuman splits that segment
     over two bones, so the control follows the chord and not the direction
     of the lower bone, which is bent in the rest pose.
 
-    The roll around the chord is taken from the deepest bone of the chain.
+    The roll around that direction stays the roll of the target bone.  The
+    roll of a bone is a convention of its rig and not an anatomical
+    direction: the mesh is bound to the target rig and follows its bones,
+    so the roll of the source rig must not be mixed in.  The two rigs roll
+    their bones very differently - the shoulder of the Rigify rig is rolled
+    89 degrees against the shoulder of MakeHuman - and taking the roll of
+    the source would wind the mesh around the shoulder joint, which pinches
+    it as soon as the arm is raised.
     """
     if not source_rig:
         return {}
 
-    orientations = source_rig.get("orientations") or {}
     positions = source_rig.get("positions") or {}
-    if not orientations or not positions:
+    if not positions:
         return {}
 
     matrices: dict[str, Matrix] = {}
     for name, chain in _source_chains(source_rig).items():
         head = positions.get(chain[0])
         tail = positions.get(chain[-1])
-        if head is None or tail is None:
+        rest = target_rest.get(name)
+        if head is None or tail is None or rest is None:
             continue
 
         direction = Vector(tail[1]) - Vector(head[0])
@@ -190,14 +199,12 @@ def _source_rest_matrices(source_rig: dict | None) -> dict:
             continue
         direction.normalize()
 
-        deep = orientations.get(chain[-1])
-        if deep is None:
-            continue
-
-        matrix = Quaternion(deep).to_matrix()
-        axis = matrix @ Vector((0.0, 1.0, 0.0))
+        # The bone is swung to the direction of the chord; the swing keeps
+        # the roll of the target bone, so the bone is not twisted around
+        # its own axis.
+        axis = rest @ Vector((0.0, 1.0, 0.0))
         align = axis.rotation_difference(direction)
-        matrices[name] = align.to_matrix() @ matrix
+        matrices[name] = align.to_matrix() @ rest
 
     return matrices
 
@@ -236,10 +243,9 @@ def apply_pose(
 
     `mapping` maps the source bone names of the pose onto the rig's bone
     names.  `source_rig` describes the rig the deltas are relative to; it
-    holds the rest orientations and the bone positions of that rig, so the
-    bones end up in the same world orientation as in the source rig even when
-    the two rigs rest in a different pose.  Returns the number of bones that
-    were driven.
+    holds the bone positions of that rig, so target bones follow the source
+    chains' directions while preserving their own roll convention.  Returns
+    the number of bones that were driven.
     """
     if not mapping:
         raise ValueError("The bone map is empty; check the rig preset")
@@ -251,7 +257,11 @@ def apply_pose(
         source_rig = dict(source_rig)
         source_rig["mapping"] = mapping
         source_rig["depths"] = _source_depths(pose_data)
-    rest_matrices = _source_rest_matrices(source_rig)
+
+    target_rest = {
+        pb.name: pb.bone.matrix_local.to_3x3() for pb in armature.pose.bones
+    }
+    rest_matrices = _source_rest_matrices(source_rig, target_rest)
 
     target_pose: dict[str, tuple] = {}
     for target, source in primary.items():
@@ -284,9 +294,8 @@ def apply_pose(
             delta, _source = entry
 
             # The delta is a world frame rotation, so it goes on the left of
-            # the rest orientation.  The rest orientation of the source bone
-            # is the one the delta is relative to; the target bone is put in
-            # the same world orientation as the source bone.
+            # the rest orientation.  The source rig supplies the direction
+            # the delta is relative to; the target rig keeps its own roll.
             base = rest_matrices.get(pb.name, rest)
             desired = delta @ base
 
