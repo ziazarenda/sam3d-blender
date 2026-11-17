@@ -1,0 +1,14 @@
+{
+ "description": "Toe positions from MPFB2's MakeHuman default rig with toes, used only by the Mixamo preset. The shared MakeHuman reference rig is default_no_toes and therefore does not contain these bones.",
+ "rig": "MPFB2 MakeHuman default rig with toes",
+ "positions": {
+  "toe2-1.L": [
+   [0.179158, -0.155793, 0.026043],
+   [0.180927, -0.176196, 0.022847]
+  ],
+  "toe2-1.R": [
+   [-0.179158, -0.155793, 0.026043],
+   [-0.180927, -0.176196, 0.022847]
+  ]
+ }
+}

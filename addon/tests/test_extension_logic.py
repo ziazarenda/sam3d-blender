@@ -102,6 +102,93 @@ def test_rigify_preset_does_not_drive_deform_bones() -> None:
     check(not mapping, "the Rigify preset must not map onto mechanism bones")
 
 
+def test_mixamo_preset() -> None:
+    """Mixamo's one-bone limbs stand for MakeHuman's two-bone segments."""
+    target = list(rigs.MIXAMO_CORE_BONES)
+    mapping = rigs.resolve("mixamo", rigs.MAKEHUMAN_BONES, target, "")
+
+    check(len(rigs.MIXAMO_CORE_BONES) == 52, "expected 52 core Mixamo bones")
+    check(set(mapping.values()) == set(target), "mixamo mapping misses core bones")
+
+    check(mapping.get("upperarm01.L") == "mixamorig:LeftArm", "mixamo arm mapping broken")
+    check(mapping.get("upperarm02.L") == "mixamorig:LeftArm", "mixamo arm mapping broken")
+    check(mapping.get("lowerarm01.L") == "mixamorig:LeftForeArm", "mixamo forearm mapping broken")
+    check(mapping.get("lowerarm02.R") == "mixamorig:RightForeArm", "mixamo forearm mapping broken")
+    check(mapping.get("upperleg01.L") == "mixamorig:LeftUpLeg", "mixamo thigh mapping broken")
+    check(mapping.get("upperleg02.L") == "mixamorig:LeftUpLeg", "mixamo thigh mapping broken")
+    check(mapping.get("lowerleg01.L") == "mixamorig:LeftLeg", "mixamo shin mapping broken")
+    check(mapping.get("lowerleg02.R") == "mixamorig:RightLeg", "mixamo shin mapping broken")
+    check(mapping.get("wrist.L") == "mixamorig:LeftHand", "mixamo hand mapping broken")
+    check(mapping.get("foot.L") == "mixamorig:LeftFoot", "mixamo foot mapping broken")
+    check(mapping.get("toe2-1.L") == "mixamorig:LeftToeBase", "mixamo toe mapping broken")
+
+    for side, mixamo_side in (("L", "Left"), ("R", "Right")):
+        for finger, mixamo_finger in (
+            (1, "Thumb"),
+            (2, "Index"),
+            (3, "Middle"),
+            (4, "Ring"),
+            (5, "Pinky"),
+        ):
+            for segment in (1, 2, 3):
+                source = f"finger{finger}-{segment}.{side}"
+                target_name = f"mixamorig:{mixamo_side}Hand{mixamo_finger}{segment}"
+                check(
+                    mapping.get(source) == target_name,
+                    f"mixamo finger mapping broken for {source}",
+                )
+
+
+def test_mixamo_unity_extras() -> None:
+    """MPFB2's Unity extension bones have no MakeHuman counterpart."""
+    extras = [
+        "mixamorig:Root",
+        "mixamorig:LeftBreast",
+        "mixamorig:RightBreast",
+        "mixamorig:Jaw",
+        "mixamorig:LeftEye",
+        "mixamorig:RightEye",
+        "mixamorig:LeftButtock",
+        "mixamorig:RightButtock",
+    ]
+    target = list(rigs.MIXAMO_CORE_BONES) + extras
+    mapping = rigs.resolve("mixamo", rigs.MAKEHUMAN_BONES, target, "")
+
+    check(set(mapping.values()) == set(rigs.MIXAMO_CORE_BONES), "Unity extras must stay unmapped")
+    check("mixamorig:Root" not in mapping.values(), "Unity root must stay unmapped")
+
+
+def test_mixamo_auto_detection() -> None:
+    """The Mixamo namespace selects the Mixamo mapping in auto mode."""
+    target = list(rigs.MIXAMO_CORE_BONES)
+    check(rigs.detect_preset(target) == "mixamo", "mixamorig: bones were not detected")
+    check(rigs.detect_preset(["Head", "Hips"]) is None, "non-Mixamo rig was detected as Mixamo")
+    check(
+        rigs.effective_preset("auto", target) == "mixamo",
+        "auto mode did not select the Mixamo preset",
+    )
+    check(
+        rigs.resolve("auto", rigs.MAKEHUMAN_BONES, target, "")
+        == rigs.resolve("mixamo", rigs.MAKEHUMAN_BONES, target, ""),
+        "auto mode did not use the Mixamo mapping",
+    )
+    check(
+        any(item[0] == "mixamo" for item in rigs.PRESET_ITEMS),
+        "the Mixamo preset is missing from the UI",
+    )
+
+
+def test_mixamo_source_rig_data() -> None:
+    """Mixamo gets toe positions without changing the Rigify source data."""
+    shared = rigs.source_rig_data()["positions"]
+    mixamo = rigs.mixamo_source_rig_data()["positions"]
+
+    check("toe2-1.L" not in shared, "the shared Rigify source data must stay unchanged")
+    check("toe2-1.R" not in shared, "the shared Rigify source data must stay unchanged")
+    check("toe2-1.L" in mixamo, "missing Mixamo toe position")
+    check("toe2-1.R" in mixamo, "missing Mixamo toe position")
+
+
 def test_source_rig_data() -> None:
     """The reference MakeHuman rig has to be complete enough to place bones.
 

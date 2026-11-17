@@ -92,9 +92,10 @@ silently when you press *Estimate pose*.
 | SAM 3D Face | Runs the MediaPipe face pipeline and applies the 52 ARKit blendshapes |
 
 Bone names are translated through a rig preset: **MakeHuman / MPFB2** (the
-default, exact match), **Rigify (FK)**, **Auto detect** (ignores case and
-separators) or **Custom map** (a JSON object).  Shape key names are matched by
-name and through a table of common aliases; a custom map is available too.
+default, exact match), **Mixamo**, **Rigify (FK)**, **Auto detect** (ignores
+case and separators) or **Custom map** (a JSON object).  Shape key names are
+matched by name and through a table of common aliases; a custom map is
+available too.
 
 ### The Rigify preset
 
@@ -121,6 +122,27 @@ as before.  The Rigify preset matches the MakeHuman rig to 1.6° on the MPFB2
 pair of rigs and to 3.1° on the Rigify human of Blender, which rests in the
 T-pose and was off by 23.6° before.
 
+### The Mixamo preset
+
+The **Mixamo** preset drives MPFB2's `Mixamo` and `Mixamo (unity extensions)`
+rigs as well as standard `mixamorig:*` FBX imports.  It maps MakeHuman's
+two-bone arm and leg segments onto Mixamo's single bones and maps all three
+bones of every thumb, index, middle, ring and pinky chain.  The 52 core
+Mixamo bones are driven; the Unity-only root, breast, face and buttock bones
+stay at rest.
+
+Assigning an armature whose bones use the `mixamorig:` namespace selects the
+preset automatically.  The `Auto detect` preset does the same at pose time.
+
+Mixamo's horizontal T-pose and the Unity extension's A-pose are aligned from
+the MakeHuman source chords.  The source supplies the bone direction while
+the target keeps its own roll convention, so the existing target-roll
+preservation is unchanged.  The headless Blender test drives all 52 core
+bones on both variants and verifies every chord and the elbow/knee bend axes
+within 2°.  The captured MPFB2 hierarchy and rest coordinates live in
+`addon/tests/assets/mpfb2_mixamo_rigs.json` and can be regenerated headlessly
+with `tools/dump_mpfb_mixamo_rigs.py`.
+
 ## Model download
 
 ```fish
@@ -140,9 +162,10 @@ pixi run download-full       # models/sam3d-body-vith/ (body + hands)
 ## Tests
 
 ```fish
-pixi run test          # 22 ctest suites: engine, CLI and extension
+pixi run test          # 23 ctest suites: engine, CLI and extension
 pixi run test-extension   # rig presets and the blendshape alias table
 pixi run test-blender     # applies a real pose to a rig inside Blender
+pixi run test-mixamo      # drives MPFB2's Mixamo and Mixamo Unity rigs
 ```
 
 The Blender integration test builds an armature from the pose's own bone
