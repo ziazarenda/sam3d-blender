@@ -19,7 +19,7 @@ import re
 import sys
 
 import bpy
-from mathutils import Matrix, Quaternion
+from mathutils import Matrix, Quaternion, Vector
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "addon"))
@@ -35,8 +35,12 @@ def check(condition: bool, message: str) -> None:
         FAILURES.append(message)
 
 
-def build_armature(parents: dict, names: list) -> bpy.types.Object:
-    """Creates an armature whose bones all share the same rest orientation."""
+def build_armature(parents: dict, names: list, roll_step: float = 0.0) -> bpy.types.Object:
+    """Creates an armature whose bones follow the given hierarchy.
+
+    `roll_step` rolls every bone by that many radians per level of the
+    hierarchy, which gives the bones different rest orientations.
+    """
     armature_data = bpy.data.armatures.new("SAM3DTestRig")
     obj = bpy.data.objects.new("SAM3DTestRig", armature_data)
     bpy.context.collection.objects.link(obj)
@@ -61,6 +65,7 @@ def build_armature(parents: dict, names: list) -> bpy.types.Object:
         bone = edit_bones.new(name)
         bone.head = (0.0, depth * length, 0.0)
         bone.tail = (0.0, (depth + 1) * length, 0.0)
+        bone.roll = roll_step * depth
         bone.use_connect = False
 
     for name in names:
@@ -70,6 +75,14 @@ def build_armature(parents: dict, names: list) -> bpy.types.Object:
 
     bpy.ops.object.mode_set(mode="OBJECT")
     return obj
+
+
+def _world_error(got: Matrix, expected: Matrix) -> float:
+    return max(
+        abs(got[row][col] - expected[row][col])
+        for row in range(3)
+        for col in range(3)
+    )
 
 
 def test_pose_application(pose_path: str) -> None:
@@ -106,12 +119,91 @@ def test_pose_application(pose_path: str) -> None:
         accumulated[pb.name] = world
 
         expected = Quaternion(world_raw[mapping[pb.name]]).to_matrix()
-        error = max(
-            abs(world[row][col] - expected[row][col])
-            for row in range(3)
-            for col in range(3)
-        )
+        error = _world_error(world, expected)
         check(error < 1e-3, f"world rotation mismatch for {pb.name}: {error:.6f}")
+
+    bpy.data.objects.remove(armature, do_unlink=True)
+
+
+def test_pose_application_with_rest_orientations(pose_path: str) -> None:
+    """A rig whose bones rest in different orientations.
+
+    The delta of the retargeter is a world frame rotation, so it goes on the
+    left of the rest orientation: the bone has to end up in
+    ``delta * rest`` and not in the delta itself.
+    """
+    with open(pose_path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+
+    person = (data.get("people") or [data])[0]
+    parents = person.get("bone_parents") or {}
+    world_raw = person.get("bone_world_rotations") or {}
+
+    names = [name for name in world_raw if name in rigs.MAKEHUMAN_BONES]
+    armature = build_armature(parents, names, roll_step=0.25)
+
+    mapping = rigs.resolve("makehuman", names, [b.name for b in armature.pose.bones], "")
+    pose_applier.apply_pose(armature, person, mapping)
+    bpy.context.view_layer.update()
+
+    for pb in pose_applier._hierarchy_order(armature):
+        if pb.name not in mapping:
+            continue
+        delta = Quaternion(world_raw[pb.name]).to_matrix()
+        rest = pb.bone.matrix_local.to_3x3()
+        expected = delta @ rest
+        error = _world_error(pb.matrix.to_3x3(), expected)
+        check(error < 1e-3, f"world orientation mismatch for {pb.name}: {error:.6f}")
+
+    bpy.data.objects.remove(armature, do_unlink=True)
+
+
+def test_pose_application_with_source_rig(pose_path: str) -> None:
+    """The pose of a rig that rests in another pose than the source rig.
+
+    The delta is relative to the rest orientation of the source bone, so the
+    target bone has to end up in ``delta * source_rest`` even when the target
+    rig rests somewhere else.
+    """
+    with open(pose_path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+
+    person = (data.get("people") or [data])[0]
+    parents = person.get("bone_parents") or {}
+    world_raw = person.get("bone_world_rotations") or {}
+
+    names = [name for name in world_raw if name in rigs.MAKEHUMAN_BONES]
+    armature = build_armature(parents, names, roll_step=0.25)
+
+    # A source rig that rests in the same bones, twisted around their own
+    # axis: the twist is what tells the two rest orientations apart.
+    orientations = {}
+    positions = {}
+    for bone in armature.data.bones:
+        rest = bone.matrix_local.to_3x3()
+        axis = rest @ Vector((0.0, 1.0, 0.0))
+        orientations[bone.name] = tuple(
+            Quaternion(axis, 0.4) @ rest.to_quaternion()
+        )
+        positions[bone.name] = (
+            tuple(bone.head_local),
+            tuple(bone.tail_local),
+        )
+
+    mapping = rigs.resolve("makehuman", names, [b.name for b in armature.pose.bones], "")
+    source_rig = {"orientations": orientations, "positions": positions}
+
+    pose_applier.apply_pose(armature, person, mapping, source_rig=source_rig)
+    bpy.context.view_layer.update()
+
+    for pb in pose_applier._hierarchy_order(armature):
+        if pb.name not in mapping:
+            continue
+        delta = Quaternion(world_raw[pb.name]).to_matrix()
+        source_rest = Quaternion(orientations[pb.name]).to_matrix()
+        expected = delta @ source_rest
+        error = _world_error(pb.matrix.to_3x3(), expected)
+        check(error < 1e-3, f"world orientation mismatch for {pb.name}: {error:.6f}")
 
     bpy.data.objects.remove(armature, do_unlink=True)
 
@@ -377,6 +469,8 @@ def main() -> int:
         test_detect_repo_operator()
         test_panel_draw()
     test_pose_application(args[0])
+    test_pose_application_with_rest_orientations(args[0])
+    test_pose_application_with_source_rig(args[0])
     test_face_application(args[1])
 
     if FAILURES:

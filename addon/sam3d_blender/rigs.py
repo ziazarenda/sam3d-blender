@@ -8,7 +8,9 @@ different rig needs a translation table, which this module provides:
     The identity mapping.  A MakeHuman or MPFB2 default armature already uses
     these names.
 ``rigify``
-    The FK deform bones of a Rigify human metarig.
+    The control bones of a Rigify human rig.  The deform bones of a Rigify
+    rig are driven by constraints, so they cannot be posed directly; the
+    controls in front of them have to be moved instead.
 ``auto``
     Name based matching that ignores case and the ``.``/``-``/``_``
     separators, plus a small alias table for the common naming styles.
@@ -19,6 +21,7 @@ different rig needs a translation table, which this module provides:
 from __future__ import annotations
 
 import json
+import pathlib
 import re
 from typing import Iterable, Mapping
 
@@ -50,41 +53,146 @@ MAKEHUMAN_BONES = (
     "finger5-1.R", "finger5-2.R", "finger5-3.R",
 )
 
-# Rigify FK deform bones.
-_RIGIFY = {
-    "root": "root",
-    "spine01": "spine", "spine02": "spine.001", "spine03": "spine.002",
-    "spine04": "spine.003", "spine05": "spine.004",
-    "neck01": "neck", "neck02": "neck.001", "neck03": "neck.002",
-    "head": "head",
-    "clavicle.L": "clavicle.L", "clavicle.R": "clavicle.R",
-    "shoulder01.L": "shoulder.L", "shoulder01.R": "shoulder.R",
-    "upperarm01.L": "upper_arm.L", "upperarm02.L": "upper_arm.L",
-    "upperarm01.R": "upper_arm.R", "upperarm02.R": "upper_arm.R",
-    "lowerarm01.L": "forearm.L", "lowerarm02.L": "forearm.L",
-    "lowerarm01.R": "forearm.R", "lowerarm02.R": "forearm.R",
-    "wrist.L": "hand.L", "wrist.R": "hand.R",
-    "upperleg01.L": "thigh.L", "upperleg02.L": "thigh.L",
-    "upperleg01.R": "thigh.R", "upperleg02.R": "thigh.R",
-    "lowerleg01.L": "shin.L", "lowerleg02.L": "shin.L",
-    "lowerleg01.R": "shin.R", "lowerleg02.R": "shin.R",
-    "foot.L": "foot.L", "foot.R": "foot.R",
-    "toe2-1.L": "toe.L", "toe2-1.R": "toe.R",
-    "metacarpal1.L": "hand.L", "metacarpal2.L": "hand.L",
-    "metacarpal3.L": "hand.L", "metacarpal4.L": "hand.L",
-    "metacarpal1.R": "hand.R", "metacarpal2.R": "hand.R",
-    "metacarpal3.R": "hand.R", "metacarpal4.R": "hand.R",
-    "finger1-1.L": "thumb_01.L", "finger1-2.L": "thumb_02.L", "finger1-3.L": "thumb_03.L",
-    "finger1-1.R": "thumb_01.R", "finger1-2.R": "thumb_02.R", "finger1-3.R": "thumb_03.R",
-    "finger2-1.L": "index_01.L", "finger2-2.L": "index_02.L", "finger2-3.L": "index_03.L",
-    "finger2-1.R": "index_01.R", "finger2-2.R": "index_02.R", "finger2-3.R": "index_03.R",
-    "finger3-1.L": "middle_01.L", "finger3-2.L": "middle_02.L", "finger3-3.L": "middle_03.L",
-    "finger3-1.R": "middle_01.R", "finger3-2.R": "middle_02.R", "finger3-3.R": "middle_03.R",
-    "finger4-1.L": "ring_01.L", "finger4-2.L": "ring_02.L", "finger4-3.L": "ring_03.L",
-    "finger4-1.R": "ring_01.R", "finger4-2.R": "ring_02.R", "finger4-3.R": "ring_03.R",
-    "finger5-1.L": "pinky_01.L", "finger5-2.L": "pinky_02.L", "finger5-3.L": "pinky_03.L",
-    "finger5-1.R": "pinky_01.R", "finger5-2.R": "pinky_02.R", "finger5-3.R": "pinky_03.R",
+# Rigify prefixes the bones it generates.  Blender 5.x uses "DEF-" for the
+# deforming bones, "ORG-" for the original metarig bones and "MCH-" for the
+# mechanism bones; MPFB2's Rigify rig and Blender 4.x use plain names.
+_RIGIFY_PREFIXES = ("DEF-", "ORG-", "MCH-")
+
+# The MakeHuman torso from the pelvis up: the root, the five spine bones
+# (spine05 is the lowest one), the three neck bones and the head.
+TORSO_CHAIN = (
+    "root",
+    "spine05", "spine04", "spine03", "spine02", "spine01",
+    "neck01", "neck02", "neck03",
+    "head",
+)
+
+# The spine bones of the source, from the pelvis up.
+SOURCE_SPINE = ("spine05", "spine04", "spine03", "spine02", "spine01")
+
+# The Rigify controls that drive the deform bones.
+#
+# A generated Rigify rig puts its deforming bones ("DEF-...") behind a stack
+# of constraints (COPY_TRANSFORMS, DAMPED_TRACK, STRETCH_TO), so a deform
+# bone cannot be posed directly: the rotation would be overridden.  The
+# controls in front of them have to be moved instead.
+#
+# The controls of a limb are the FK controls.  One FK control spans a whole
+# anatomical segment - ``upper_arm_fk`` reaches from the shoulder to the
+# wrist - while MakeHuman splits the same segment over two bones
+# (``upperarm01`` + ``upperarm02``).  The retargeter emits the same world
+# rotation for both bones of a segment, so both of them are mapped onto the
+# single control of that segment.
+#
+# The table lists the MakeHuman bones of a segment and the candidate names of
+# the control that drives it; the first candidate that exists in the rig wins.
+_RIGIFY_SEGMENTS = {
+    "clavicle": (("clavicle", "shoulder01"), ("shoulder", "clavicle")),
+    "upperarm": (("upperarm01", "upperarm02"), ("upper_arm_fk",)),
+    "lowerarm": (("lowerarm01", "lowerarm02"), ("forearm_fk",)),
+    "wrist": (("wrist",), ("hand_fk",)),
+    "upperleg": (("upperleg01", "upperleg02"), ("thigh_fk",)),
+    "lowerleg": (("lowerleg01", "lowerleg02"), ("shin_fk",)),
+    "foot": (("foot",), ("foot_fk",)),
+    "toe2-1": (("toe2-1",), ("toe_fk",)),
 }
+
+# The fingers are driven by their own controls, which are not part of the
+# aim mechanism and can therefore be moved directly.
+_RIGIFY_FINGERS = {
+    "finger1-1": ("thumb.01", "thumb_01"),
+    "finger1-2": ("thumb.02", "thumb_02"),
+    "finger1-3": ("thumb.03", "thumb_03"),
+    "finger2-1": ("f_index.01", "index_01"),
+    "finger2-2": ("f_index.02", "index_02"),
+    "finger2-3": ("f_index.03", "index_03"),
+    "finger3-1": ("f_middle.01", "middle_01"),
+    "finger3-2": ("f_middle.02", "middle_02"),
+    "finger3-3": ("f_middle.03", "middle_03"),
+    "finger4-1": ("f_ring.01", "ring_01"),
+    "finger4-2": ("f_ring.02", "ring_02"),
+    "finger4-3": ("f_ring.03", "ring_03"),
+    "finger5-1": ("f_pinky.01", "pinky_01"),
+    "finger5-2": ("f_pinky.02", "pinky_02"),
+    "finger5-3": ("f_pinky.03", "pinky_03"),
+}
+
+# The controls of the spine, the neck and the head.
+_RIGIFY_TORSO = {
+    "root": ("root",),
+    "neck01": ("neck",),
+    "neck02": ("neck",),
+    "neck03": ("neck",),
+    "head": ("head", "ORG-face"),
+}
+
+# The chains the spine controls can be built from, best first.
+_RIGIFY_SPINE_CHAINS = ("tweak_spine", "spine_fk", "spine")
+
+# The rest orientations of the reference MakeHuman rig, written by
+# tools/export_makehuman_rest.py.  The deltas of the retargeter are relative
+# to these orientations, so a rig that rests in a different pose than
+# MakeHuman - a Rigify human in the T-pose for example - needs them to end
+# up in the same world orientation as the MakeHuman rig.
+_REST_DATA = pathlib.Path(__file__).with_name("data") / "makehuman_rest.json"
+
+# The bones whose rest orientation is a convention of the rig instead of an
+# anatomical direction.  The root bone of the MakeHuman rig lies flat at the
+# pelvis and points forward while the Rigify root stands upright, and the
+# MakeHuman pelvis points sideways while the Rigify hips point backwards:
+# the direction of those bones says nothing about the body.  Their deltas are
+# global rotations, so they are applied to the rest orientation of the
+# target rig.
+_GLOBAL_SOURCE_BONES = ("root", "pelvis.L", "pelvis.R")
+
+_source_rest_cache: dict | None = None
+
+
+def source_rig_data() -> dict:
+    """The reference MakeHuman rig: rest orientations and bone positions.
+
+    Returns ``{"orientations": {bone: (w, x, y, z)},
+    "positions": {bone: ((hx, hy, hz), (tx, ty, tz))}}``.  The deltas of the
+    retargeter are relative to the rest orientations of that rig, so a rig
+    that rests in a different pose than MakeHuman - a Rigify human in the
+    T-pose for example - needs them to end up in the same world orientation
+    as the MakeHuman rig.
+
+    The bones listed in ``_GLOBAL_SOURCE_BONES`` are left out, because their
+    rest orientation is a convention of the rig and not an anatomical
+    direction.  Empty dictionaries are returned when the data file is
+    missing.
+    """
+    global _source_rest_cache
+    if _source_rest_cache is None:
+        _source_rest_cache = {"orientations": {}, "positions": {}}
+        try:
+            with open(_REST_DATA, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            data = {}
+
+        for name, values in (data.get("bones") or {}).items():
+            if name in _GLOBAL_SOURCE_BONES:
+                continue
+            if isinstance(values, list) and len(values) == 4:
+                _source_rest_cache["orientations"][name] = tuple(
+                    float(value) for value in values
+                )
+
+        for name, values in (data.get("positions") or {}).items():
+            if name in _GLOBAL_SOURCE_BONES:
+                continue
+            if (
+                isinstance(values, list)
+                and len(values) == 2
+                and all(len(point) == 3 for point in values)
+            ):
+                _source_rest_cache["positions"][name] = tuple(
+                    tuple(float(value) for value in point) for point in values
+                )
+
+    return _source_rest_cache
 
 # Source stem -> target stem, used by the auto matcher.
 _ALIASES = {
@@ -153,6 +261,155 @@ def load_custom_mapping(text: str) -> dict:
     return mapping
 
 
+def _strip_rigify_prefix(name: str) -> str:
+    """Removes the DEF-/ORG-/MCH- prefix a Rigify bone may carry."""
+    for prefix in _RIGIFY_PREFIXES:
+        if name.startswith(prefix):
+            return name[len(prefix):]
+    return name
+
+
+def _numbered_chain(names: list, base: str) -> list:
+    """The bones called `base`, `base.001`, ... ordered by their number."""
+    found = []
+    for name in names:
+        key = _strip_rigify_prefix(name)
+        stem, _, number = key.partition(".")
+        if stem != base:
+            continue
+        found.append((int(number) if number.isdigit() else 0, name))
+    found.sort()
+    return [name for _, name in found]
+
+
+def _spine_controls(target_bones: list, bases: tuple = ()) -> list:
+    """The chain of spine controls of a Rigify rig, from the pelvis up.
+
+    `bases` limits the search to the given control families; by default the
+    first family that the rig has is used.
+    """
+    for base in (bases or _RIGIFY_SPINE_CHAINS):
+        chain = _numbered_chain(target_bones, base)
+        if chain:
+            return chain
+    return []
+
+
+def _distribute_chain(source_chain: list, target_chain: list) -> dict:
+    """Spreads the source chain over the target chain.
+
+    The source and the target rarely have the same number of bones, so the
+    source bones are spread proportionally.  Because the pose is applied
+    through absolute world rotations, a target bone that stands in for two
+    source bones simply takes the later one's rotation and the skipped bend
+    is folded into it - no motion is lost.
+
+    The chain stays contiguous: the target bones never skip a source bone in
+    the middle, otherwise the skipped bone would keep its rest orientation
+    and break the chain.
+    """
+    mapping: dict = {}
+    if not source_chain or not target_chain:
+        return mapping
+
+    count = len(source_chain)
+    positions = len(target_chain)
+    used: set = set()
+
+    for index, target in enumerate(target_chain):
+        if positions == 1:
+            source_index = 0
+        else:
+            source_index = int(-(-index * (count - 1) // (positions - 1)))
+            source_index = max(0, min(count - 1, source_index))
+        source = source_chain[source_index]
+        if source in used:
+            # The target has more bones than the source; the extra ones stay
+            # at the end of the chain and follow their parent.
+            continue
+        used.add(source)
+        mapping[source] = target
+
+    return mapping
+
+
+def _rigify_mapping(source_bones: list, target_bones: list) -> dict:
+    """Maps the MakeHuman bones onto the controls of a Rigify rig.
+
+    The spine is matched by position, not by name: MakeHuman counts its
+    spine bones from the neck down (``spine01`` is the top one) while Rigify
+    counts them from the pelvis up (``spine`` is the bottom one), so a plain
+    name table turns the torso upside down.
+
+    The limbs are matched by segment: both MakeHuman bones of a segment go
+    to the single FK control that drives that segment.
+    """
+    available = set(target_bones)
+    mapping: dict = {}
+
+    # The torso: root, spine, neck and head.
+    for source, candidates in _RIGIFY_TORSO.items():
+        if source not in source_bones:
+            continue
+        for candidate in candidates:
+            if candidate in available:
+                mapping[source] = candidate
+                break
+
+    source_spine = [name for name in SOURCE_SPINE if name in source_bones]
+    target_spine = _spine_controls(target_bones)
+    mapping.update(_distribute_chain(source_spine, target_spine))
+
+    # A Rigify spine has two layers: the "fk" controls give the spine its
+    # shape and the "tweak" controls twist the individual bones.  Both have
+    # to be moved for the spine to follow the source pose.
+    target_spine_fk = _spine_controls(target_bones, ("spine_fk",))
+    if target_spine_fk and target_spine:
+        for source, fk in _distribute_chain(source_spine, target_spine_fk).items():
+            tweak = mapping.get(source)
+            if tweak is None or tweak == fk:
+                mapping[source] = fk
+            elif isinstance(tweak, list):
+                tweak.append(fk)
+            else:
+                mapping[source] = [tweak, fk]
+
+    # The limbs: every bone of a segment goes to the control of that segment.
+    for _segment, (stems, candidates) in _RIGIFY_SEGMENTS.items():
+        for side in ("L", "R"):
+            target = None
+            for candidate in candidates:
+                name = f"{candidate}.{side}"
+                if name in available:
+                    target = name
+                    break
+            if target is None:
+                continue
+            for stem_name in stems:
+                source = f"{stem_name}.{side}"
+                if source in source_bones:
+                    mapping[source] = target
+
+    # The pelvis bones of MakeHuman drive the hips control of Rigify.
+    for source in ("pelvis.L", "pelvis.R"):
+        if source in source_bones and "hips" in available:
+            mapping[source] = "hips"
+
+    # The fingers.
+    for stem_name, candidates in _RIGIFY_FINGERS.items():
+        for side in ("L", "R"):
+            source = f"{stem_name}.{side}"
+            if source not in source_bones:
+                continue
+            for candidate in candidates:
+                target = f"{candidate}.{side}"
+                if target in available:
+                    mapping[source] = target
+                    break
+
+    return mapping
+
+
 def _auto_mapping(source_bones: Iterable[str], target_bones: Iterable[str]) -> dict:
     """Matches bones by name, ignoring case, separators and side spelling."""
     by_normalized: dict[str, str] = {}
@@ -210,13 +467,7 @@ def resolve(
         return {source: mapping[source] for source in source_bones if source in mapping}
 
     if preset == "rigify":
-        candidates = _RIGIFY
-        mapping = {}
-        for source in source_bones:
-            target = candidates.get(source)
-            if target and target in target_bones:
-                mapping[source] = target
-        return mapping
+        return _rigify_mapping(source_bones, target_bones)
 
     if preset == "auto":
         return _auto_mapping(source_bones, target_bones)
@@ -226,9 +477,24 @@ def resolve(
     return {source: source for source in source_bones if source in available}
 
 
+def enable_fk(armature) -> int:
+    """Switches every Rigify limb of the rig into FK mode.
+
+    Rigify drives the limbs with inverse kinematics by default and the FK
+    controls are ignored while the IK is active, so the pose would be lost.
+    Returns the number of switches that were flipped.
+    """
+    count = 0
+    for pb in armature.pose.bones:
+        if "IK_FK" in pb.keys():
+            pb["IK_FK"] = 1.0
+            count += 1
+    return count
+
+
 PRESET_ITEMS = (
     ("makehuman", "MakeHuman / MPFB2", "The default MakeHuman rig, names match exactly"),
-    ("rigify", "Rigify (FK)", "The FK deform bones of a Rigify human metarig"),
+    ("rigify", "Rigify (FK)", "The control bones of a Rigify human rig"),
     ("auto", "Auto detect", "Match bone names ignoring case and separators"),
     ("custom", "Custom map", "A JSON object mapping source bone names to rig bones"),
 )
