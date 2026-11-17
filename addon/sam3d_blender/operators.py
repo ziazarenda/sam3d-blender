@@ -146,11 +146,14 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
             self.report({"ERROR"}, "Model bundle missing: " + bundle)
             return {"CANCELLED"}
 
+        target_bones = [bone.name for bone in armature.pose.bones]
+        preset = rigs.effective_preset(settings.rig_preset, target_bones)
+
         try:
             mapping = rigs.resolve(
-                settings.rig_preset,
+                preset,
                 rigs.MAKEHUMAN_BONES,
-                [bone.name for bone in armature.pose.bones],
+                target_bones,
                 settings.custom_bone_map,
             )
         except ValueError as exc:
@@ -161,20 +164,21 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
             self.report({"ERROR"}, "No bones could be mapped; change the rig preset")
             return {"CANCELLED"}
 
-        if settings.rig_preset == "rigify":
+        if preset == "rigify":
             # Rigify drives the limbs with IK by default and ignores the FK
             # controls while the IK is active.
             rigs.enable_fk(armature)
 
         # The deltas of the retargeter are relative to the rest orientation
-        # of the MakeHuman bones.  A Rigify rig does not necessarily rest in
-        # the same pose, so the source rig supplies the bone directions while
-        # the target rig keeps its own roll convention.
-        source_rig = (
-            rigs.source_rig_data()
-            if settings.rig_preset == "rigify"
-            else None
-        )
+        # of the MakeHuman bones.  Rigify and Mixamo rigs do not necessarily
+        # rest in the same pose, so the source rig supplies the bone
+        # directions while the target rig keeps its own roll convention.
+        if preset == "rigify":
+            source_rig = rigs.source_rig_data()
+        elif preset == "mixamo":
+            source_rig = rigs.mixamo_source_rig_data()
+        else:
+            source_rig = None
 
         bbox = None
         if settings.use_manual_bbox:

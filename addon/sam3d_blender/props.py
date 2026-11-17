@@ -16,9 +16,27 @@ from bpy.props import (
 from . import rigs
 
 
+def _armature_updated(self, context) -> None:
+    """Selects the Mixamo preset when a Mixamo armature is assigned."""
+    armature = self.armature
+    if armature is None or armature.type != "ARMATURE":
+        return
+
+    detected = rigs.detect_preset(bone.name for bone in armature.pose.bones)
+    if detected:
+        self.rig_preset = detected
+    elif self.rig_preset == "mixamo":
+        # Do not leave a stale Mixamo mapping on a different rig.
+        self.rig_preset = "makehuman"
+
+
 class SAM3D_PG_settings(bpy.types.PropertyGroup):
     image_path: StringProperty(name="Reference image", subtype="FILE_PATH")
-    armature: PointerProperty(name="Armature", type=bpy.types.Object)
+    armature: PointerProperty(
+        name="Armature",
+        type=bpy.types.Object,
+        update=_armature_updated,
+    )
     face_mesh: PointerProperty(name="Face mesh", type=bpy.types.Object)
 
     rig_preset: EnumProperty(
