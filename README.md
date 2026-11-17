@@ -96,6 +96,31 @@ default, exact match), **Rigify (FK)**, **Auto detect** (ignores case and
 separators) or **Custom map** (a JSON object).  Shape key names are matched by
 name and through a table of common aliases; a custom map is available too.
 
+### The Rigify preset
+
+A generated Rigify rig puts its deform bones behind a stack of constraints,
+so a deform bone cannot be posed directly: the rotation would be overridden
+by the mechanism.  The preset therefore drives the controls in front of them.
+
+* The limbs are driven through their **FK controls**, one control per
+  anatomical segment (`upper_arm_fk` spans shoulder to wrist, `thigh_fk` spans
+  hip to ankle).  `IK_FK` is set to 1.0 on `upper_arm_parent` and
+  `thigh_parent`, otherwise the inverse kinematics swallows the pose.
+* The spine is driven through both of its layers: the `tweak_spine` controls
+  twist the individual bones, the `spine_fk` controls give the spine its
+  shape.
+* The deltas of the retargeter are relative to the rest orientation of the
+  MakeHuman bones, so the extension ships the rest orientations of a
+  reference MakeHuman rig (`addon/sam3d_blender/data/makehuman_rest.json`).
+  A rig that rests in another pose than MakeHuman - a Rigify human in the
+  T-pose - then ends up in the same world orientation as the MakeHuman rig.
+  The reference data is written by `tools/export_makehuman_rest.py`.
+
+The MakeHuman preset is unaffected by all of this: it produces the same pose
+as before.  The Rigify preset matches the MakeHuman rig to 1.6° on the MPFB2
+pair of rigs and to 3.1° on the Rigify human of Blender, which rests in the
+T-pose and was off by 23.6° before.
+
 ## Model download
 
 ```fish
