@@ -40,8 +40,12 @@ or a custom one.
 
 from __future__ import annotations
 
+import math
+
 import bpy
 from mathutils import Matrix, Quaternion, Vector
+
+from . import rigs
 
 
 def _world_rotations(pose_data: dict) -> dict:
@@ -53,6 +57,40 @@ def _world_rotations(pose_data: dict) -> dict:
             w, x, y, z = values
             rotations[name] = Quaternion((w, x, y, z)).to_matrix()
     return rotations
+
+
+def _masked_sources(pose_data: dict) -> set:
+    """The source bones the retargeter replaced by their parent's rotation.
+
+    With ``Mask offscreen bones`` on, a bone that falls outside the frame
+    keeps the rest angle it has against its parent: the retargeter writes the
+    parent's world rotation into it.  Feeding that rotation to the target
+    bone would still swing it, because the target's own rest direction
+    differs from the source's - Mixamo's foot does not point where the
+    MakeHuman foot points.  Such a bone is therefore left out of the pose
+    altogether and the target keeps its rest angle, which is what "masked"
+    has to mean for every rig.
+
+    A bone is recognised by the pair the retargeter emits for it: it reports
+    itself invisible and carries exactly its parent's world rotation.
+    Payloads without visibility information mask nothing.
+    """
+    if not pose_data.get("offscreen_masked"):
+        return set()
+
+    rotations = pose_data.get("bone_world_rotations") or {}
+    parents = pose_data.get("bone_parents") or {}
+    visibility = pose_data.get("bone_visibility") or {}
+
+    masked = set()
+    for name, values in rotations.items():
+        if visibility.get(name) is not False:
+            continue
+        parent = parents.get(name)
+        inherited = rotations.get(parent) if parent else None
+        if inherited is not None and list(values) == list(inherited):
+            masked.add(name)
+    return masked
 
 
 def _source_depths(pose_data: dict) -> dict:
@@ -160,7 +198,84 @@ def _same_rotation(a: Quaternion, b: Quaternion) -> bool:
     return abs(a.dot(b)) > 1.0 - 1.0e-9
 
 
-def _source_rest_matrices(source_rig: dict | None, target_rest: dict) -> dict:
+def _chain_predicted_direction(chain: list, positions: dict, deltas: dict) -> Vector | None:
+    """The world direction the source chain points at once it is posed.
+
+    Every bone of the chain contributes its own delta, so a chain that
+    bends *inside* one target bone still reports that bend: the target
+    follows the chord of the posed chain rather than the rotation of its
+    deepest source bone alone.  A source bone without a delta stays at
+    rest, which is what the reference rig of the integration test does.
+    """
+    total = Vector((0.0, 0.0, 0.0))
+    for name in chain:
+        entry = positions.get(name)
+        if entry is None:
+            return None
+        head, tail = entry
+        segment = Vector(tail) - Vector(head)
+        delta = deltas.get(name)
+        total += delta @ segment if delta is not None else segment
+    if total.length < 1.0e-6:
+        return None
+    total.normalize()
+    return total
+
+
+def _swing_between(source: Vector, target: Vector, fallback_axis: Vector) -> Matrix | None:
+    """The rotation that takes `source` onto `target`, or None if it is none.
+
+    ``rotation_difference`` picks an arbitrary axis when the two directions
+    are opposite, which would flip the bone around at random; the near-180
+    case therefore rotates about a perpendicular of its own instead.
+    """
+    dot = max(-1.0, min(1.0, source.dot(target)))
+    if dot > 1.0 - 1.0e-9:
+        return None
+    if dot < -1.0 + 1.0e-9:
+        axis = fallback_axis.cross(source)
+        if axis.length < 1.0e-6:
+            axis = source.cross(Vector((1.0, 0.0, 0.0)))
+            if axis.length < 1.0e-6:
+                axis = source.cross(Vector((0.0, 0.0, 1.0)))
+        axis.normalize()
+        return Quaternion(axis, math.pi).to_matrix()
+    return source.rotation_difference(target).to_matrix()
+
+
+def _predict_chord(base: Matrix, chain: list, positions: dict, deltas: dict) -> Matrix:
+    """Rewrites the rest matrix so ``deepest_delta @ base`` aims the bone
+    along the posed chord of its chain.
+
+    The caller forms ``desired = delta @ base`` with the world delta of the
+    chain's deepest source bone.  Substituting ``base = D^-1 S D base`` makes
+    that ``S D base``, and ``S`` is the swing from ``D @ rest_chord`` to the
+    chain's posed chord, so the result points exactly along the chord while
+    keeping the target's own roll.  For a chain of one bone - and for a
+    chain whose delta is the whole story anyway - ``S`` is the identity and
+    the matrix comes back unchanged, which is what keeps the Rigify and
+    MakeHuman behaviour byte for byte the same.
+    """
+    delta = deltas.get(chain[-1])
+    if delta is None:
+        return base
+
+    direction = base @ Vector((0.0, 1.0, 0.0))
+    predicted = _chain_predicted_direction(chain, positions, deltas)
+    if predicted is None:
+        return base
+
+    swing = _swing_between(delta @ direction, predicted, direction)
+    if swing is None:
+        return base
+    return delta.inverted() @ swing @ delta @ base
+
+
+def _source_rest_matrices(
+    source_rig: dict | None,
+    target_rest: dict,
+    deltas: dict | None = None,
+) -> dict:
     """The rest orientation to use for every target bone.
 
     A target bone that stands for a chain of source bones is swung to the
@@ -187,6 +302,9 @@ def _source_rest_matrices(source_rig: dict | None, target_rest: dict) -> dict:
         return {}
 
     matrices: dict[str, Matrix] = {}
+    predicted_chord = bool(source_rig.get("predicted_chord"))
+    deltas = deltas or {}
+
     for name, chain in _source_chains(source_rig).items():
         head = positions.get(chain[0])
         tail = positions.get(chain[-1])
@@ -204,7 +322,12 @@ def _source_rest_matrices(source_rig: dict | None, target_rest: dict) -> dict:
         # its own axis.
         axis = rest @ Vector((0.0, 1.0, 0.0))
         align = axis.rotation_difference(direction)
-        matrices[name] = align.to_matrix() @ rest
+        base = align.to_matrix() @ rest
+
+        if predicted_chord:
+            base = _predict_chord(base, chain, positions, deltas)
+
+        matrices[name] = base
 
     return matrices
 
@@ -232,6 +355,93 @@ def _source_chains(source_rig: dict) -> dict:
     }
 
 
+def _lowest_z(armature) -> float | None:
+    """Lowest world point of the geometry this armature deforms.
+
+    The ground is a plane at ``z = 0``, so a character only stands on it
+    when its lowest vertex reaches that plane.  The mesh is what the viewer
+    sees and it hangs further down than any bone - the heel sits below the
+    toe bone - so it is preferred; a rig with no mesh attached falls back to
+    the skeleton.
+    """
+    meshes = [
+        obj
+        for obj in bpy.data.objects
+        if obj.type == "MESH"
+        and any(
+            modifier.type == "ARMATURE" and modifier.object is armature
+            for modifier in obj.modifiers
+        )
+    ]
+    depsgraph = None
+    lowest = None
+    for obj in meshes:
+        if depsgraph is None:
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+        evaluated = obj.evaluated_get(depsgraph)
+        matrix = evaluated.matrix_world
+        vertices = evaluated.data.vertices
+        if not vertices:
+            continue
+        if matrix == Matrix.Identity(4):
+            value = min(vertex.co.z for vertex in vertices)
+        else:
+            value = min((matrix @ vertex.co).z for vertex in vertices)
+        if lowest is None or value < lowest:
+            lowest = value
+    if lowest is not None:
+        return lowest
+
+    points = [
+        value for pb in armature.pose.bones for value in (pb.head.z, pb.tail.z)
+    ]
+    return min(points) if points else None
+
+
+def _apply_root_height(armature, height: float) -> str | None:
+    """Lifts the rig so that the pelvis sits at `height` metres.
+
+    The retargeter reports the height of the pelvis joint, so the offset is
+    measured from the bone whose rest head is the pelvis - see
+    :func:`rigs.root_height_reference` - and written into a parentless global
+    control, which is what :func:`rigs.root_height_carrier` looks for.  The
+    offset is a world space vector and the bone's location lives in its own
+    rest frame, so it is rotated back into that frame first.
+
+    Landing the pelvis on its predicted height is not enough to keep the
+    character on the ground, though.  The hip sockets hang off the pelvis,
+    so they swing down by several centimetres as soon as it rotates, and a
+    leg that straightens out further than the rest pose did reaches below
+    the floor plane.  Whatever still pokes through the ground after the
+    height has been set is therefore lifted back onto it.
+
+    Returns the bone that was moved, or None when the rig has no usable pair.
+    """
+    bones = armature.data.bones
+    reference = rigs.root_height_reference(bones)
+    carrier = rigs.root_height_carrier(bones)
+    if reference is None or carrier is None:
+        return None
+    pb = armature.pose.bones.get(carrier)
+    if pb is None:
+        return None
+
+    rest = pb.bone.matrix_local.to_3x3()
+    offset = Vector((0.0, 0.0, float(height) - bones[reference].head_local.z))
+    if offset.length >= 1.0e-9:
+        pb.location = rest.inverted() @ offset
+        _refresh()
+
+    # The rig has to end up standing on the floor, not sunk into it.
+    lowest = _lowest_z(armature)
+    if lowest is not None and lowest < 0.0:
+        correction = rest.inverted() @ Vector((0.0, 0.0, -lowest))
+        pb.location = pb.location + correction
+        _refresh()
+
+    return carrier
+
+
 def apply_pose(
     armature,
     pose_data: dict,
@@ -251,7 +461,17 @@ def apply_pose(
         raise ValueError("The bone map is empty; check the rig preset")
 
     deltas = _world_rotations(pose_data)
-    primary = _pick_primary_sources(mapping, pose_data)
+    masked = _masked_sources(pose_data)
+    if masked and set(mapping) - masked:
+        # Masked sources are dropped from the search for the bone that drives
+        # a target, so a target whose deepest source is offscreen still falls
+        # back to a source that was seen.  The full map stays in place for
+        # the chains, whose rest positions are valid either way.
+        driving = {source: targets for source, targets in mapping.items()
+                   if source not in masked}
+    else:
+        driving = mapping
+    primary = _pick_primary_sources(driving, pose_data)
 
     if source_rig:
         source_rig = dict(source_rig)
@@ -261,7 +481,7 @@ def apply_pose(
     target_rest = {
         pb.name: pb.bone.matrix_local.to_3x3() for pb in armature.pose.bones
     }
-    rest_matrices = _source_rest_matrices(source_rig, target_rest)
+    rest_matrices = _source_rest_matrices(source_rig, target_rest, deltas)
 
     target_pose: dict[str, tuple] = {}
     for target, source in primary.items():
@@ -314,16 +534,15 @@ def apply_pose(
 
             if _pass == 0:
                 applied += 1
-                if apply_root_height and pb.name == "root" and root_translation is not None:
-                    rest_z = pb.bone.head_local.z
-                    arm_delta = Vector((0.0, 0.0, float(root_translation[2]) - rest_z))
-                    pb.location = rest.inverted() @ arm_delta
 
             # The children need the new orientation of this bone.
             _refresh()
 
         if not changed:
             break
+
+    if apply_root_height and root_translation is not None:
+        _apply_root_height(armature, float(root_translation[2]))
 
     return applied
 

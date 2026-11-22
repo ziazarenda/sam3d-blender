@@ -171,8 +171,17 @@ _MIXAMO_FINGERS = {
 }
 
 # The controls of the spine, the neck and the head.
+#
+# The source ``root`` bone is the pelvis frame: its head sits at the pelvis,
+# so its delta swings the body about the pelvis.  The Rigify ``root`` control
+# sits on the floor with its head at z=0, and a rotation written there swings
+# the whole character about the floor - a lean of forty degrees throws the
+# pelvis a quarter of a metre down and buries the feet.  The Rigify ``torso``
+# control has its head exactly where the MakeHuman root has its own, so the
+# source root drives ``torso`` and ``root`` is left alone; a rig without a
+# torso control falls back to ``root``.
 _RIGIFY_TORSO = {
-    "root": ("root",),
+    "root": ("torso", "root"),
     "neck01": ("neck",),
     "neck02": ("neck",),
     "neck03": ("neck",),
@@ -205,6 +214,49 @@ _MIXAMO_REST_DATA = (
 # global rotations, so they are applied to the rest orientation of the
 # target rig.
 _GLOBAL_SOURCE_BONES = ("root", "pelvis.L", "pelvis.R")
+
+# The bone that carries the predicted pelvis height.  It is a global control
+# with no parent, so a world space offset can be written into its location
+# without the parent's orientation getting in the way.
+ROOT_HEIGHT_CARRIERS = ("root", "mixamorig:Hips")
+
+# The bone whose head *is* the pelvis.  The retargeter reports the height of
+# the pelvis joint, so the offset is measured from this bone: MakeHuman's
+# ``root`` sits there, the Rigify ``root`` control sits on the floor (and has
+# no length at all) while the Rigify ``torso`` control sits exactly where
+# MakeHuman's root does, and Mixamo has no ``root`` bone at all - its ``Hips``
+# bone is the pelvis.
+ROOT_HEIGHT_REFERENCES = ("root", "torso", "mixamorig:Hips")
+
+# How far above the origin a pelvis has to be.  A bone at this height is
+# standing on the floor rather than in the body, so its own height is not
+# where the body is and measuring from it would throw the character into the
+# air.
+_ROOT_HEIGHT_MIN = 0.1
+
+
+def root_height_reference(bones) -> str | None:
+    """The bone whose rest head marks the pelvis height, or None.
+
+    `bones` is the bone collection of the target armature.  The first
+    candidate that exists and is not standing on the floor wins; when none
+    does there is nothing to measure the height from, and the pose is left
+    where the rig puts it instead of being moved off its own origin.
+    """
+    for name in ROOT_HEIGHT_REFERENCES:
+        bone = bones.get(name) if bones is not None else None
+        if bone is not None and abs(bone.head_local.z) > _ROOT_HEIGHT_MIN:
+            return name
+    return None
+
+
+def root_height_carrier(bones) -> str | None:
+    """The bone the height offset is written into, or None."""
+    for name in ROOT_HEIGHT_CARRIERS:
+        bone = bones.get(name) if bones is not None else None
+        if bone is not None:
+            return name
+    return None
 
 _source_rest_cache: dict | None = None
 _mixamo_rest_cache: dict | None = None
@@ -289,11 +341,19 @@ def mixamo_source_rig_data() -> dict:
         _mixamo_rest_cache = {
             "orientations": dict(source.get("orientations") or {}),
             "positions": positions,
+            # A Mixamo target bone covers a whole segment where MakeHuman
+            # splits that segment over several bones, so its direction has
+            # to come from the posed chord of the whole chain and not from
+            # the rotation of the deepest source bone alone.  The Rigify
+            # preset does not ask for that; see
+            # pose_applier._source_rest_matrices.
+            "predicted_chord": True,
         }
 
     return {
         "orientations": dict(_mixamo_rest_cache["orientations"]),
         "positions": dict(_mixamo_rest_cache["positions"]),
+        "predicted_chord": bool(_mixamo_rest_cache["predicted_chord"]),
     }
 
 
@@ -549,13 +609,28 @@ def _mixamo_mapping(source_bones: Iterable[str], target_bones: Iterable[str]) ->
             mapping[source] = target
 
     # The torso.  Mixamo's three spine bones stand for MakeHuman's five
-    # spine bones.  The neck has one Mixamo bone as well; neck03 is the
-    # last source bone and carries the final neck direction.
+    # spine bones, so every source bone of a segment points at the Mixamo
+    # bone of that segment: a gap would leave the dropped bone's rotation
+    # out of the chord and fold the mesh where the two halves meet.  The
+    # chains are read shallowest first (see pose_applier._source_chains),
+    # so the order of these calls does not matter.
+    #
+    # A segment has to end where Mixamo's bone ends, though.  Mixamo's neck
+    # runs 1.4136 -> 1.4693 m, which is MakeHuman's neck01 + neck02
+    # (1.4136 -> 1.4813), and its head bone starts at 1.4640, inside
+    # MakeHuman's neck03.  Giving all three neck bones to the short Mixamo
+    # neck instead hangs 10 cm of forward leaning MakeHuman neck on a 5.6 cm
+    # bone and creases the mesh across the neck at zero deltas, so neck03
+    # follows the head.
     add("root", "mixamorig:Hips")
     add("spine05", "mixamorig:Spine")
-    add("spine03", "mixamorig:Spine1")
+    add("spine04", "mixamorig:Spine")
+    add("spine03", "mixamorig:Spine")
+    add("spine02", "mixamorig:Spine1")
     add("spine01", "mixamorig:Spine2")
-    add("neck03", "mixamorig:Neck")
+    add("neck01", "mixamorig:Neck")
+    add("neck02", "mixamorig:Neck")
+    add("neck03", "mixamorig:Head")
     add("head", "mixamorig:Head")
 
     for side, mixamo_side in (("L", "Left"), ("R", "Right")):
