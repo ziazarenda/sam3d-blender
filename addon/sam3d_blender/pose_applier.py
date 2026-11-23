@@ -452,10 +452,13 @@ def apply_pose(
     """Applies `pose_data` to `armature` using the bone name `mapping`.
 
     `mapping` maps the source bone names of the pose onto the rig's bone
-    names.  `source_rig` describes the rig the deltas are relative to; it
-    holds the bone positions of that rig, so target bones follow the source
-    chains' directions while preserving their own roll convention.  Returns
-    the number of bones that were driven.
+    names; a source that drives several controls - the forefoot toes, or
+    both layers of a Rigify spine - carries a list of them, and every one of
+    them is driven by that source's rotation.  `source_rig` describes the
+    rig the deltas are relative to; it holds the bone positions of that rig,
+    so target bones follow the source chains' directions while preserving
+    their own roll convention.  Returns the number of bones that were
+    driven.
     """
     if not mapping:
         raise ValueError("The bone map is empty; check the rig preset")
