@@ -199,10 +199,11 @@ _RIGIFY_SPINE_CHAINS = ("tweak_spine", "spine_fk", "spine")
 _REST_DATA = pathlib.Path(__file__).with_name("data") / "makehuman_rest.json"
 
 # The reference rig above is MPFB2's default_no_toes rig, which does not have
-# the two toe bones emitted by the retargeter.  The Mixamo preset needs their
-# directions, but adding them to the common source data would also change the
-# Rigify preset, so the toe positions live in a Mixamo-only overlay.
-_MIXAMO_REST_DATA = (
+# the two toe bones emitted by the retargeter.  Their rest positions live in
+# this overlay and are merged into the shared source data, so the Rigify
+# ``toe_fk`` control and Mixamo's ``ToeBase`` aim along the same forefoot
+# direction as the MakeHuman toes.
+_TOE_REST_DATA = (
     pathlib.Path(__file__).with_name("data") / "makehuman_mixamo_toes.json"
 )
 
@@ -262,6 +263,39 @@ _source_rest_cache: dict | None = None
 _mixamo_rest_cache: dict | None = None
 
 
+def _load_rest_data(path) -> dict:
+    """A rest data file as a dict, or an empty dict when it is unusable."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _collect_positions(data: dict) -> dict:
+    """The validated bone positions of a rest data file.
+
+    ``{bone: ((hx, hy, hz), (tx, ty, tz))}``.  The bones whose direction is
+    a convention of the rig instead of an anatomical direction (see
+    ``_GLOBAL_SOURCE_BONES``) are left out, because aiming a target bone at
+    them would follow the reference rig's convention rather than the body.
+    """
+    positions: dict = {}
+    for name, values in (data.get("positions") or {}).items():
+        if name in _GLOBAL_SOURCE_BONES:
+            continue
+        if (
+            isinstance(values, list)
+            and len(values) == 2
+            and all(len(point) == 3 for point in values)
+        ):
+            positions[name] = tuple(
+                tuple(float(value) for value in point) for point in values
+            )
+    return positions
+
+
 def source_rig_data() -> dict:
     """The reference MakeHuman rig: rest orientations and bone positions.
 
@@ -279,74 +313,42 @@ def source_rig_data() -> dict:
     """
     global _source_rest_cache
     if _source_rest_cache is None:
-        _source_rest_cache = {"orientations": {}, "positions": {}}
-        try:
-            with open(_REST_DATA, encoding="utf-8") as handle:
-                data = json.load(handle)
-        except (OSError, ValueError):
-            data = {}
+        data = _load_rest_data(_REST_DATA)
 
+        orientations: dict = {}
         for name, values in (data.get("bones") or {}).items():
             if name in _GLOBAL_SOURCE_BONES:
                 continue
             if isinstance(values, list) and len(values) == 4:
-                _source_rest_cache["orientations"][name] = tuple(
-                    float(value) for value in values
-                )
+                orientations[name] = tuple(float(value) for value in values)
 
-        for name, values in (data.get("positions") or {}).items():
-            if name in _GLOBAL_SOURCE_BONES:
-                continue
-            if (
-                isinstance(values, list)
-                and len(values) == 2
-                and all(len(point) == 3 for point in values)
-            ):
-                _source_rest_cache["positions"][name] = tuple(
-                    tuple(float(value) for value in point) for point in values
-                )
+        # The reference rig is the no_toes variant, but the retargeter emits
+        # toe2-1.L/R and every preset aims that bone: Rigify at its toe_fk
+        # control, Mixamo at ToeBase.  The positions of the rig with toes go
+        # in as well, so all of them follow the same forefoot direction.
+        positions = _collect_positions(data)
+        positions.update(_collect_positions(_load_rest_data(_TOE_REST_DATA)))
+
+        _source_rest_cache = {"orientations": orientations, "positions": positions}
 
     return _source_rest_cache
 
 
 def mixamo_source_rig_data() -> dict:
-    """The MakeHuman source rig plus the toe positions needed by Mixamo.
+    """The MakeHuman source rig with Mixamo's chord prediction switched on.
 
-    The shared reference rig is MPFB2's ``default_no_toes`` rig.  The
-    retargeter also emits ``toe2-1.L`` and ``toe2-1.R``, and Mixamo has a
-    ``ToeBase`` bone for them.  Their positions are kept in a separate overlay
-    so that the Rigify preset continues to use exactly the same source data
-    as before.
+    A Mixamo target bone covers a whole segment where MakeHuman splits that
+    segment over several bones, so its direction has to come from the posed
+    chord of the whole chain and not from the rotation of the deepest source
+    bone alone.  The Rigify preset does not ask for that; see
+    :func:`pose_applier._source_rest_matrices`.
     """
     global _mixamo_rest_cache
     if _mixamo_rest_cache is None:
         source = source_rig_data()
-        positions = dict(source.get("positions") or {})
-        try:
-            with open(_MIXAMO_REST_DATA, encoding="utf-8") as handle:
-                data = json.load(handle)
-        except (OSError, ValueError):
-            data = {}
-
-        for name, values in (data.get("positions") or {}).items():
-            if (
-                isinstance(values, list)
-                and len(values) == 2
-                and all(len(point) == 3 for point in values)
-            ):
-                positions[name] = tuple(
-                    tuple(float(value) for value in point) for point in values
-                )
-
         _mixamo_rest_cache = {
             "orientations": dict(source.get("orientations") or {}),
-            "positions": positions,
-            # A Mixamo target bone covers a whole segment where MakeHuman
-            # splits that segment over several bones, so its direction has
-            # to come from the posed chord of the whole chain and not from
-            # the rotation of the deepest source bone alone.  The Rigify
-            # preset does not ask for that; see
-            # pose_applier._source_rest_matrices.
+            "positions": dict(source.get("positions") or {}),
             "predicted_chord": True,
         }
 
@@ -699,6 +701,41 @@ def _auto_mapping(source_bones: Iterable[str], target_bones: Iterable[str]) -> d
     return mapping
 
 
+# The proximal bones of the five toes of one foot, innermost toe first.
+#
+# The retargeter emits a single toe bone - ``toe2-1`` - which is the bone
+# that lifts the forefoot.  A MakeHuman rig with toes has one proximal bone
+# per toe, and driving only the second one would leave the other four at
+# rest while a Rigify rig moves the whole forefoot block with its ``toe_fk``
+# control and Mixamo moves its whole ``ToeBase``.  Mapping the single source
+# bone onto every toe bone the target has makes the forefoot move as a unit
+# on every preset.
+_FOREFOOT_TOES = ("toe1-1", "toe2-1", "toe3-1", "toe4-1", "toe5-1")
+
+
+def _expand_forefoot(mapping: dict, target_bones: Iterable[str]) -> dict:
+    """Lets the retargeter's single toe bone drive all five toes.
+
+    The value of the mapping stays a plain name when the target rig has no
+    individual toe bones, so a rig without them maps exactly as before.
+    """
+    available = set(target_bones)
+    for side in ("L", "R"):
+        source = f"toe2-1.{side}"
+        current = mapping.get(source)
+        if current is None:
+            continue
+        targets = (current,) if isinstance(current, str) else tuple(current)
+        toes = tuple(
+            f"{stem}.{side}" for stem in _FOREFOOT_TOES if f"{stem}.{side}" in available
+        )
+        # Only a mapping that already points at the toes of this foot is
+        # widened; a rig that named its toe bone differently keeps it.
+        if len(toes) > 1 and any(target in toes for target in targets):
+            mapping[source] = list(toes)
+    return mapping
+
+
 def resolve(
     preset: str,
     source_bones: Iterable[str],
@@ -707,7 +744,9 @@ def resolve(
 ) -> dict:
     """Returns a mapping of source bone name -> target bone name.
 
-    Bones that cannot be resolved are simply absent from the result.
+    The value is a list of target names when one source bone drives several
+    controls - the forefoot toes, or both layers of a Rigify spine.  Bones
+    that cannot be resolved are simply absent from the result.
     """
     source_bones = list(source_bones)
     target_bones = list(target_bones)
@@ -726,11 +765,12 @@ def resolve(
         detected = detect_preset(target_bones)
         if detected == "mixamo":
             return _mixamo_mapping(source_bones, target_bones)
-        return _auto_mapping(source_bones, target_bones)
+        return _expand_forefoot(_auto_mapping(source_bones, target_bones), target_bones)
 
     # "makehuman": the identity mapping.
     available = set(target_bones)
-    return {source: source for source in source_bones if source in available}
+    mapping = {source: source for source in source_bones if source in available}
+    return _expand_forefoot(mapping, target_bones)
 
 
 def enable_fk(armature) -> int:
@@ -757,5 +797,5 @@ PRESET_ITEMS = (
 )
 
 
-def describe(mapping: Mapping[str, str]) -> str:
+def describe(mapping: Mapping[str, str | list[str]]) -> str:
     return f"{len(mapping)} bone(s) mapped"

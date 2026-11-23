@@ -40,6 +40,48 @@ def test_makehuman_identity() -> None:
     check(mapping["upperarm01.L"] == "upperarm01.L", "identity mapping broken")
 
 
+def test_makehuman_forefoot_mapping() -> None:
+    """The retargeter's single toe bone drives the whole forefoot.
+
+    The pose document only carries ``toe2-1.L``/``toe2-1.R``.  On a rig that
+    has the individual toe bones the other four would stay at rest while
+    this one bends, so it is mapped onto every proximal toe bone and the
+    forefoot moves as a unit - the way Rigify's ``toe_fk`` control and
+    Mixamo's ``ToeBase`` move theirs.
+    """
+    toes = [f"toe{number}-1.{side}" for side in ("L", "R") for number in range(1, 6)]
+    target = list(rigs.MAKEHUMAN_BONES) + [
+        name for name in toes if name not in rigs.MAKEHUMAN_BONES
+    ]
+
+    mapping = rigs.resolve("makehuman", rigs.MAKEHUMAN_BONES, target, "")
+    check(
+        mapping.get("toe2-1.L") == [f"toe{number}-1.L" for number in range(1, 6)],
+        "makehuman left forefoot mapping broken",
+    )
+    check(
+        mapping.get("toe2-1.R") == [f"toe{number}-1.R" for number in range(1, 6)],
+        "makehuman right forefoot mapping broken",
+    )
+    check(len(mapping) == len(rigs.MAKEHUMAN_BONES), "the forefoot must not add bones")
+
+    # Auto mode widens the mapping the same way.
+    auto = rigs.resolve("auto", rigs.MAKEHUMAN_BONES, target, "")
+    check(
+        auto.get("toe2-1.L") == [f"toe{number}-1.L" for number in range(1, 6)],
+        "auto forefoot mapping broken",
+    )
+
+    # A rig without individual toe bones keeps the plain name, and the
+    # Rigify preset keeps driving its single forefoot control.
+    plain = rigs.resolve("makehuman", rigs.MAKEHUMAN_BONES, list(rigs.MAKEHUMAN_BONES), "")
+    check(plain.get("toe2-1.L") == "toe2-1.L", "the toe mapping must stay a plain name")
+    rigify = rigs.resolve(
+        "rigify", rigs.MAKEHUMAN_BONES, ["foot.L", "toe_fk.L", "toe1-1.L"], ""
+    )
+    check(rigify.get("toe2-1.L") == "toe_fk.L", "rigify toe mapping broken")
+
+
 def test_rigify_preset() -> None:
     """The Rigify preset has to drive the controls, not the deform bones.
 
@@ -179,14 +221,21 @@ def test_mixamo_auto_detection() -> None:
 
 
 def test_mixamo_source_rig_data() -> None:
-    """Mixamo gets toe positions without changing the Rigify source data."""
+    """Mixamo adds chord prediction on top of the shared source data."""
     shared = rigs.source_rig_data()["positions"]
-    mixamo = rigs.mixamo_source_rig_data()["positions"]
+    mixamo = rigs.mixamo_source_rig_data()
 
-    check("toe2-1.L" not in shared, "the shared Rigify source data must stay unchanged")
-    check("toe2-1.R" not in shared, "the shared Rigify source data must stay unchanged")
-    check("toe2-1.L" in mixamo, "missing Mixamo toe position")
-    check("toe2-1.R" in mixamo, "missing Mixamo toe position")
+    check("toe2-1.L" in shared, "the shared source data must carry the toe positions")
+    check("toe2-1.R" in shared, "the shared source data must carry the toe positions")
+    check(
+        mixamo["positions"]["toe2-1.L"] == shared["toe2-1.L"],
+        "Mixamo must use the shared toe positions",
+    )
+    check(
+        mixamo["positions"]["toe2-1.R"] == shared["toe2-1.R"],
+        "Mixamo must use the shared toe positions",
+    )
+    check(mixamo.get("predicted_chord") is True, "Mixamo must predict the chord")
 
 
 def test_source_rig_data() -> None:
@@ -206,6 +255,12 @@ def test_source_rig_data() -> None:
     for bone in ("upperarm01.L", "lowerarm02.R", "spine05", "finger1-1.L"):
         check(bone in orientations, f"missing rest orientation for {bone}")
         check(bone in positions, f"missing bone position for {bone}")
+
+    # The forefoot direction comes from the rig with toes, because the
+    # reference rig itself is the no_toes variant.
+    for bone in ("toe2-1.L", "toe2-1.R"):
+        check(bone in positions, f"missing toe position for {bone}")
+        check(bone not in orientations, f"unexpected rest orientation for {bone}")
 
     # The root and the pelvis point in directions that are a convention of
     # the rig and not an anatomical direction, so they are left out.
