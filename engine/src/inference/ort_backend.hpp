@@ -2,9 +2,13 @@
 
 #include <onnxruntime_cxx_api.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace inference
 {
@@ -57,5 +61,36 @@ namespace inference
     BackendSelection create_backend_with_fallback(
         ExecutionProvider preferred,
         bool allow_cpu_fallback = true
+    );
+
+    // Creates a session for `model_path` on `selection.backend`. If session
+    // creation fails and `allow_cpu_fallback` is set, `selection` is updated
+    // in place (backend, active provider, fallback reason) and the session is
+    // created again on CPU. Mirrors the fallback behaviour every model loader
+    // needs.
+    Ort::Session create_session_with_fallback(
+        const std::filesystem::path& model_path,
+        const BackendConfig& config,
+        bool allow_cpu_fallback,
+        BackendSelection& selection
+    );
+
+    // Process-wide CPU memory info for session runs; constructing one per
+    // call is pure overhead.
+    const Ort::MemoryInfo& default_memory_info();
+
+    // Index-based wrappers around the allocator-based Ort name queries.
+    std::string session_input_name(const Ort::Session& session, std::size_t index = 0);
+    std::string session_output_name(const Ort::Session& session, std::size_t index = 0);
+
+    // Binds a single float input tensor (reusing `default_memory_info()`)
+    // and runs it through `session`, returning the requested outputs.
+    // ORT's Run() is non-const, hence the mutable session reference.
+    std::vector<Ort::Value> run_single_input(
+        Ort::Session& session,
+        const char* input_name,
+        std::span<float> input,
+        std::span<const std::int64_t> input_shape,
+        std::span<const char*> output_names
     );
 }

@@ -55,27 +55,13 @@ namespace face
             config.preferred_provider, config.allow_cpu_fallback
         );
 
-        Ort::Session session{nullptr};
-        try
-        {
-            session = selection.backend->create_session(model_path, config.backend_config);
-        }
-        catch (const std::exception& error)
-        {
-            if (selection.active == inference::ExecutionProvider::CPU || !config.allow_cpu_fallback)
-                throw;
+        auto session = inference::create_session_with_fallback(
+            model_path, config.backend_config, config.allow_cpu_fallback, selection
+        );
 
-            selection.backend = inference::create_backend(inference::ExecutionProvider::CPU);
-            selection.active = inference::ExecutionProvider::CPU;
-            selection.fell_back_to_cpu = true;
-            selection.fallback_reason = error.what();
-            session = selection.backend->create_session(model_path, config.backend_config);
-        }
-
-        Ort::AllocatorWithDefaultOptions alloc;
-        std::string in_name = session.GetInputNameAllocated(0, alloc).get();
-        std::string lm_name = session.GetOutputNameAllocated(0, alloc).get();
-        std::string pr_name = session.GetOutputNameAllocated(1, alloc).get();
+        std::string in_name = inference::session_input_name(session);
+        std::string lm_name = inference::session_output_name(session, 0);
+        std::string pr_name = inference::session_output_name(session, 1);
 
         return FaceLandmarkDetector(
             config,
@@ -97,25 +83,22 @@ namespace face
             throw std::runtime_error("Face landmark crop must be 256x256 RGB24");
 
         // The landmark model expects RGB normalized to [0, 1].
-        std::vector<float> input(expected);
+        input_scratch_.resize(expected);
         for (std::size_t i = 0; i < expected; ++i)
-            input[i] = static_cast<float>(crop_rgb[i]) / 255.0f;
+            input_scratch_[i] = static_cast<float>(crop_rgb[i]) / 255.0f;
 
         const std::array<int64_t, 4> in_shape{1, static_cast<int64_t>(S), static_cast<int64_t>(S), 3};
-        auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-        auto in_tensor = Ort::Value::CreateTensor<float>(
-            mem, input.data(), input.size(), in_shape.data(), in_shape.size()
-        );
-
-        const char* in_names[] = {input_name_.c_str()};
         const char* out_names[] = {landmarks_name_.c_str(), presence_name_.c_str()};
 
-        auto outputs = session_.Run(
-            Ort::RunOptions{nullptr}, in_names, &in_tensor, 1, out_names, 2
+        auto outputs = inference::run_single_input(
+            session_, input_name_.c_str(), input_scratch_, in_shape, out_names
         );
 
         const auto lm_info = outputs[0].GetTensorTypeAndShapeInfo();
         const float* lm = outputs[0].GetTensorData<float>();
+
+        if (lm_info.GetElementCount() < kFaceLandmarkCount * 3)
+            throw std::runtime_error("Face landmark model returned fewer than 478 landmarks");
 
         FaceLandmarkResult result;
         result.xyz.resize(lm_info.GetElementCount());
@@ -159,26 +142,12 @@ namespace face
             config.preferred_provider, config.allow_cpu_fallback
         );
 
-        Ort::Session session{nullptr};
-        try
-        {
-            session = selection.backend->create_session(model_path, config.backend_config);
-        }
-        catch (const std::exception& error)
-        {
-            if (selection.active == inference::ExecutionProvider::CPU || !config.allow_cpu_fallback)
-                throw;
+        auto session = inference::create_session_with_fallback(
+            model_path, config.backend_config, config.allow_cpu_fallback, selection
+        );
 
-            selection.backend = inference::create_backend(inference::ExecutionProvider::CPU);
-            selection.active = inference::ExecutionProvider::CPU;
-            selection.fell_back_to_cpu = true;
-            selection.fallback_reason = error.what();
-            session = selection.backend->create_session(model_path, config.backend_config);
-        }
-
-        Ort::AllocatorWithDefaultOptions alloc;
-        std::string in_name = session.GetInputNameAllocated(0, alloc).get();
-        std::string out_name = session.GetOutputNameAllocated(0, alloc).get();
+        std::string in_name = inference::session_input_name(session);
+        std::string out_name = inference::session_output_name(session);
 
         return FaceBlendshapeModel(
             config,
@@ -208,16 +177,10 @@ namespace face
 
         const std::array<int64_t, 3> in_shape{
             1, static_cast<int64_t>(kBlendshapeLandmarkCount), 2};
-        auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-        auto in_tensor = Ort::Value::CreateTensor<float>(
-            mem, input.data(), input.size(), in_shape.data(), in_shape.size()
-        );
-
-        const char* in_names[] = {input_name_.c_str()};
         const char* out_names[] = {output_name_.c_str()};
 
-        auto outputs = session_.Run(
-            Ort::RunOptions{nullptr}, in_names, &in_tensor, 1, out_names, 1
+        auto outputs = inference::run_single_input(
+            session_, input_name_.c_str(), input, in_shape, out_names
         );
 
         const auto info = outputs[0].GetTensorTypeAndShapeInfo();

@@ -83,6 +83,8 @@ namespace inference
         Ort::Session session_;
         std::string input_name_;
         std::string output_name_;
+        // Reused across detect() calls: the 4.9 MB YOLOX input buffer.
+        std::vector<float> yolox_input_;
 
         PersonDetector(
             DetectorConfig config,

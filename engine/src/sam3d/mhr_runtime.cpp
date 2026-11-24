@@ -3,9 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
-#include <cstring>
 #include <fstream>
-#include <limits>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -432,6 +430,20 @@ namespace sam3d
             if (v < 0 || static_cast<std::size_t>(v) >= kMhrVertexCount)
                 throw std::runtime_error("MHR skin data has an out-of-range vertex");
         }
+
+        // The hand joint indices are consumed as raw offsets into the
+        // kMhrModelParamCount-wide parameter row, so an out-of-range value
+        // would write past the end of the destination buffer.
+        for (const std::int32_t j : hand_joint_indices_left_)
+        {
+            if (j < 0 || static_cast<std::size_t>(j) >= kMhrModelParamCount)
+                throw std::runtime_error("MHR hand data has an out-of-range hand joint index");
+        }
+        for (const std::int32_t j : hand_joint_indices_right_)
+        {
+            if (j < 0 || static_cast<std::size_t>(j) >= kMhrModelParamCount)
+                throw std::runtime_error("MHR hand data has an out-of-range hand joint index");
+        }
     }
 
     void MhrModel::load_correctives(const std::filesystem::path& path)
@@ -641,7 +653,8 @@ namespace sam3d
     ) const
     {
         const std::size_t total_points = kMhrVertexCount + kMhrJointCount;
-        std::vector<float> transposed_in(batch * 3 * total_points);
+        scratch_transposed_in_.resize(batch * 3 * total_points);
+        std::vector<float>& transposed_in = scratch_transposed_in_;
 
         for (std::size_t b = 0; b < batch; ++b)
         {
@@ -774,7 +787,8 @@ namespace sam3d
         const std::size_t v3 = kMhrVertexCount * 3;
 
         // Unposed shape, restricted to the referenced vertices.
-        std::vector<float> unposed(batch * nv * 3);
+        scratch_unposed_.resize(batch * nv * 3);
+        std::vector<float>& unposed = scratch_unposed_;
         for (std::size_t b = 0; b < batch; ++b)
         {
             const float* id = identity_coeffs.data() + b * kMhrShapeCoeffCount;
@@ -832,7 +846,8 @@ namespace sam3d
 
         constexpr float kLn2 = 0.6931471824645996f;
         const std::size_t total_points = nv + kMhrJointCount;
-        std::vector<float> transposed_in(batch * 3 * total_points);
+        scratch_transposed_in_.resize(batch * 3 * total_points);
+        std::vector<float>& transposed_in = scratch_transposed_in_;
 
         std::vector<float> tg(kMhrJointCount * 3);
         std::vector<float> rg(kMhrJointCount * 4);
@@ -840,7 +855,8 @@ namespace sam3d
         std::vector<float> skin_scale(kMhrJointCount);
         std::vector<std::array<float, 4>> skin_rot(kMhrJointCount);
         std::vector<std::array<float, 3>> skin_trans(kMhrJointCount);
-        std::vector<float> verts(nv * 3);
+        scratch_verts_.resize(nv * 3);
+        std::vector<float>& verts = scratch_verts_;
 
         for (std::size_t b = 0; b < batch; ++b)
         {
@@ -1010,7 +1026,8 @@ namespace sam3d
         }
 
         const std::size_t v3 = kMhrVertexCount * 3;
-        std::vector<float> unposed(batch * v3);
+        scratch_unposed_.resize(batch * v3);
+        std::vector<float>& unposed = scratch_unposed_;
         for (std::size_t b = 0; b < batch; ++b)
         {
             float* dst = unposed.data() + b * v3;
@@ -1074,6 +1091,12 @@ namespace sam3d
 
         constexpr float kLn2 = 0.6931471824645996f;
 
+        // Skin-pose scratch: fully rewritten for every batch element, so it
+        // is allocated once per call instead of once per element.
+        std::vector<float> skin_scale(kMhrJointCount);
+        std::vector<std::array<float, 4>> skin_rot(kMhrJointCount);
+        std::vector<std::array<float, 3>> skin_trans(kMhrJointCount);
+
         for (std::size_t b = 0; b < batch; ++b)
         {
             const float* jp = joint_parameters.data() + b * jp_rows;
@@ -1135,10 +1158,6 @@ namespace sam3d
                     tg[j * 3 + 2] = tg[p * 3 + 2] + sp * rot_t[2];
                 }
             }
-
-            std::vector<float> skin_scale(kMhrJointCount);
-            std::vector<std::array<float, 4>> skin_rot(kMhrJointCount);
-            std::vector<std::array<float, 3>> skin_trans(kMhrJointCount);
 
             for (std::size_t j = 0; j < kMhrJointCount; ++j)
             {

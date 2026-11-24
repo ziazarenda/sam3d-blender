@@ -262,4 +262,75 @@ namespace inference
             return selection;
         }
     }
+
+    Ort::Session create_session_with_fallback(
+        const std::filesystem::path& model_path,
+        const BackendConfig& config,
+        bool allow_cpu_fallback,
+        BackendSelection& selection
+    )
+    {
+        try
+        {
+            return selection.backend->create_session(model_path, config);
+        }
+        catch (const std::exception& error)
+        {
+            if (selection.active == ExecutionProvider::CPU || !allow_cpu_fallback)
+                throw;
+
+            selection.backend = create_backend(ExecutionProvider::CPU);
+            selection.active = ExecutionProvider::CPU;
+            selection.fell_back_to_cpu = true;
+            selection.fallback_reason = error.what();
+            return selection.backend->create_session(model_path, config);
+        }
+    }
+
+    const Ort::MemoryInfo& default_memory_info()
+    {
+        static const Ort::MemoryInfo info = Ort::MemoryInfo::CreateCpu(
+            OrtArenaAllocator, OrtMemTypeDefault
+        );
+        return info;
+    }
+
+    std::string session_input_name(const Ort::Session& session, std::size_t index)
+    {
+        Ort::AllocatorWithDefaultOptions alloc;
+        return session.GetInputNameAllocated(index, alloc).get();
+    }
+
+    std::string session_output_name(const Ort::Session& session, std::size_t index)
+    {
+        Ort::AllocatorWithDefaultOptions alloc;
+        return session.GetOutputNameAllocated(index, alloc).get();
+    }
+
+    std::vector<Ort::Value> run_single_input(
+        Ort::Session& session,
+        const char* input_name,
+        std::span<float> input,
+        std::span<const std::int64_t> input_shape,
+        std::span<const char*> output_names
+    )
+    {
+        auto in_tensor = Ort::Value::CreateTensor<float>(
+            default_memory_info(),
+            input.data(),
+            input.size(),
+            input_shape.data(),
+            input_shape.size()
+        );
+
+        const char* in_names[] = {input_name};
+        return session.Run(
+            Ort::RunOptions{nullptr},
+            in_names,
+            &in_tensor,
+            1,
+            output_names.data(),
+            output_names.size()
+        );
+    }
 }

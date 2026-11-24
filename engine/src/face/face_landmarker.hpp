@@ -60,6 +60,8 @@ namespace face
         std::string input_name_;
         std::string landmarks_name_;
         std::string presence_name_;
+        // Reused across detect() calls: the normalized 256x256 input buffer.
+        mutable std::vector<float> input_scratch_;
 
         FaceLandmarkDetector(
             FaceModelConfig config,

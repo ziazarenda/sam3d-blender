@@ -161,6 +161,15 @@ namespace sam3d
         std::vector<float> local_to_world_wrist_;             // [3, 3]
         std::vector<std::int32_t> nonhand_param_indices_;     // [145]
 
+        // Per-call scratch reused by forward()/forward_keypoints()/
+        // extract_keypoints() so the hot path does not re-allocate the
+        // ~220 KB temporaries on every inference. Each buffer is fully
+        // overwritten before it is read, and no two forward passes may run
+        // concurrently on a single MhrModel instance.
+        mutable std::vector<float> scratch_unposed_;
+        mutable std::vector<float> scratch_transposed_in_;
+        mutable std::vector<float> scratch_verts_;
+
         void load_lbs(const std::filesystem::path& path);
         void load_correctives(const std::filesystem::path& path);
         void load_keypoints(const std::filesystem::path& path);
