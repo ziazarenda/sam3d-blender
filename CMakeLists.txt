@@ -133,6 +133,12 @@ if(BUILD_TESTING)
     target_link_libraries(body_runner_test PRIVATE sam3d_core)
     add_test(NAME body_runner COMMAND body_runner_test)
 
+    # Multi-iteration benchmark for the persistent-worker work: times the
+    # cold-load phases and runs N consecutive inferences in one process.
+    # Not registered with ctest (it needs the full model bundle and is slow).
+    add_executable(body_runner_bench engine/tests/sam3d/body_runner_bench.cpp)
+    target_link_libraries(body_runner_bench PRIVATE sam3d_core)
+
     add_executable(face_detector_test engine/tests/face/face_detector_test.cpp)
     target_link_libraries(face_detector_test PRIVATE sam3d_core)
     add_test(NAME face_detector COMMAND face_detector_test)
