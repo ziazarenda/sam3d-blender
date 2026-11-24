@@ -5,12 +5,17 @@ Run with:  pixi run python addon/tests/test_extension_logic.py
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
+import os
 import pathlib
 import sys
+import tempfile
 
 ADDON = pathlib.Path(__file__).resolve().parents[1] / "sam3d_blender"
+REPO = pathlib.Path(__file__).resolve().parents[2]
+FAKE_WORKER = pathlib.Path(__file__).resolve().parent / "fake_worker.py"
 
 
 def _load(name: str):
@@ -387,6 +392,205 @@ def test_infer_without_pose_path_still_runs() -> None:
 
     check("--makehuman-out" not in seen["args"], "infer() must not force a pose document")
     check(result["pose"] == {}, "infer() must return an empty pose without a pose path")
+
+
+# -- persistent worker ------------------------------------------------------
+
+
+def _worker_settings(**overrides) -> cli.WorkerSettings:
+    base = dict(
+        executable="/nonexistent/sam3d-cli",
+        repo_root=tempfile.gettempdir(),
+        provider="cpu",
+        verify_hashes=True,
+        extra_args="",
+        timeout=5,
+        hands=False,
+        face=False,
+        bundle="/models/weights",
+        manifest="/models/manifest.json",
+        detector_manifest="",
+        face_models="/models/face",
+        det_score=0.35,
+        det_nms=0.45,
+        max_people=16,
+    )
+    base.update(overrides)
+    return cli.WorkerSettings(**base)
+
+
+def _fake_command(args) -> list:
+    return [sys.executable, str(FAKE_WORKER), *args]
+
+
+@contextlib.contextmanager
+def _fake_worker_env(mode: str, *, marker: str = "", log: str = ""):
+    keys = {
+        "FAKE_WORKER_MODE": mode,
+        "FAKE_WORKER_MARKER": marker,
+        "FAKE_WORKER_LOG": log,
+    }
+    previous = {key: os.environ.get(key) for key in keys}
+    os.environ.update(keys)
+    try:
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _starts(log_path: str) -> int:
+    if not os.path.isfile(log_path):
+        return 0
+    with open(log_path, encoding="utf-8") as handle:
+        return len(handle.read().splitlines())
+
+
+def test_worker_startup_args() -> None:
+    """The worker must be started with the settings the panels expose."""
+    handle = cli.WorkerHandle(command_builder=_fake_command)
+
+    args = handle.startup_args(
+        _worker_settings(
+            provider="cuda",
+            verify_hashes=False,
+            hands=True,
+            face=True,
+            detector_manifest="/models/detectors.json",
+        )
+    )
+    check(args[0] == "--worker", "the worker must start with --worker")
+    check("--provider" in args and "cuda" in args, "the provider must be forwarded")
+    check("--no-verify" in args, "verify_hashes=False must map to --no-verify")
+    check("--hands" in args, "the hands flag must be forwarded")
+    check("--face" in args and "/models/face" in args, "the face models must be forwarded")
+    check("--detect" in args and "/models/detectors.json" in args, "the detector must be forwarded")
+    check("--det-score" in args and "--max-people" in args, "detector tuning must be forwarded")
+
+    plain = handle.startup_args(_worker_settings())
+    check("--no-verify" not in plain, "verify_hashes=True must not add --no-verify")
+    check("--detect" not in plain, "no detector flag without a detector manifest")
+    check("--hands" not in plain and "--face" not in plain, "no hands/face by default")
+
+
+def test_worker_infer_roundtrip() -> None:
+    """Start -> infer -> stop against the protocol fake."""
+    with tempfile.TemporaryDirectory() as work:
+        log_path = os.path.join(work, "starts.log")
+        handle = cli.WorkerHandle(command_builder=_fake_command)
+        with _fake_worker_env("normal", log=log_path):
+            try:
+                check(handle.status() == "Idle", "a fresh handle must be idle")
+                response = handle.infer(_worker_settings(timeout=10), image="portrait.jpg")
+
+                check(handle.status() == "Loaded", "the worker must be loaded after infer")
+                check(response.get("result", {}).get("batch_size") == 1, "bad result payload")
+                check(bool(response.get("pose")), "the pose document is missing")
+                check(response.get("timing_ms", {}).get("total", 0) > 0, "timing_ms is missing")
+                check(handle.cold_load_ms > 0, "cold_load_ms is missing")
+                check(handle.idle_seconds() is not None, "a loaded worker must report idle time")
+                check(_starts(log_path) == 1, "exactly one worker must have started")
+            finally:
+                handle.stop()
+
+        check(handle.status() == "Idle", "the worker must be idle after stop")
+        check(handle.idle_seconds() is None, "a stopped worker has no idle time")
+
+
+def test_worker_restarts_when_settings_change() -> None:
+    """Changing a startup setting must restart the worker with it."""
+    with tempfile.TemporaryDirectory() as work:
+        log_path = os.path.join(work, "starts.log")
+        handle = cli.WorkerHandle(command_builder=_fake_command)
+        with _fake_worker_env("normal", log=log_path):
+            try:
+                handle.infer(_worker_settings(provider="cpu"), image="a.png")
+                handle.infer(_worker_settings(provider="cuda"), image="a.png")
+            finally:
+                handle.stop()
+        check(_starts(log_path) == 2, "a settings change must restart the worker")
+
+
+def test_worker_retries_after_a_crash() -> None:
+    """A worker that dies mid-request is restarted and the request retried."""
+    with tempfile.TemporaryDirectory() as work:
+        marker = os.path.join(work, "marker")
+        log_path = os.path.join(work, "starts.log")
+        handle = cli.WorkerHandle(command_builder=_fake_command)
+        with _fake_worker_env("die_once", marker=marker, log=log_path):
+            try:
+                response = handle.infer(_worker_settings(timeout=5), image="a.png")
+                check(response.get("ok") is True, "the retry must succeed")
+                check(_starts(log_path) == 2, "the crashed worker must restart exactly once")
+            finally:
+                handle.stop()
+
+
+def test_worker_retries_after_a_hang() -> None:
+    """A worker that stops answering is killed, restarted and retried."""
+    with tempfile.TemporaryDirectory() as work:
+        marker = os.path.join(work, "marker")
+        log_path = os.path.join(work, "starts.log")
+        handle = cli.WorkerHandle(command_builder=_fake_command)
+        with _fake_worker_env("hang_once", marker=marker, log=log_path):
+            try:
+                response = handle.infer(_worker_settings(timeout=2), image="a.png")
+                check(response.get("ok") is True, "the retry after a hang must succeed")
+                check(_starts(log_path) == 2, "the hung worker must restart exactly once")
+            finally:
+                handle.stop()
+
+
+def test_worker_reports_unsupported_binary() -> None:
+    """A binary built without --worker must fall back to the one-shot CLI."""
+    handle = cli.WorkerHandle(command_builder=_fake_command)
+    with _fake_worker_env("unsupported"):
+        try:
+            raised = None
+            try:
+                handle.infer(_worker_settings(timeout=5), image="a.png")
+            except cli.WorkerUnsupported as exc:
+                raised = exc
+            check(raised is not None, "an old binary must raise WorkerUnsupported")
+            check(handle.status() == "Idle", "no worker process may stay behind")
+        finally:
+            handle.stop()
+
+
+def test_worker_infer_normalizes_the_response() -> None:
+    """worker_infer() must return Sam3dCli.infer()'s shape plus timings."""
+    from types import SimpleNamespace
+
+    prefs = SimpleNamespace(
+        repo_root=str(REPO),
+        executable="cpu",
+        timeout=10,
+        extra_args="",
+        provider="cpu",
+        verify_hashes=False,
+    )
+    scene = SimpleNamespace(
+        hands=False,
+        face=False,
+        mask_offscreen=False,
+        det_score=0.35,
+        det_nms=0.45,
+        max_people=16,
+    )
+    handle = cli.WorkerHandle(command_builder=_fake_command)
+    with _fake_worker_env("normal"):
+        try:
+            result = cli.worker_infer(
+                prefs, scene_settings=scene, image="a.png", handle=handle
+            )
+            check("output" in result, "worker_infer must expose the output document")
+            check(bool(result.get("pose")), "worker_infer must expose the pose document")
+            check(result.get("timing", {}).get("total", 0) > 0, "worker_infer must expose timings")
+        finally:
+            handle.stop()
 
 
 def main() -> int:

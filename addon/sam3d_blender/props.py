@@ -76,3 +76,4 @@ class SAM3D_PG_settings(bpy.types.PropertyGroup):
     last_result: StringProperty(default="")
     last_command: StringProperty(default="")
     last_face_result: StringProperty(default="")
+    last_timing: StringProperty(default="")

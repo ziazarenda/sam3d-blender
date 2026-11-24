@@ -74,6 +74,15 @@ class SAM3D_PT_panel(bpy.types.Panel):
 
         if settings.last_result:
             layout.label(text=settings.last_result, icon="CHECKMARK")
+        if settings.last_timing:
+            layout.label(text=settings.last_timing, icon="TIME")
+
+        worker = layout.row(align=True)
+        worker.label(
+            text="Worker: " + cli.WORKER.status(),
+            icon="CHECKMARK" if cli.WORKER.running else "PAUSE",
+        )
+        worker.operator("sam3d.worker_stop", text="Unload", icon="CANCEL")
 
 
 class SAM3D_PT_face_panel(bpy.types.Panel):

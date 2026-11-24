@@ -6,11 +6,16 @@ weights must never be loaded into Blender's Python interpreter.
 
 from __future__ import annotations
 
+import atexit
 import glob
 import json
 import os
+import queue
 import shlex
 import subprocess
+import threading
+import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Sequence
 
@@ -177,6 +182,424 @@ class Sam3dCli:
         return self.run_json(args, output_path)
 
 
+# ---------------------------------------------------------------------------
+# Persistent JSON-lines worker
+# ---------------------------------------------------------------------------
+
+
+class WorkerUnsupported(Sam3dError):
+    """The binary predates ``--worker``; use the one-shot CLI instead."""
+
+
+@dataclass(frozen=True)
+class WorkerSettings:
+    """Startup configuration of a persistent worker process.
+
+    The worker loads its models once, so a change to any of these fields
+    restarts it on the next request.
+    """
+
+    executable: str
+    repo_root: str
+    provider: str
+    verify_hashes: bool
+    extra_args: str
+    timeout: int
+    hands: bool
+    face: bool
+    bundle: str
+    manifest: str
+    detector_manifest: str  # "" when the detector manifest is unavailable
+    face_models: str
+    det_score: float
+    det_nms: float
+    max_people: int
+
+
+class _WorkerFailure(Exception):
+    """The worker crashed, hung or broke the JSON-lines protocol."""
+
+
+class WorkerHandle:
+    """Owns one ``sam3d-cli --worker`` process and its JSON-lines protocol.
+
+    The process is started lazily on the first request, restarted when the
+    settings change, and restarted once more when a request crashes or
+    hangs the worker.  ``command_builder`` exists for tests: it turns the
+    CLI argument list into the full command.
+    """
+
+    def __init__(self, command_builder=None):
+        self._command_builder = command_builder
+        self._proc: subprocess.Popen | None = None
+        self._settings: WorkerSettings | None = None
+        self._lines: queue.Queue | None = None
+        self._stderr: deque | None = None
+        self._stderr_thread: threading.Thread | None = None
+        self._next_id = 0
+        self._last_activity = 0.0
+        self._cold_load_ms = 0.0
+        self._unsupported = False
+
+    # -- state -------------------------------------------------------------
+
+    @property
+    def running(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    @property
+    def cold_load_ms(self) -> float:
+        """How long the models took to load when the worker started."""
+        return self._cold_load_ms
+
+    def status(self) -> str:
+        """``"Loaded"`` while the models are resident, ``"Idle"`` otherwise."""
+        return "Loaded" if self.running else "Idle"
+
+    def idle_seconds(self):
+        """Seconds since the last completed request, or None when stopped."""
+        if not self.running:
+            return None
+        return time.monotonic() - self._last_activity
+
+    def startup_args(self, settings: WorkerSettings) -> list:
+        """The sam3d-cli arguments the worker is started with."""
+        args = [
+            "--worker",
+            "--model-dir", settings.bundle,
+            "--manifest", settings.manifest,
+            "--provider", settings.provider,
+        ]
+        if not settings.verify_hashes:
+            args.append("--no-verify")
+        if settings.hands:
+            args.append("--hands")
+        if settings.face:
+            args += ["--face", "--face-models", settings.face_models]
+        if settings.detector_manifest:
+            args += [
+                "--detect",
+                "--detector", settings.detector_manifest,
+                "--det-score", str(settings.det_score),
+                "--det-nms", str(settings.det_nms),
+                "--max-people", str(settings.max_people),
+            ]
+        return args
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def _build_command(self, settings: WorkerSettings, args: list) -> list:
+        if self._command_builder is not None:
+            return self._command_builder(args)
+        if not os.path.isfile(settings.executable):
+            raise Sam3dError("Binary not found: " + settings.executable)
+        cmd = [settings.executable, *args]
+        if settings.extra_args:
+            cmd += shlex.split(settings.extra_args)
+        return cmd
+
+    def _start(self, settings: WorkerSettings) -> None:
+        cmd = self._build_command(settings, self.startup_args(settings))
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                cwd=settings.repo_root if os.path.isdir(settings.repo_root) else None,
+                env=dict(os.environ),
+            )
+        except OSError as exc:
+            raise Sam3dError(f"Cannot start the worker: {exc}") from exc
+
+        lines: queue.Queue = queue.Queue()
+        stderr_lines: deque = deque(maxlen=64)
+
+        def drain_stdout():
+            try:
+                for row in proc.stdout:
+                    lines.put(row)
+            except (ValueError, OSError):
+                pass
+            lines.put(None)
+
+        def drain_stderr():
+            try:
+                for row in proc.stderr:
+                    stderr_lines.append(row.rstrip())
+            except (ValueError, OSError):
+                pass
+
+        threading.Thread(target=drain_stdout, daemon=True).start()
+        stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
+        stderr_thread.start()
+
+        self._proc = proc
+        self._settings = settings
+        self._lines = lines
+        self._stderr = stderr_lines
+        self._stderr_thread = stderr_thread
+
+        try:
+            self._cold_load_ms = self._wait_ready(settings)
+        except BaseException:
+            self._kill()
+            raise
+
+        self._last_activity = time.monotonic()
+
+    def _wait_ready(self, settings: WorkerSettings) -> float:
+        try:
+            line = self._next_line(float(settings.timeout), "the ready line")
+        except _WorkerFailure as exc:
+            raise Sam3dError("the worker did not become ready: " + str(exc)) from exc
+
+        if line is None:
+            # EOF before the ready line: a failed startup or an old binary.
+            self._stderr_thread.join(timeout=2.0)
+            diagnostics = " | ".join(list(self._stderr)[-5:])
+            if "Unknown command" in diagnostics:
+                self._unsupported = True
+                raise WorkerUnsupported(
+                    "the sam3d-cli binary does not support --worker; "
+                    "rebuild it or fall back to the one-shot CLI"
+                )
+            raise Sam3dError(
+                "the worker exited before it was ready"
+                + (": " + diagnostics if diagnostics else "")
+            )
+
+        response = self._parse(line, "the ready line")
+        if response.get("ok") is True and response.get("op") == "ready":
+            return float(response.get("cold_load_ms") or 0.0)
+        raise Sam3dError(self._error_text(response, "the worker failed to start"))
+
+    def stop(self) -> None:
+        """Shuts the worker down gracefully and frees the model memory."""
+        proc = self._proc
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                proc.stdin.write(json.dumps({"op": "shutdown"}) + "\n")
+                proc.stdin.flush()
+                proc.wait(timeout=5)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        self._forget()
+
+    def _kill(self) -> None:
+        """Forces the worker down after a crash or hang."""
+        proc = self._proc
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        self._forget()
+
+    def _forget(self) -> None:
+        proc = self._proc
+        if proc is not None:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+        self._proc = None
+        self._settings = None
+        self._lines = None
+        self._stderr = None
+        self._stderr_thread = None
+
+    def unload_if_idle(self, minutes: float) -> bool:
+        """Stops the worker after `minutes` idle (0 or less = keep loaded)."""
+        if minutes <= 0 or not self.running:
+            return False
+        if time.monotonic() - self._last_activity >= minutes * 60.0:
+            self.stop()
+            return True
+        return False
+
+    def _ensure_running(self, settings: WorkerSettings) -> None:
+        if self._proc is not None:
+            if self._proc.poll() is None:
+                if self._settings == settings:
+                    return
+                self.stop()  # settings changed: restart with the new config
+            else:
+                self._kill()  # leftovers of a process that died on its own
+        self._start(settings)
+
+    # -- protocol ----------------------------------------------------------
+
+    def _next_line(self, timeout: float, what: str):
+        try:
+            line = self._lines.get(timeout=timeout)
+        except queue.Empty:
+            raise _WorkerFailure(f"timed out after {timeout:.0f}s waiting for {what}")
+        return None if line is None else line
+
+    @staticmethod
+    def _parse(line: str, what: str) -> dict:
+        try:
+            return json.loads(line)
+        except ValueError as exc:
+            raise _WorkerFailure(f"non-JSON response for {what}: {line[:200]!r}") from exc
+
+    @staticmethod
+    def _error_text(response: dict, fallback: str) -> str:
+        error = response.get("error")
+        if isinstance(error, dict) and error.get("message"):
+            type_name = error.get("type")
+            return f"{fallback}: {type_name}: {error['message']}" if type_name else (
+                f"{fallback}: {error['message']}"
+            )
+        return fallback
+
+    def _request(self, payload: dict, timeout: int) -> dict:
+        self._next_id += 1
+        request_id = self._next_id
+        payload = dict(payload, id=request_id)
+
+        try:
+            self._proc.stdin.write(json.dumps(payload) + "\n")
+            self._proc.stdin.flush()
+        except (OSError, ValueError) as exc:
+            raise _WorkerFailure(f"cannot write to the worker: {exc}") from exc
+
+        line = self._next_line(float(timeout), "a response")
+        if line is None:
+            raise _WorkerFailure("the worker closed its output")
+
+        response = self._parse(line, "a response")
+        if response.get("id") != request_id:
+            raise _WorkerFailure(
+                f"response id mismatch: {response.get('id')!r} != {request_id}"
+            )
+        return response
+
+    def infer(
+        self,
+        settings: WorkerSettings,
+        *,
+        image: str,
+        bbox: Sequence[float] | None = None,
+        mask_offscreen: bool = False,
+        makehuman: bool = True,
+    ) -> dict:
+        """Runs one body inference, restarting the worker at most once."""
+        if self._unsupported:
+            raise WorkerUnsupported("the sam3d-cli binary does not support --worker")
+
+        options = {"makehuman": bool(makehuman), "mask_offscreen": bool(mask_offscreen)}
+        if bbox is not None:
+            options["bbox"] = [float(v) for v in bbox]
+        payload = {"op": "infer", "image_path": image, "options": options}
+
+        failure: _WorkerFailure | None = None
+        for _attempt in range(2):
+            try:
+                self._ensure_running(settings)
+                response = self._request(payload, settings.timeout)
+            except _WorkerFailure as exc:
+                failure = exc
+                self._kill()
+                continue
+
+            if response.get("ok") is not True:
+                # The worker answered: a bad request is not retried.
+                raise Sam3dError(self._error_text(response, "inference failed"))
+
+            self._last_activity = time.monotonic()
+            return response
+
+        raise Sam3dError(f"inference failed twice: {failure}")
+
+
+# The one worker per Blender session; stopped at exit so the model memory
+# is released when Blender closes.
+WORKER = WorkerHandle()
+atexit.register(WORKER.stop)
+
+
+def model_paths(root: str):
+    """The bundle, manifest, detector manifest and face model directory."""
+    bundle = os.path.join(root, "models", "sam3d-body-vith", "weights")
+    manifest = os.path.join(root, "models", "sam3d-body-vith", "metadata", "manifest.json")
+    detector = os.path.join(root, "models", "detectors", "manifest.json")
+    face_models = os.path.join(root, "models", "face-landmarker")
+    return bundle, manifest, detector, face_models
+
+
+def worker_settings(prefs, *, scene_settings) -> WorkerSettings:
+    """The worker configuration for the current preferences and scene settings."""
+    runner = Sam3dCli.from_preferences(prefs)
+    bundle, manifest, detector, face_models = model_paths(runner.repo_root)
+    return WorkerSettings(
+        executable=runner.executable,
+        repo_root=runner.repo_root,
+        provider=runner.provider,
+        verify_hashes=runner.verify_hashes,
+        extra_args=runner.extra_args,
+        timeout=runner.timeout,
+        hands=bool(getattr(scene_settings, "hands", False)),
+        face=bool(getattr(scene_settings, "face", False)),
+        bundle=bundle,
+        manifest=manifest,
+        detector_manifest=detector if os.path.isfile(detector) else "",
+        face_models=face_models,
+        det_score=float(getattr(scene_settings, "det_score", 0.35)),
+        det_nms=float(getattr(scene_settings, "det_nms", 0.45)),
+        max_people=int(getattr(scene_settings, "max_people", 16)),
+    )
+
+
+def worker_infer(
+    prefs,
+    *,
+    scene_settings,
+    image: str,
+    bbox: Sequence[float] | None = None,
+    handle: WorkerHandle | None = None,
+) -> dict:
+    """Body inference through the persistent worker.
+
+    Returns the same ``{"output", "pose"}`` documents as
+    :meth:`Sam3dCli.infer` plus ``"timing"`` (the engine's per-request
+    ``timing_ms``).  Raises :class:`WorkerUnsupported` when the binary
+    predates ``--worker`` - run the one-shot command then - and
+    :class:`Sam3dError` on any other failure.
+    """
+    worker = WORKER if handle is None else handle
+    settings = worker_settings(prefs, scene_settings=scene_settings)
+    response = worker.infer(
+        settings,
+        image=image,
+        bbox=bbox,
+        mask_offscreen=bool(getattr(scene_settings, "mask_offscreen", False)),
+    )
+    return {
+        "output": response.get("result") or {},
+        "pose": response.get("pose") or {},
+        "timing": response.get("timing_ms") or {},
+    }
+
+
 def looks_like_repo(path: str) -> bool:
     if not path or not os.path.isdir(path):
         return False
@@ -266,10 +689,7 @@ def describe_setup(prefs) -> dict:
     """Everything the panel and the preferences page need to show the user."""
     root = repo_root(prefs)
     binary = find_executable(prefs, root)
-    bundle = os.path.join(root, "models", "sam3d-body-vith", "weights")
-    manifest = os.path.join(root, "models", "sam3d-body-vith", "metadata", "manifest.json")
-    detector = os.path.join(root, "models", "detectors", "manifest.json")
-    face_models = os.path.join(root, "models", "face-landmarker")
+    bundle, manifest, detector, face_models = model_paths(root)
 
     return {
         "root": root,
