@@ -56,7 +56,8 @@ namespace face
         float input_size,
         const LetterboxPadding& padding,
         float min_score = 0.5f,
-        float nms_threshold = 0.3f
+        float nms_threshold = 0.3f,
+        std::size_t max_detections = 16
     );
 
     struct FaceDetectorConfig
@@ -101,6 +102,8 @@ namespace face
         std::string regressors_name_;
         std::string classifiers_name_;
         std::vector<SsdAnchor> anchors_;
+        // Reused across detect() calls: the normalized 128x128 input buffer.
+        mutable std::vector<float> input_scratch_;
 
         FaceDetector(
             FaceDetectorConfig config,

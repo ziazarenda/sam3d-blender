@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 
 namespace inference
@@ -32,15 +33,20 @@ namespace inference
             return denom > 0.0f ? (inter / denom) : 0.0f;
         }
 
-        std::pair<std::vector<float>, float> preprocess_yolox(
+        // Resizes and fills `nchw_out` ([3, 640, 640] BGR float) and returns
+        // the letterbox scale factor. The buffer is caller-owned scratch so
+        // the 4.9 MB input is allocated once and reused across detect() calls.
+        float preprocess_yolox(
             std::span<const std::uint8_t> image_rgb,
             std::size_t height,
-            std::size_t width
+            std::size_t width,
+            std::vector<float>& nchw_out
         )
         {
             if (height == 0 || width == 0)
                 throw std::runtime_error("Image dimensions must be positive");
-            if (image_rgb.size() != height * width * 3)
+            if (width > std::numeric_limits<std::size_t>::max() / height / 3 ||
+                image_rgb.size() != height * width * 3)
                 throw std::runtime_error("image_rgb size does not match H * W * 3");
 
             constexpr std::size_t S = kYoloxInputSize;
@@ -57,7 +63,8 @@ namespace inference
             );
 
             constexpr std::size_t plane = S * S;
-            std::vector<float> nchw(3 * plane, 114.0f);
+            nchw_out.assign(3 * plane, 114.0f);
+            std::vector<float>& nchw = nchw_out;
 
             const float inv_scale = 1.0f / scale;
 
@@ -106,7 +113,7 @@ namespace inference
                 }
             }
 
-            return {std::move(nchw), scale};
+            return scale;
         }
     }
 
@@ -234,28 +241,12 @@ namespace inference
             config.preferred_provider, config.allow_cpu_fallback
         );
 
-        Ort::Session session{nullptr};
-        try
-        {
-            session = selection.backend->create_session(model_path, config.backend_config);
-        }
-        catch (const std::exception& error)
-        {
-            if (selection.active == ExecutionProvider::CPU || !config.allow_cpu_fallback)
-                throw;
+        auto session = create_session_with_fallback(
+            model_path, config.backend_config, config.allow_cpu_fallback, selection
+        );
 
-            selection.backend = create_backend(ExecutionProvider::CPU);
-            selection.active = ExecutionProvider::CPU;
-            selection.fell_back_to_cpu = true;
-            selection.fallback_reason = error.what();
-            session = selection.backend->create_session(model_path, config.backend_config);
-        }
-
-        Ort::AllocatorWithDefaultOptions alloc;
-        auto in_name_ptr = session.GetInputNameAllocated(0, alloc);
-        auto out_name_ptr = session.GetOutputNameAllocated(0, alloc);
-        std::string in_name = in_name_ptr.get();
-        std::string out_name = out_name_ptr.get();
+        std::string in_name = session_input_name(session);
+        std::string out_name = session_output_name(session);
 
         return PersonDetector(
             config,
@@ -293,21 +284,15 @@ namespace inference
         std::size_t width
     )
     {
-        auto [nchw, scale] = preprocess_yolox(image_rgb, height, width);
+        const float scale = preprocess_yolox(image_rgb, height, width, yolox_input_);
 
         const std::array<int64_t, 4> in_shape{
             1, 3, static_cast<int64_t>(kYoloxInputSize), static_cast<int64_t>(kYoloxInputSize)
         };
-        auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-        auto in_tensor = Ort::Value::CreateTensor<float>(
-            mem, nchw.data(), nchw.size(), in_shape.data(), in_shape.size()
-        );
-
-        const char* in_names[] = {input_name_.c_str()};
         const char* out_names[] = {output_name_.c_str()};
 
-        auto outputs = session_.Run(
-            Ort::RunOptions{nullptr}, in_names, &in_tensor, 1, out_names, 1
+        auto outputs = run_single_input(
+            session_, input_name_.c_str(), yolox_input_, in_shape, out_names
         );
 
         const auto info = outputs[0].GetTensorTypeAndShapeInfo();

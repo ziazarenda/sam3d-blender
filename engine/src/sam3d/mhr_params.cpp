@@ -4,8 +4,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdlib>
-#include <iostream>
 #include <stdexcept>
 #include <string>
 
@@ -467,15 +465,17 @@ namespace sam3d
             std::copy_n(src + 266, kMhrShapeCoeffCount, out.shape.data() + b * kMhrShapeCoeffCount);
             std::copy_n(src + 311, kScaleParamCount, out.scale.data() + b * kScaleParamCount);
             std::copy_n(src + 339, kHandPoseCount, out.hand.data() + b * kHandPoseCount);
-            // Probe: the head emits 72 face coefficients at [447:519] and forward() consumes
-                // out.face. Opt-in so the default output stays bit-identical to the parity golden.
+            // The head emits 72 face coefficients at [447:519]. They are
+            // decoded into out.face_coeffs (exported as face_expression);
+            // forward() intentionally runs with the zeroed out.face so the
+            // default geometry stays bit-identical to the parity golden.
             std::copy_n(src + 447, kMhrFaceCoeffCount, out.face_coeffs.data() + b * kMhrFaceCoeffCount);
         }
 
         out.global_rot = matrix_to_euler_zyx(rotation_6d_to_matrix(global_6d));
         out.body_pose = compact_cont_to_body(body_cont);
 
-        const auto built = build_mhr_model_parameters(
+        auto built = build_mhr_model_parameters(
             model,
             out.global_rot,
             out.body_pose,
@@ -483,7 +483,7 @@ namespace sam3d
             out.scale,
             hand_model
         );
-        out.mhr_model_params = built.parameters;
+        out.mhr_model_params = std::move(built.parameters);
 
         if (keypoints_only)
         {
@@ -498,11 +498,11 @@ namespace sam3d
         }
         else
         {
-            const auto geometry = model.forward(out.shape, out.mhr_model_params, out.face).camera_space();
-            out.pred_keypoints_3d = geometry.keypoints;
-            out.pred_vertices = geometry.vertices;
-            out.pred_joint_coords = geometry.joint_coords;
-            out.joint_global_rots = geometry.joint_rotations;
+            auto geometry = model.forward(out.shape, out.mhr_model_params, out.face).camera_space();
+            out.pred_keypoints_3d = std::move(geometry.keypoints);
+            out.pred_vertices = std::move(geometry.vertices);
+            out.pred_joint_coords = std::move(geometry.joint_coords);
+            out.joint_global_rots = std::move(geometry.joint_rotations);
         }
 
         if (hand_model)

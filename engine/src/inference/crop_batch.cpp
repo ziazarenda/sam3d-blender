@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace inference
@@ -59,6 +60,23 @@ namespace inference
         );
     }
 
+    namespace
+    {
+        // Degenerate boxes can push the bilinear sample coordinate far
+        // outside the image (or to inf/NaN); casting those to int is
+        // undefined behaviour. Clamping keeps the tap index in int range —
+        // sample_channel() already treats out-of-image taps as zero, so for
+        // any coordinate that would actually be read the clamp is a no-op.
+        constexpr float kMaxSampleCoord = 8.0e6f;  // < INT_MAX and exact in float32
+
+        float sanitize_sample_coord(float value) noexcept
+        {
+            if (!std::isfinite(value))
+                return 0.0f;
+            return std::clamp(value, -kMaxSampleCoord, kMaxSampleCoord);
+        }
+    }
+
     CropBatch prepare_crop_batch(
         std::span<const std::uint8_t> image_rgb,
         std::size_t height,
@@ -71,8 +89,12 @@ namespace inference
         if (height == 0 || width == 0)
             throw std::runtime_error("Image dimensions must be positive");
 
-        if (image_rgb.size() != height * width * 3)
+        if (width > std::numeric_limits<std::size_t>::max() / height / 3 ||
+            image_rgb.size() != height * width * 3)
             throw std::runtime_error("image_rgb size does not match H * W * 3");
+
+        if (!std::isfinite(padding) || padding <= 0.0f)
+            throw std::runtime_error("padding must be finite and positive");
 
         if (bboxes_xyxy.empty() || bboxes_xyxy.size() % 4 != 0)
             throw std::runtime_error("bboxes_xyxy must have length N * 4 (N >= 1)");
@@ -117,7 +139,6 @@ namespace inference
         batch.bbox_center.resize(batch_size * 2);
         batch.bbox_scale.resize(batch_size * 2);
         batch.affine.assign(batch_size * 6, 0.0f);
-        batch.original_size.resize(batch_size * 2);
         batch.camera_intrinsics.resize(batch_size * 9);
 
         const auto sample_channel = [&](int sy, int sx, std::size_t c) noexcept -> float
@@ -162,9 +183,6 @@ namespace inference
             batch.affine[b * 6 + 4] = factor;
             batch.affine[b * 6 + 5] = ty;
 
-            batch.original_size[b * 2 + 0] = static_cast<float>(width);
-            batch.original_size[b * 2 + 1] = static_cast<float>(height);
-
             std::copy_n(k_mat.begin(), 9, batch.camera_intrinsics.data() + b * 9);
 
             constexpr std::size_t plane = kImageSize * kImageSize;
@@ -172,7 +190,9 @@ namespace inference
 
             for (std::size_t dy = 0; dy < kImageSize; ++dy)
             {
-                const float sy = (static_cast<float>(dy) - ty) / factor;
+                const float sy = sanitize_sample_coord(
+                    (static_cast<float>(dy) - ty) / factor
+                );
                 const float fy_floor = std::floor(sy);
                 const int y0 = static_cast<int>(fy_floor);
                 const int y1_i = y0 + 1;
@@ -181,7 +201,9 @@ namespace inference
 
                 for (std::size_t dx = 0; dx < kImageSize; ++dx)
                 {
-                    const float sx = (static_cast<float>(dx) - tx) / factor;
+                    const float sx = sanitize_sample_coord(
+                        (static_cast<float>(dx) - tx) / factor
+                    );
                     const float fx_floor = std::floor(sx);
                     const int x0 = static_cast<int>(fx_floor);
                     const int x1_i = x0 + 1;
@@ -409,7 +431,8 @@ namespace inference
     {
         if (height == 0 || width == 0)
             throw std::runtime_error("Image dimensions must be positive");
-        if (image_rgb.size() != height * width * 3)
+        if (width > std::numeric_limits<std::size_t>::max() / height / 3 ||
+            image_rgb.size() != height * width * 3)
             throw std::runtime_error("image_rgb size does not match H * W * 3");
 
         std::vector<std::uint8_t> out(image_rgb.size());

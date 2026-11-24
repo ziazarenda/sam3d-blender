@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 
@@ -206,7 +207,8 @@ namespace face
         float input_size,
         const LetterboxPadding& padding,
         float min_score,
-        float nms_threshold
+        float nms_threshold,
+        std::size_t max_detections
     )
     {
         if (regressors.size() != classifiers.size() * 16)
@@ -267,7 +269,7 @@ namespace face
             }
         );
 
-        return weighted_nms(std::move(candidates), nms_threshold, 16);
+        return weighted_nms(std::move(candidates), nms_threshold, max_detections);
     }
 
     FaceDetector::FaceDetector(
@@ -303,27 +305,13 @@ namespace face
             config.preferred_provider, config.allow_cpu_fallback
         );
 
-        Ort::Session session{nullptr};
-        try
-        {
-            session = selection.backend->create_session(model_path, config.backend_config);
-        }
-        catch (const std::exception& error)
-        {
-            if (selection.active == inference::ExecutionProvider::CPU || !config.allow_cpu_fallback)
-                throw;
+        auto session = inference::create_session_with_fallback(
+            model_path, config.backend_config, config.allow_cpu_fallback, selection
+        );
 
-            selection.backend = inference::create_backend(inference::ExecutionProvider::CPU);
-            selection.active = inference::ExecutionProvider::CPU;
-            selection.fell_back_to_cpu = true;
-            selection.fallback_reason = error.what();
-            session = selection.backend->create_session(model_path, config.backend_config);
-        }
-
-        Ort::AllocatorWithDefaultOptions alloc;
-        std::string in_name = session.GetInputNameAllocated(0, alloc).get();
-        std::string reg_name = session.GetOutputNameAllocated(0, alloc).get();
-        std::string cls_name = session.GetOutputNameAllocated(1, alloc).get();
+        std::string in_name = inference::session_input_name(session);
+        std::string reg_name = inference::session_output_name(session, 0);
+        std::string cls_name = inference::session_output_name(session, 1);
 
         return FaceDetector(
             config,
@@ -343,7 +331,8 @@ namespace face
     {
         if (height == 0 || width == 0)
             throw std::runtime_error("Image dimensions must be positive");
-        if (image_rgb.size() != height * width * 3)
+        if (width > std::numeric_limits<std::size_t>::max() / height / 3 ||
+            image_rgb.size() != height * width * 3)
             throw std::runtime_error("image_rgb size does not match H * W * 3");
 
         constexpr std::size_t S = kFaceDetectorInputSize;
@@ -352,21 +341,15 @@ namespace face
         const auto letterboxed = letterbox_square(image_rgb, height, width, S, padding);
 
         // The BlazeFace detector expects RGB normalized to [-1, 1].
-        std::vector<float> input(S * S * 3);
-        for (std::size_t i = 0; i < input.size(); ++i)
-            input[i] = static_cast<float>(letterboxed[i]) / 127.5f - 1.0f;
+        input_scratch_.resize(S * S * 3);
+        for (std::size_t i = 0; i < input_scratch_.size(); ++i)
+            input_scratch_[i] = static_cast<float>(letterboxed[i]) / 127.5f - 1.0f;
 
         const std::array<int64_t, 4> in_shape{1, static_cast<int64_t>(S), static_cast<int64_t>(S), 3};
-        auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-        auto in_tensor = Ort::Value::CreateTensor<float>(
-            mem, input.data(), input.size(), in_shape.data(), in_shape.size()
-        );
-
-        const char* in_names[] = {input_name_.c_str()};
         const char* out_names[] = {regressors_name_.c_str(), classifiers_name_.c_str()};
 
-        auto outputs = session_.Run(
-            Ort::RunOptions{nullptr}, in_names, &in_tensor, 1, out_names, 2
+        auto outputs = inference::run_single_input(
+            session_, input_name_.c_str(), input_scratch_, in_shape, out_names
         );
 
         const auto reg_info = outputs[0].GetTensorTypeAndShapeInfo();
@@ -381,7 +364,8 @@ namespace face
             static_cast<float>(S),
             padding,
             config_.min_score,
-            config_.nms_threshold
+            config_.nms_threshold,
+            config_.max_detections
         );
     }
 }

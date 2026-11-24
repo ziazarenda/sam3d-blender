@@ -22,7 +22,6 @@ namespace inference
         std::vector<float> bbox_center;        // [B, 2]
         std::vector<float> bbox_scale;         // [B, 2]
         std::vector<float> affine;             // [B, 2, 3]
-        std::vector<float> original_size;      // [B, 2] (width, height)
         std::vector<float> camera_intrinsics;  // [B, 3, 3]
     };
 

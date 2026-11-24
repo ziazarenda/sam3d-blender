@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace face
@@ -21,7 +22,8 @@ namespace face
     {
         if (src_height == 0 || src_width == 0)
             throw std::runtime_error("Source image dimensions must be positive");
-        if (src_rgb.size() != src_height * src_width * 3)
+        if (src_width > std::numeric_limits<std::size_t>::max() / src_height / 3 ||
+            src_rgb.size() != src_height * src_width * 3)
             throw std::runtime_error("src_rgb size does not match height * width * 3");
 
         std::vector<std::uint8_t> dst(dst_size * dst_size * 3, 0);

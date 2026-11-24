@@ -22,8 +22,6 @@ namespace face
         std::size_t image_width
     ) noexcept
     {
-        (void)image_height;
-
         const float w = static_cast<float>(image_width);
         const float h = static_cast<float>(image_height);
 
@@ -85,6 +83,11 @@ namespace face
     {
         const float ca = std::cos(roi.rotation);
         const float sa = std::sin(roi.rotation);
+
+        if (crop_landmarks.xyz.size() < kFaceLandmarkCount * 3)
+            throw std::runtime_error(
+                "Face landmark result has fewer than 478 landmarks"
+            );
 
         out_xyz.assign(crop_landmarks.xyz.size(), 0.0f);
 
