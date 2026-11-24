@@ -370,7 +370,14 @@ def test_icons() -> None:
 
 def test_operators_registered() -> None:
     """Every operator the panels call must exist."""
-    for name in ("estimate_pose", "estimate_face", "reset_pose", "detect_repo", "open_preferences"):
+    for name in (
+        "estimate_pose",
+        "estimate_face",
+        "reset_pose",
+        "detect_repo",
+        "open_preferences",
+        "worker_stop",
+    ):
         check(
             hasattr(bpy.types, f"SAM3D_OT_{name}"),
             f"the operator {name} is missing",

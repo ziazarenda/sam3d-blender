@@ -33,6 +33,7 @@ _CLASSES = (
     props.SAM3D_PG_settings,
     operators.SAM3D_OT_detect_repo,
     operators.SAM3D_OT_open_preferences,
+    operators.SAM3D_OT_worker_stop,
     operators.SAM3D_OT_estimate_pose,
     operators.SAM3D_OT_estimate_face,
     operators.SAM3D_OT_reset_pose,
@@ -41,6 +42,21 @@ _CLASSES = (
 )
 
 _MODULES = (cli, face_applier, pose_applier, rigs, props, preferences, operators, panels)
+
+_IDLE_CHECK_INTERVAL = 10.0
+
+
+def _worker_idle_tick():
+    """Blender timer: unloads the worker once it has been idle long enough."""
+    minutes = 0
+    try:
+        entry = bpy.context.preferences.addons.get(__package__)
+        if entry is not None and entry.preferences is not None:
+            minutes = entry.preferences.worker_idle_minutes
+        cli.WORKER.unload_if_idle(minutes)
+    except Exception:  # noqa: BLE001 - a broken timer must not interrupt Blender
+        pass
+    return _IDLE_CHECK_INTERVAL
 
 
 def _reload_modules():
@@ -57,8 +73,13 @@ if bpy is not None:
         for cls in _CLASSES:
             bpy.utils.register_class(cls)
         bpy.types.Scene.sam3d_pose = bpy.props.PointerProperty(type=props.SAM3D_PG_settings)
+        if not bpy.app.timers.is_registered(_worker_idle_tick):
+            bpy.app.timers.register(_worker_idle_tick, first_interval=_IDLE_CHECK_INTERVAL)
 
     def unregister():
+        if bpy.app.timers.is_registered(_worker_idle_tick):
+            bpy.app.timers.unregister(_worker_idle_tick)
+        cli.WORKER.stop()
         if hasattr(bpy.types.Scene, "sam3d_pose"):
             del bpy.types.Scene.sam3d_pose
         for cls in reversed(_CLASSES):

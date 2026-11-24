@@ -43,14 +43,6 @@ def _open_preferences(context):
         return False
 
 
-def _model_paths(root: str):
-    bundle = os.path.join(root, "models", "sam3d-body-vith", "weights")
-    manifest = os.path.join(root, "models", "sam3d-body-vith", "metadata", "manifest.json")
-    detector = os.path.join(root, "models", "detectors", "manifest.json")
-    face_models = os.path.join(root, "models", "face-landmarker")
-    return bundle, manifest, detector, face_models
-
-
 def _select_only(context, obj):
     if context.object is not None and context.object.mode != "OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
@@ -102,6 +94,21 @@ class SAM3D_OT_open_preferences(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class SAM3D_OT_worker_stop(bpy.types.Operator):
+    bl_idname = "sam3d.worker_stop"
+    bl_label = "Unload model"
+    bl_description = (
+        "Stop the persistent worker and release the model memory; "
+        "the next run loads the models again"
+    )
+    bl_options = {"REGISTER"}
+
+    def execute(self, context):
+        cli.WORKER.stop()
+        self.report({"INFO"}, "Worker stopped; the models will reload on the next run")
+        return {"FINISHED"}
+
+
 class SAM3D_OT_estimate_pose(bpy.types.Operator):
     bl_idname = "sam3d.estimate_pose"
     bl_label = "Estimate pose from image"
@@ -141,7 +148,7 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
             return {"CANCELLED"}
 
         root = runner.repo_root
-        bundle, manifest, detector, face_models = _model_paths(root)
+        bundle, manifest, detector, face_models = cli.model_paths(root)
         if not os.path.isdir(bundle):
             self.report({"ERROR"}, "Model bundle missing: " + bundle)
             return {"CANCELLED"}
@@ -188,30 +195,50 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
                 return {"CANCELLED"}
             bbox = tuple(float(v) for v in box)
 
-        work_dir = tempfile.mkdtemp(prefix="sam3d_pose_")
-        out_json = os.path.join(work_dir, "output.json")
-        pose_json = os.path.join(work_dir, "pose.json")
-
         try:
-            result = runner.infer(
-                image=image,
-                output_path=out_json,
-                pose_path=pose_json,
-                bundle=bundle,
-                manifest=manifest,
-                detector_manifest=detector if bbox is None else "",
-                bbox=bbox,
-                hands=settings.hands,
-                face=settings.face,
-                face_models=face_models,
-                mask_offscreen=settings.mask_offscreen,
+            # The persistent worker keeps the models loaded between runs;
+            # binaries built without --worker fall back to the one-shot command.
+            result = cli.worker_infer(
+                prefs, scene_settings=settings, image=image, bbox=bbox
+            )
+        except cli.WorkerUnsupported:
+            work_dir = tempfile.mkdtemp(prefix="sam3d_pose_")
+            out_json = os.path.join(work_dir, "output.json")
+            pose_json = os.path.join(work_dir, "pose.json")
+
+            try:
+                result = runner.infer(
+                    image=image,
+                    output_path=out_json,
+                    pose_path=pose_json,
+                    bundle=bundle,
+                    manifest=manifest,
+                    detector_manifest=detector if bbox is None else "",
+                    bbox=bbox,
+                    hands=settings.hands,
+                    face=settings.face,
+                    face_models=face_models,
+                    mask_offscreen=settings.mask_offscreen,
+                )
+            except cli.Sam3dError as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+
+            settings.last_command = " ".join(
+                runner.command(["--infer", bundle, manifest, image])
             )
         except cli.Sam3dError as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
+        else:
+            settings.last_command = " ".join(runner.command(["--worker"]))
 
-        settings.last_command = " ".join(
-            runner.command(["--infer", bundle, manifest, image])
+        timing = result.get("timing") or {}
+        settings.last_timing = (
+            f"{timing.get('total', 0.0):.0f} ms total "
+            f"(backbone {timing.get('backbone', 0.0):.0f} ms)"
+            if timing
+            else ""
         )
 
         data = result.get("output") or {}
@@ -314,7 +341,7 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
             return {"CANCELLED"}
 
         root = runner.repo_root
-        _bundle, _manifest, _detector, face_models = _model_paths(root)
+        _bundle, _manifest, _detector, face_models = cli.model_paths(root)
         if not os.path.isdir(face_models):
             self.report({"ERROR"}, "Face models missing: " + face_models)
             return {"CANCELLED"}

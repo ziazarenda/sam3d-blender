@@ -70,6 +70,16 @@ class SAM3D_AP_preferences(bpy.types.AddonPreferences):
         description="Appended to every sam3d-cli invocation",
         default="",
     )
+    worker_idle_minutes: IntProperty(
+        name="Unload worker when idle (minutes)",
+        description=(
+            "Stop the persistent worker after this many minutes without a "
+            "request, releasing the model memory; 0 keeps it loaded"
+        ),
+        default=0,
+        min=0,
+        max=1440,
+    )
 
     def draw(self, context):
         self.draw_into(self.layout, context)
@@ -118,4 +128,16 @@ class SAM3D_AP_preferences(bpy.types.AddonPreferences):
         options.prop(self, "provider")
         options.prop(self, "verify_hashes")
         options.prop(self, "timeout")
+        options.prop(self, "worker_idle_minutes")
         options.prop(self, "extra_args")
+
+        worker = layout.box()
+        worker.label(
+            text="Worker: " + cli.WORKER.status(),
+            icon="CHECKMARK" if cli.WORKER.running else "PAUSE",
+        )
+        worker.label(
+            text="The worker keeps the models loaded between runs.",
+            icon="INFO",
+        )
+        worker.operator("sam3d.worker_stop", text="Unload Model", icon="CANCEL")
