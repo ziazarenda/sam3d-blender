@@ -44,6 +44,16 @@ namespace app
             << "      run the MediaPipe face pipeline (detection, landmarks,\n"
             << "      52 ARKit blendshapes)\n"
             << "\n"
+            << "  --worker\n"
+            << "      start the persistent worker: the models load once, then\n"
+            << "      one JSON request per line on stdin produces one JSON\n"
+            << "      response per line on stdout (ping / infer / shutdown).\n"
+            << "      Takes the --infer model options below plus:\n"
+            << "      --model-dir <dir>           model bundle (default\n"
+            << "                                  models/sam3d-body-vith/weights)\n"
+            << "      --manifest <file>           manifest derived from --model-dir\n"
+            << "                                 when omitted\n"
+            << "\n"
             << "options for --infer:\n"
             << "  --bbox <x1> <y1> <x2> <y2>   manual person box in pixels\n"
             << "  --detect                      run the YOLOX person detector first\n"
@@ -97,6 +107,10 @@ namespace app
         else if (command == "--face")
         {
             options.command = Command::Face;
+        }
+        else if (command == "--worker")
+        {
+            options.command = Command::Worker;
         }
         else
         {
@@ -225,6 +239,14 @@ namespace app
             {
                 options.mhr_obj_path = value("--mhr-obj");
             }
+            else if (arg == "--model-dir")
+            {
+                options.bundle_root = value("--model-dir");
+            }
+            else if (arg == "--manifest")
+            {
+                options.manifest_path = value("--manifest");
+            }
             else if (arg == "--provider")
             {
                 options.provider = parse_provider(value("--provider"));
@@ -254,6 +276,22 @@ namespace app
             else
             {
                 throw std::runtime_error("Unknown option: " + arg);
+            }
+        }
+
+        // The worker has no positional arguments: default the bundle to the
+        // standard checkout layout and derive the manifest from it.
+        if (options.command == Command::Worker)
+        {
+            if (options.bundle_root.empty())
+                options.bundle_root = "models/sam3d-body-vith/weights";
+
+            if (options.manifest_path.empty())
+            {
+                const std::filesystem::path parent = options.bundle_root.parent_path();
+                options.manifest_path =
+                    (parent.empty() ? std::filesystem::path(".") : parent) /
+                    "metadata" / "manifest.json";
             }
         }
 

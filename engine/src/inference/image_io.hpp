@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace inference
@@ -25,6 +26,14 @@ namespace inference
     );
 
     RgbImage load_image(const std::filesystem::path& path);
+
+    // Decodes an encoded image (JPEG, PNG, ...) already held in memory.
+    // `source` names the payload in error messages: a file path for
+    // load_image(), "image_b64" for the worker's base64 requests.
+    RgbImage load_image_from_memory(
+        std::span<const std::uint8_t> encoded,
+        std::string_view source
+    );
     RgbImage load_ppm(const std::filesystem::path& path);
     void save_ppm(const std::filesystem::path& path, const RgbImage& image);
 }

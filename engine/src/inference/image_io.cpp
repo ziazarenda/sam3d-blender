@@ -16,6 +16,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -305,6 +306,23 @@ namespace inference
         if (!in)
             throw std::runtime_error("Failed reading image file: " + path.string());
 
+        return load_image_from_memory(encoded, path.string());
+    }
+
+    RgbImage load_image_from_memory(
+        std::span<const std::uint8_t> encoded,
+        std::string_view source
+    )
+    {
+        if (encoded.empty())
+            throw std::runtime_error(
+                "Cannot decode image from memory (" + std::string(source) + "): no data"
+            );
+        if (encoded.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+            throw std::runtime_error(
+                "Unsupported image payload size (" + std::string(source) + ")"
+            );
+
         const int orientation = parse_jpeg_exif_orientation(encoded);
 
         int w = 0;
@@ -326,7 +344,7 @@ namespace inference
         {
             const char* reason = stbi_failure_reason();
             throw std::runtime_error(
-                "Failed to decode image " + path.string() + ": " +
+                "Failed to decode image " + std::string(source) + ": " +
                 (reason ? reason : "unknown error")
             );
         }
