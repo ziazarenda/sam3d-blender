@@ -23,6 +23,8 @@ int main(int argc, char** argv)
             return app::run_infer(options);
         case app::Command::Face:
             return app::run_face(options);
+        case app::Command::Worker:
+            return app::run_worker(options);
         case app::Command::None:
         default:
             app::print_usage();

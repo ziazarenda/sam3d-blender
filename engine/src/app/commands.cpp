@@ -12,14 +12,25 @@
 #include <nlohmann/json.hpp>
 #include <onnxruntime_cxx_api.h>
 
+#include <array>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace app
 {
@@ -158,6 +169,424 @@ namespace app
             }
             return array;
         }
+
+        // -----------------------------------------------------------------
+        // Shared inference engine: the persistent worker loads the models
+        // once before its request loop, the one-shot --infer command lets
+        // the first infer() call load them.  Both run the exact same
+        // request path afterwards.
+        // -----------------------------------------------------------------
+
+        std::vector<std::uint8_t> decode_base64(const std::string& text)
+        {
+            static const char* kAlphabet =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+            std::array<int, 256> table{};
+            table.fill(-1);
+            for (int i = 0; i < 64; ++i)
+                table[static_cast<unsigned char>(kAlphabet[i])] = i;
+
+            std::vector<std::uint8_t> out;
+            out.reserve(text.size() / 4 * 3 + 3);
+
+            std::uint32_t acc = 0;
+            int bits = 0;
+            for (const unsigned char c : text)
+            {
+                if (c == '=')
+                    break;
+                if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
+                    continue;
+
+                const int digit = table[c];
+                if (digit < 0)
+                    throw std::runtime_error("invalid base64 character in image_b64");
+
+                acc = ((acc << 6) | static_cast<std::uint32_t>(digit)) & 0xFFFu;
+                bits += 6;
+                if (bits >= 8)
+                {
+                    bits -= 8;
+                    out.push_back(static_cast<std::uint8_t>((acc >> bits) & 0xFFu));
+                }
+            }
+            return out;
+        }
+
+        struct InferRequest
+        {
+            std::filesystem::path image_path;  // used when image_b64 is empty
+            std::string image_b64;             // base64 of the encoded image
+            std::vector<float> bboxes;         // empty: run the detector
+            std::optional<bool> face;          // nullopt: follow --face
+            bool mask_offscreen = false;
+            bool makehuman = false;            // build the MPFB2 pose document
+        };
+
+        struct InferTimings
+        {
+            double image_load_ms = 0.0;
+            double det_load_ms = 0.0;
+            double det_infer_ms = 0.0;
+            double runner_load_ms = 0.0;
+            double retarget_ms = 0.0;
+            sam3d::BodyRunTimings frame{};
+        };
+
+        struct InferOutcome
+        {
+            std::size_t batch_size = 0;
+            nlohmann::json output;  // document written by `--infer --out`
+            nlohmann::json pose;    // MakeHuman / MPFB2 pose (null if unused)
+            InferTimings timings;
+        };
+
+        class InferEngine
+        {
+        public:
+            explicit InferEngine(const Options& options) : options_(options) {}
+
+            // Idempotent: the worker calls this before its request loop,
+            // the one-shot command relies on infer() calling it.
+            void load()
+            {
+                if (loaded_)
+                    return;
+                loaded_ = true;
+
+                if (options_.use_detector && options_.bboxes.empty())
+                {
+                    inference::DetectorConfig detector_config;
+                    detector_config.preferred_provider = options_.provider;
+                    detector_config.allow_cpu_fallback = !options_.strict_provider;
+                    detector_config.backend_config.device_id = options_.device_id;
+                    detector_config.backend_config.intra_op_num_threads = options_.threads;
+                    detector_config.score_threshold = options_.detector_score;
+                    detector_config.nms_threshold = options_.detector_nms;
+                    detector_config.max_detections = options_.max_people;
+
+                    const auto t0 = Clock::now();
+                    detector_.emplace(inference::PersonDetector::load_from_manifest(
+                        options_.detector_manifest, detector_config
+                    ));
+                    load_timings_.det_load_ms = elapsed_ms(t0);
+
+                    if (detector_->fell_back_to_cpu())
+                        std::cerr << "Warning (detector): " << detector_->fallback_reason()
+                                  << " -> falling back to CPU\n";
+                }
+
+                sam3d::BodyRunnerConfig body_config;
+                body_config.preferred_provider = options_.provider;
+                body_config.allow_cpu_fallback = !options_.strict_provider;
+                body_config.backend_config.device_id = options_.device_id;
+                body_config.backend_config.intra_op_num_threads = options_.threads;
+                body_config.verify_integrity = options_.verify_integrity;
+                body_config.include_hands = options_.include_hands;
+
+                const auto t1 = Clock::now();
+                runner_.emplace(sam3d::BodyRunner::load(
+                    options_.bundle_root, options_.manifest_path, body_config
+                ));
+                load_timings_.runner_load_ms = elapsed_ms(t1);
+
+                if (runner_->fell_back_to_cpu())
+                {
+                    std::cerr << "Warning: " << runner_->fallback_reason()
+                              << " -> falling back to CPU\n";
+                }
+
+                if (options_.run_face)
+                {
+                    face::FacePipelineConfig face_config;
+                    face_config.preferred_provider = options_.provider;
+                    face_config.allow_cpu_fallback = !options_.strict_provider;
+                    face_config.min_detection_confidence = options_.face_min_confidence;
+                    face_pipeline_.emplace(
+                        face::FacePipeline::load(options_.face_models, face_config)
+                    );
+                }
+            }
+
+            inference::ExecutionProvider active_provider() const noexcept
+            {
+                return runner_ ? runner_->active_provider()
+                               : inference::ExecutionProvider::CPU;
+            }
+
+            bool includes_hands() const noexcept
+            {
+                return runner_ && runner_->includes_hands();
+            }
+
+            InferOutcome infer(const InferRequest& request)
+            {
+                const auto t_img = Clock::now();
+                const inference::RgbImage image = request.image_b64.empty()
+                    ? inference::load_image(request.image_path)
+                    : inference::load_image_from_memory(
+                          decode_base64(request.image_b64), "image_b64");
+                const double image_load_ms = elapsed_ms(t_img);
+
+                // Reached on the first call by the one-shot command, which
+                // keeps its original ordering: image first, models second.
+                load();
+
+                InferOutcome outcome;
+                outcome.timings.image_load_ms = image_load_ms;
+                outcome.timings.det_load_ms = load_timings_.det_load_ms;
+                outcome.timings.runner_load_ms = load_timings_.runner_load_ms;
+
+                std::vector<float> bboxes = request.bboxes;
+                std::vector<float> det_scores;
+
+                if (bboxes.empty() && detector_)
+                {
+                    const auto t_det = Clock::now();
+                    const auto detections =
+                        detector_->detect(image.pixels, image.height, image.width);
+                    outcome.timings.det_infer_ms = elapsed_ms(t_det);
+
+                    for (const auto& detection : detections)
+                    {
+                        bboxes.insert(
+                            bboxes.end(),
+                            {detection.x1, detection.y1, detection.x2, detection.y2}
+                        );
+                        det_scores.push_back(detection.score);
+                    }
+                    std::cerr << "Detector found " << detections.size() << " person(s)\n";
+                }
+                else if (bboxes.empty())
+                {
+                    bboxes = {
+                        0.0f, 0.0f,
+                        static_cast<float>(image.width),
+                        static_cast<float>(image.height)
+                    };
+                    det_scores = {1.0f};
+                }
+                else
+                {
+                    det_scores.assign(bboxes.size() / 4, 1.0f);
+                }
+
+                const sam3d::BodyPoseOutput result =
+                    runner_->run(image.pixels, image.height, image.width, bboxes);
+                outcome.batch_size = result.batch_size;
+                outcome.timings.frame = result.timings;
+
+                nlohmann::json& output = outcome.output;
+                output["model_revision"] = runner_->manifest().model_revision;
+                output["active_provider"] = inference::provider_name(runner_->active_provider());
+                output["fell_back_to_cpu"] = runner_->fell_back_to_cpu();
+                output["fallback_reason"] = runner_->fallback_reason();
+                output["batch_size"] = result.batch_size;
+                output["include_hands"] = runner_->includes_hands();
+
+                nlohmann::json detections_json = nlohmann::json::array();
+                for (std::size_t b = 0; b < result.batch_size; ++b)
+                {
+                    detections_json.push_back({
+                        {"person_index", b},
+                        {"bbox_xyxy", {
+                            bboxes[b * 4 + 0], bboxes[b * 4 + 1],
+                            bboxes[b * 4 + 2], bboxes[b * 4 + 3]
+                        }},
+                        {"score", b < det_scores.size() ? det_scores[b] : 1.0f}});
+                }
+                output["detections"] = std::move(detections_json);
+
+                output["pred_keypoints_3d"] = vec_to_3d(result.pred_keypoints_3d, result.batch_size, 70, 3);
+                output["pred_keypoints_2d"] = vec_to_3d(result.pred_keypoints_2d, result.batch_size, 70, 2);
+                output["pred_cam_t"] = vec_to_2d(result.pred_cam_t, result.batch_size, 3);
+                output["focal_length"] = result.focal_length;
+                output["global_rot"] = vec_to_2d(result.global_rot, result.batch_size, 3);
+                output["scale_params"] = vec_to_2d(result.scale_params, result.batch_size, 28);
+                output["pred_joint_coords"] = vec_to_3d(result.pred_joint_coords, result.batch_size, 127, 3);
+                output["pred_global_rots"] = vec_to_4d(result.pred_global_rots, result.batch_size, 127, 3, 3);
+
+                if (request.makehuman || !options_.makehuman_out_path.empty())
+                {
+                    const auto t_rt0 = Clock::now();
+
+                    nlohmann::json people_json = nlohmann::json::array();
+                    nlohmann::json first_pose_json;
+
+                    const std::size_t rot_stride = sam3d::kMhrJointCount * 9;
+                    const std::size_t joint_stride = sam3d::kMhrJointCount * 3;
+
+                    for (std::size_t b = 0; b < result.batch_size; ++b)
+                    {
+                        const std::span<const float> rots(
+                            result.pred_fused_global_rots.data() + b * rot_stride, rot_stride);
+                        const std::span<const float> joints(
+                            result.pred_joint_coords.data() + b * joint_stride, joint_stride);
+
+                        retargeting::makehuman::VisibilityOptions visibility;
+                        visibility.check_visibility = true;
+                        visibility.mask_offscreen = request.mask_offscreen;
+                        visibility.image_width = image.width;
+                        visibility.image_height = image.height;
+                        visibility.focal_length = result.focal_length[b];
+                        visibility.pred_cam_t = {
+                            result.pred_cam_t[b * 3 + 0],
+                            result.pred_cam_t[b * 3 + 1],
+                            result.pred_cam_t[b * 3 + 2]};
+
+                        auto pose = retargeting::makehuman::retarget_mhr_to_makehuman_default(
+                            rots, joints, runner_->manifest(), runner_->includes_hands(), visibility
+                        );
+
+                        if (result.batch_size > 1)
+                        {
+                            const float dx = result.pred_cam_t[b * 3 + 0] - result.pred_cam_t[0];
+                            const float dy = result.pred_cam_t[b * 3 + 1] - result.pred_cam_t[1];
+                            const float dz = result.pred_cam_t[b * 3 + 2] - result.pred_cam_t[2];
+                            pose.root_translation[0] += dx;
+                            pose.root_translation[1] -= dz;
+                            pose.root_translation[2] -= dy;
+                        }
+
+                        auto pose_json = retargeting::makehuman::to_mpfb_pose_json(pose);
+                        pose_json["person_index"] = b;
+                        pose_json["bbox_xyxy"] = {
+                            bboxes[b * 4 + 0], bboxes[b * 4 + 1],
+                            bboxes[b * 4 + 2], bboxes[b * 4 + 3]};
+                        pose_json["detection_score"] = b < det_scores.size() ? det_scores[b] : 1.0f;
+
+                        if (b == 0)
+                            first_pose_json = pose_json;
+                        people_json.push_back(std::move(pose_json));
+                    }
+
+                    nlohmann::json mh_json;
+                    if (!first_pose_json.is_null())
+                        mh_json = first_pose_json;
+                    else
+                        mh_json["skeleton_type"] = "default";
+
+                    mh_json["batch_size"] = result.batch_size;
+                    mh_json["people"] = std::move(people_json);
+                    mh_json["model_revision"] = runner_->manifest().model_revision;
+                    mh_json["active_provider"] = inference::provider_name(runner_->active_provider());
+                    mh_json["include_hands"] = runner_->includes_hands();
+
+                    if (!options_.makehuman_out_path.empty())
+                        write_text_file(options_.makehuman_out_path, mh_json.dump(2) + "\n");
+
+                    outcome.pose = std::move(mh_json);
+                    outcome.timings.retarget_ms = elapsed_ms(t_rt0);
+                }
+
+                const bool want_face = request.face.value_or(options_.run_face);
+                if (want_face)
+                {
+                    if (!face_pipeline_)
+                        throw std::runtime_error(
+                            "face pipeline is not loaded (run sam3d-cli with --face)"
+                        );
+
+                    const auto faces =
+                        face_pipeline_->process(image.pixels, image.height, image.width);
+                    output["face"] = face_results_to_json(faces, options_.include_landmarks);
+                }
+
+                if (!options_.mhr_obj_path.empty() && result.batch_size > 0)
+                {
+                    sam3d::export_mhr_scene_obj(
+                        options_.mhr_obj_path,
+                        result.batch_size,
+                        result.pred_vertices,
+                        result.pred_joint_coords,
+                        result.pred_cam_t,
+                        runner_->mhr().joint_parents()
+                    );
+                }
+
+                return outcome;
+            }
+
+        private:
+            Options options_;
+            bool loaded_ = false;
+            InferTimings load_timings_{};
+            std::optional<sam3d::BodyRunner> runner_;
+            std::optional<inference::PersonDetector> detector_;
+            std::optional<face::FacePipeline> face_pipeline_;
+        };
+
+        // Per-request timing document for the worker (load costs are
+        // reported once in the ready line instead).
+        nlohmann::json timings_to_json(const InferTimings& timings)
+        {
+            return nlohmann::json{
+                {"image_load", timings.image_load_ms},
+                {"det_infer", timings.det_infer_ms},
+                {"retarget", timings.retarget_ms},
+                {"crop", timings.frame.crop_ms},
+                {"backbone", timings.frame.backbone_ms},
+                {"dec_onnx", timings.frame.decoder_onnx_ms},
+                {"mhr_fwd", timings.frame.mhr_forward_ms},
+                {"hand_box", timings.frame.hand_box_ms},
+                {"hand_branch", timings.frame.hand_branch_ms},
+                {"body_refine", timings.frame.body_refine_ms},
+                {"final_mhr", timings.frame.final_mhr_ms},
+                {"total", timings.frame.total_ms}
+            };
+        }
+
+        nlohmann::json error_response(
+            const nlohmann::json& id,
+            const char* type,
+            const std::string& message
+        )
+        {
+            nlohmann::json response;
+            response["id"] = id;
+            response["ok"] = false;
+            response["error"] = {{"type", type}, {"message", message}};
+            return response;
+        }
+
+        // Duplicates the current stdout as the JSON protocol stream and
+        // points fd 1 at stderr, so anything the process (or a library)
+        // writes to stdout lands in the log instead of corrupting the
+        // JSON-lines protocol.  Returns nullptr on failure.
+        std::FILE* open_json_stream()
+        {
+#ifdef _WIN32
+            const int fd = _dup(_fileno(stdout));
+            if (fd < 0)
+                return nullptr;
+            _setmode(fd, _O_BINARY);
+
+            std::FILE* stream = _fdopen(fd, "wb");
+            if (!stream)
+            {
+                _close(fd);
+                return nullptr;
+            }
+
+            _dup2(_fileno(stderr), _fileno(stdout));
+            return stream;
+#else
+            const int fd = dup(STDOUT_FILENO);
+            if (fd < 0)
+                return nullptr;
+
+            std::FILE* stream = fdopen(fd, "w");
+            if (!stream)
+            {
+                close(fd);
+                return nullptr;
+            }
+
+            dup2(STDERR_FILENO, STDOUT_FILENO);
+            return stream;
+#endif
+        }
     }
 
     int run_providers()
@@ -234,243 +663,223 @@ namespace app
             return 77;
         }
 
-        const auto t_img0 = Clock::now();
-        const inference::RgbImage image = inference::load_image(options.image_path);
-        const double image_load_ms = elapsed_ms(t_img0);
+        InferRequest request;
+        request.image_path = options.image_path;
+        request.bboxes = options.bboxes;
+        request.face = options.run_face;
+        request.mask_offscreen = options.mask_offscreen;
 
-        double det_load_ms = 0.0;
-        double det_infer_ms = 0.0;
-
-        std::vector<float> bboxes = options.bboxes;
-        std::vector<float> det_scores;
-
-        if (bboxes.empty() && options.use_detector)
-        {
-            inference::DetectorConfig detector_config;
-            detector_config.preferred_provider = options.provider;
-            detector_config.allow_cpu_fallback = !options.strict_provider;
-            detector_config.backend_config.device_id = options.device_id;
-            detector_config.backend_config.intra_op_num_threads = options.threads;
-            detector_config.score_threshold = options.detector_score;
-            detector_config.nms_threshold = options.detector_nms;
-            detector_config.max_detections = options.max_people;
-
-            const auto t_dl0 = Clock::now();
-            auto detector = inference::PersonDetector::load_from_manifest(
-                options.detector_manifest, detector_config
-            );
-            det_load_ms = elapsed_ms(t_dl0);
-
-            if (detector.fell_back_to_cpu())
-                std::cerr << "Warning (detector): " << detector.fallback_reason()
-                          << " -> falling back to CPU\n";
-
-            const auto t_dr0 = Clock::now();
-            const auto detections = detector.detect(image.pixels, image.height, image.width);
-            det_infer_ms = elapsed_ms(t_dr0);
-
-            for (const auto& detection : detections)
-            {
-                bboxes.insert(
-                    bboxes.end(),
-                    {detection.x1, detection.y1, detection.x2, detection.y2}
-                );
-                det_scores.push_back(detection.score);
-            }
-            std::cerr << "Detector found " << detections.size() << " person(s)\n";
-        }
-        else if (bboxes.empty())
-        {
-            bboxes = {
-                0.0f, 0.0f,
-                static_cast<float>(image.width),
-                static_cast<float>(image.height)
-            };
-            det_scores = {1.0f};
-        }
-        else
-        {
-            det_scores.assign(bboxes.size() / 4, 1.0f);
-        }
-
-        sam3d::BodyRunnerConfig body_config;
-        body_config.preferred_provider = options.provider;
-        body_config.allow_cpu_fallback = !options.strict_provider;
-        body_config.backend_config.device_id = options.device_id;
-        body_config.backend_config.intra_op_num_threads = options.threads;
-        body_config.verify_integrity = options.verify_integrity;
-        body_config.include_hands = options.include_hands;
-
-        const auto t_rl0 = Clock::now();
-        auto runner = sam3d::BodyRunner::load(
-            options.bundle_root, options.manifest_path, body_config
-        );
-        const double runner_load_ms = elapsed_ms(t_rl0);
-
-        if (runner.fell_back_to_cpu())
-        {
-            std::cerr << "Warning: " << runner.fallback_reason()
-                      << " -> falling back to CPU\n";
-        }
-
-        const auto result = runner.run(image.pixels, image.height, image.width, bboxes);
-
-        nlohmann::json output;
-        output["model_revision"] = runner.manifest().model_revision;
-        output["active_provider"] = inference::provider_name(runner.active_provider());
-        output["fell_back_to_cpu"] = runner.fell_back_to_cpu();
-        output["fallback_reason"] = runner.fallback_reason();
-        output["batch_size"] = result.batch_size;
-        output["include_hands"] = runner.includes_hands();
-
-        nlohmann::json detections_json = nlohmann::json::array();
-        for (std::size_t b = 0; b < result.batch_size; ++b)
-        {
-            detections_json.push_back({
-                {"person_index", b},
-                {"bbox_xyxy", {
-                    bboxes[b * 4 + 0], bboxes[b * 4 + 1],
-                    bboxes[b * 4 + 2], bboxes[b * 4 + 3]
-                }},
-                {"score", b < det_scores.size() ? det_scores[b] : 1.0f}});
-        }
-        output["detections"] = std::move(detections_json);
-
-        output["pred_keypoints_3d"] = vec_to_3d(result.pred_keypoints_3d, result.batch_size, 70, 3);
-        output["pred_keypoints_2d"] = vec_to_3d(result.pred_keypoints_2d, result.batch_size, 70, 2);
-        output["pred_cam_t"] = vec_to_2d(result.pred_cam_t, result.batch_size, 3);
-        output["focal_length"] = result.focal_length;
-        output["global_rot"] = vec_to_2d(result.global_rot, result.batch_size, 3);
-        output["scale_params"] = vec_to_2d(result.scale_params, result.batch_size, 28);
-        output["pred_joint_coords"] = vec_to_3d(result.pred_joint_coords, result.batch_size, 127, 3);
-        output["pred_global_rots"] = vec_to_4d(result.pred_global_rots, result.batch_size, 127, 3, 3);
-
-        double retarget_ms = 0.0;
-
-        if (!options.makehuman_out_path.empty())
-        {
-            const auto t_rt0 = Clock::now();
-
-            nlohmann::json people_json = nlohmann::json::array();
-            nlohmann::json first_pose_json;
-
-            const std::size_t rot_stride = sam3d::kMhrJointCount * 9;
-            const std::size_t joint_stride = sam3d::kMhrJointCount * 3;
-
-            for (std::size_t b = 0; b < result.batch_size; ++b)
-            {
-                const std::span<const float> rots(
-                    result.pred_fused_global_rots.data() + b * rot_stride, rot_stride);
-                const std::span<const float> joints(
-                    result.pred_joint_coords.data() + b * joint_stride, joint_stride);
-
-                retargeting::makehuman::VisibilityOptions visibility;
-                visibility.check_visibility = true;
-                visibility.mask_offscreen = options.mask_offscreen;
-                visibility.image_width = image.width;
-                visibility.image_height = image.height;
-                visibility.focal_length = result.focal_length[b];
-                visibility.pred_cam_t = {
-                    result.pred_cam_t[b * 3 + 0],
-                    result.pred_cam_t[b * 3 + 1],
-                    result.pred_cam_t[b * 3 + 2]};
-
-                auto pose = retargeting::makehuman::retarget_mhr_to_makehuman_default(
-                    rots, joints, runner.manifest(), runner.includes_hands(), visibility
-                );
-
-                if (result.batch_size > 1)
-                {
-                    const float dx = result.pred_cam_t[b * 3 + 0] - result.pred_cam_t[0];
-                    const float dy = result.pred_cam_t[b * 3 + 1] - result.pred_cam_t[1];
-                    const float dz = result.pred_cam_t[b * 3 + 2] - result.pred_cam_t[2];
-                    pose.root_translation[0] += dx;
-                    pose.root_translation[1] -= dz;
-                    pose.root_translation[2] -= dy;
-                }
-
-                auto pose_json = retargeting::makehuman::to_mpfb_pose_json(pose);
-                pose_json["person_index"] = b;
-                pose_json["bbox_xyxy"] = {
-                    bboxes[b * 4 + 0], bboxes[b * 4 + 1],
-                    bboxes[b * 4 + 2], bboxes[b * 4 + 3]};
-                pose_json["detection_score"] = b < det_scores.size() ? det_scores[b] : 1.0f;
-
-                if (b == 0)
-                    first_pose_json = pose_json;
-                people_json.push_back(std::move(pose_json));
-            }
-
-            nlohmann::json mh_json;
-            if (!first_pose_json.is_null())
-                mh_json = first_pose_json;
-            else
-                mh_json["skeleton_type"] = "default";
-
-            mh_json["batch_size"] = result.batch_size;
-            mh_json["people"] = std::move(people_json);
-            mh_json["model_revision"] = runner.manifest().model_revision;
-            mh_json["active_provider"] = inference::provider_name(runner.active_provider());
-            mh_json["include_hands"] = runner.includes_hands();
-
-            write_text_file(options.makehuman_out_path, mh_json.dump(2) + "\n");
-            retarget_ms = elapsed_ms(t_rt0);
-        }
-
-        if (options.run_face)
-        {
-            face::FacePipelineConfig face_config;
-            face_config.preferred_provider = options.provider;
-            face_config.allow_cpu_fallback = !options.strict_provider;
-            face_config.min_detection_confidence = options.face_min_confidence;
-
-            const face::FacePipeline pipeline = face::FacePipeline::load(options.face_models, face_config);
-            const auto faces = pipeline.process(image.pixels, image.height, image.width);
-            output["face"] = face_results_to_json(faces, options.include_landmarks);
-        }
-
-        if (!options.mhr_obj_path.empty() && result.batch_size > 0)
-        {
-            sam3d::export_mhr_scene_obj(
-                options.mhr_obj_path,
-                result.batch_size,
-                result.pred_vertices,
-                result.pred_joint_coords,
-                result.pred_cam_t,
-                runner.mhr().joint_parents()
-            );
-        }
+        InferEngine engine(options);
+        const InferOutcome outcome = engine.infer(request);
 
         if (!options.out_path.empty())
-            write_text_file(options.out_path, output.dump(2) + "\n");
+            write_text_file(options.out_path, outcome.output.dump(2) + "\n");
         else if (options.makehuman_out_path.empty() && options.mhr_obj_path.empty())
-            std::cout << output.dump(2) + "\n";
+            std::cout << outcome.output.dump(2) + "\n";
 
         if (options.profile)
         {
-            const auto& timings = result.timings;
-            const double net_frame_ms = det_infer_ms + timings.total_ms + retarget_ms;
+            const InferTimings& timings = outcome.timings;
+            const double net_frame_ms =
+                timings.det_infer_ms + timings.frame.total_ms + timings.retarget_ms;
+
             std::cerr << std::fixed << std::setprecision(2)
-                      << "[Profile] provider=" << inference::provider_name(runner.active_provider())
-                      << " batch=" << result.batch_size
-                      << " hands=" << (runner.includes_hands() ? "true" : "false") << "\n"
-                      << "  startup : image_load=" << image_load_ms << "ms"
-                      << " det_load=" << det_load_ms << "ms"
-                      << " runner_load=" << runner_load_ms << "ms\n"
-                      << "  frame   : det_infer=" << det_infer_ms << "ms"
-                      << " crop=" << timings.crop_ms << "ms"
-                      << " backbone=" << timings.backbone_ms << "ms"
-                      << " dec_onnx=" << timings.decoder_onnx_ms << "ms"
-                      << " mhr_fwd=" << timings.mhr_forward_ms << "ms\n"
-                      << "            hand_box=" << timings.hand_box_ms << "ms"
-                      << " hand_branch=" << timings.hand_branch_ms << "ms"
-                      << " body_refine=" << timings.body_refine_ms << "ms"
-                      << " final_mhr=" << timings.final_mhr_ms << "ms"
-                      << " retarget=" << retarget_ms << "ms\n"
+                      << "[Profile] provider=" << inference::provider_name(engine.active_provider())
+                      << " batch=" << outcome.batch_size
+                      << " hands=" << (engine.includes_hands() ? "true" : "false") << "\n"
+                      << "  startup : image_load=" << timings.image_load_ms << "ms"
+                      << " det_load=" << timings.det_load_ms << "ms"
+                      << " runner_load=" << timings.runner_load_ms << "ms\n"
+                      << "  frame   : det_infer=" << timings.det_infer_ms << "ms"
+                      << " crop=" << timings.frame.crop_ms << "ms"
+                      << " backbone=" << timings.frame.backbone_ms << "ms"
+                      << " dec_onnx=" << timings.frame.decoder_onnx_ms << "ms"
+                      << " mhr_fwd=" << timings.frame.mhr_forward_ms << "ms\n"
+                      << "            hand_box=" << timings.frame.hand_box_ms << "ms"
+                      << " hand_branch=" << timings.frame.hand_branch_ms << "ms"
+                      << " body_refine=" << timings.frame.body_refine_ms << "ms"
+                      << " final_mhr=" << timings.frame.final_mhr_ms << "ms"
+                      << " retarget=" << timings.retarget_ms << "ms\n"
                       << "  net_frame_total=" << net_frame_ms << "ms ("
                       << (net_frame_ms > 0.0 ? (1000.0 / net_frame_ms) : 0.0) << " FPS)\n";
         }
 
+        return 0;
+    }
+
+    // Persistent JSON-lines worker: loads the models once, then serves one
+    // request per line on stdin with one response per line on stdout
+    // ({"op": "ping" | "infer" | "shutdown"}).  Every request is answered
+    // individually: a malformed or failing request produces an error
+    // response and leaves the worker alive.
+    int run_worker(const Options& options)
+    {
+        if (!std::filesystem::exists(options.bundle_root))
+        {
+            std::cerr << "sam3d-cli: model bundle not found: " << options.bundle_root
+                      << " (run `pixi run download-body` to fetch it)\n";
+            return 77;
+        }
+
+        // The JSON protocol gets a dedicated stream duplicated from the
+        // original stdout; fd 1 itself is redirected to stderr so stray
+        // library writes cannot corrupt the protocol.
+        std::FILE* json_out = open_json_stream();
+        if (!json_out)
+        {
+            std::cerr << "sam3d-cli: cannot open the worker JSON stream\n";
+            return 1;
+        }
+
+        const auto emit = [json_out](const nlohmann::json& document)
+        {
+            const std::string line = document.dump(
+                -1, ' ', false, nlohmann::json::error_handler_t::replace
+            );
+            std::fputs(line.c_str(), json_out);
+            std::fputc('\n', json_out);
+            std::fflush(json_out);
+        };
+
+        InferEngine engine(options);
+
+        const auto t_load = Clock::now();
+        try
+        {
+            engine.load();
+        }
+        catch (const std::exception& error)
+        {
+            emit(error_response(nlohmann::json(nullptr), "RuntimeError", error.what()));
+            std::fclose(json_out);
+            std::cerr << "sam3d-cli: worker startup failed: " << error.what() << "\n";
+            return 1;
+        }
+        const double cold_load_ms = elapsed_ms(t_load);
+
+        nlohmann::json ready;
+        ready["ok"] = true;
+        ready["op"] = "ready";
+        ready["provider"] = inference::provider_name(engine.active_provider());
+        ready["cold_load_ms"] = cold_load_ms;
+        emit(ready);
+
+        std::string line;
+        while (std::getline(std::cin, line))
+        {
+            if (line.find_first_not_of(" \t\r") == std::string::npos)
+                continue;
+
+            nlohmann::json id = nullptr;
+            try
+            {
+                const nlohmann::json request = nlohmann::json::parse(line);
+                if (!request.is_object())
+                    throw std::runtime_error("request must be a JSON object");
+
+                if (request.contains("id"))
+                    id = request["id"];
+
+                std::string op;
+                if (request.contains("op"))
+                {
+                    if (!request["op"].is_string())
+                        throw std::runtime_error("\"op\" must be a string");
+                    op = request["op"].get<std::string>();
+                }
+
+                if (op == "ping")
+                {
+                    emit({{"id", id}, {"ok", true}, {"op", "pong"}});
+                    continue;
+                }
+
+                if (op == "shutdown")
+                {
+                    emit({{"id", id}, {"ok", true}, {"op", "bye"}});
+                    break;
+                }
+
+                if (op != "infer")
+                {
+                    throw std::runtime_error(
+                        "unknown op: " + (op.empty() ? std::string("<missing>") : op)
+                    );
+                }
+
+                InferRequest infer_request;
+                if (request.contains("image_path") && request["image_path"].is_string())
+                    infer_request.image_path = request["image_path"].get<std::string>();
+
+                if (infer_request.image_path.empty() &&
+                    request.contains("image_b64") && request["image_b64"].is_string())
+                {
+                    infer_request.image_b64 = request["image_b64"].get<std::string>();
+                }
+
+                if (infer_request.image_path.empty() && infer_request.image_b64.empty())
+                {
+                    throw std::runtime_error(
+                        "infer request requires \"image_path\" or \"image_b64\""
+                    );
+                }
+
+                if (request.contains("options"))
+                {
+                    const nlohmann::json& request_options = request["options"];
+                    if (!request_options.is_object())
+                        throw std::runtime_error("\"options\" must be a JSON object");
+
+                    if (request_options.contains("bbox"))
+                    {
+                        const nlohmann::json& bbox = request_options["bbox"];
+                        if (!bbox.is_array() || bbox.empty() || bbox.size() % 4 != 0)
+                        {
+                            throw std::runtime_error(
+                                "\"options.bbox\" must be an array of x1 y1 x2 y2 values"
+                            );
+                        }
+                        for (const nlohmann::json& component : bbox)
+                            infer_request.bboxes.push_back(component.get<float>());
+                    }
+                    if (request_options.contains("mask_offscreen"))
+                        infer_request.mask_offscreen =
+                            request_options["mask_offscreen"].get<bool>();
+                    if (request_options.contains("face"))
+                        infer_request.face = request_options["face"].get<bool>();
+                    if (request_options.contains("makehuman"))
+                        infer_request.makehuman = request_options["makehuman"].get<bool>();
+                }
+
+                const InferOutcome outcome = engine.infer(infer_request);
+
+                nlohmann::json response;
+                response["id"] = id;
+                response["ok"] = true;
+                response["result"] = outcome.output;
+                response["pose"] = outcome.pose;
+                response["timing_ms"] = timings_to_json(outcome.timings);
+                emit(response);
+            }
+            catch (const nlohmann::json::parse_error& error)
+            {
+                emit(error_response(id, "ParseError", error.what()));
+            }
+            catch (const std::runtime_error& error)
+            {
+                emit(error_response(id, "RuntimeError", error.what()));
+            }
+            catch (const std::exception& error)
+            {
+                emit(error_response(id, "Exception", error.what()));
+            }
+            catch (...)
+            {
+                emit(error_response(id, "Unknown", "unknown error"));
+            }
+        }
+
+        std::fclose(json_out);
         return 0;
     }
 }

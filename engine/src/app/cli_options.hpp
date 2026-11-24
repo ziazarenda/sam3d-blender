@@ -16,7 +16,8 @@ namespace app
         Providers,
         Verify,
         Infer,
-        Face
+        Face,
+        Worker
     };
 
     struct Options

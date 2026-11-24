@@ -203,6 +203,23 @@ if(BUILD_TESTING)
 
     add_test(NAME cli_usage COMMAND sam3d-cli --help)
 
+    # Persistent worker protocol: ready -> ping -> infer -> malformed
+    # line -> failing infer -> infer (base64) -> shutdown over JSON lines
+    # on stdin/stdout.  Skips (77) when the optional model bundle is not
+    # downloaded.
+    add_test(
+        NAME worker_protocol
+        COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/engine/tests/app/test_worker_protocol.py
+            $<TARGET_FILE:sam3d-cli>
+            ${CMAKE_CURRENT_SOURCE_DIR}/models/sam3d-body-vith/weights
+            ${CMAKE_CURRENT_SOURCE_DIR}/models/sam3d-body-vith/metadata/manifest.json
+            ${CMAKE_CURRENT_SOURCE_DIR}/engine/tests/assets/portrait.jpg
+    )
+    set_tests_properties(worker_protocol PROPERTIES
+        SKIP_RETURN_CODE 77
+        TIMEOUT 900
+    )
+
     # The Blender extension logic that does not need bpy (rig presets, the
     # blendshape alias table) is covered by a plain Python test.
     add_test(
