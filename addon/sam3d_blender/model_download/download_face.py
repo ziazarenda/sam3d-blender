@@ -84,7 +84,7 @@ def fetch(url, dest, expected_bytes):
     except urllib.error.URLError as exc:
         if part.exists():
             part.unlink()
-        raise RuntimeError("Download failed for " + url + ": " + exc) from exc
+        raise RuntimeError(f"Download failed for {url}: {exc}") from exc
 
     part.replace(dest)
     return total, hasher.hexdigest()

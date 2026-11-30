@@ -401,6 +401,7 @@ def stage_package(
     libraries: dict[str, str],
     variant: str,
     include_models: bool,
+    release: bool = False,
 ) -> None:
     if staged.exists():
         shutil.rmtree(staged)
@@ -432,15 +433,11 @@ def stage_package(
             models, staged / "models", symlinks=True, dirs_exist_ok=True
         )
 
+    config_data = {"binary": "bin/sam3d-cli", "variant": variant}
+    if not release:
+        config_data["repo_root"] = str(ROOT)
     (staged / CONFIG_NAME).write_text(
-        json.dumps(
-            {
-                "repo_root": str(ROOT),
-                "binary": "bin/sam3d-cli",
-                "variant": variant,
-            },
-            indent=2,
-        )
+        json.dumps(config_data, indent=2)
         + "\n",
         encoding="utf-8",
     )
@@ -593,6 +590,7 @@ def package(args: argparse.Namespace) -> int:
                 libraries,
                 variant,
                 include_models=args.include_models,
+                release=args.release,
             )
             verify_staged(staged / "bin")
 
@@ -652,6 +650,11 @@ def main() -> int:
         "--no-blender-build",
         action="store_true",
         help="skip blender --command extension build and use plain zipfile",
+    )
+    parser.add_argument(
+        "--release",
+        action="store_true",
+        help="omit local repo_root from sam3d_blender.json",
     )
     args = parser.parse_args()
 

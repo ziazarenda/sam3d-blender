@@ -255,7 +255,7 @@ namespace sam3d
             static_cast<int64_t>(inference::kBackboneWidth)
         };
 
-        auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        const auto& mem = inference::default_memory_info();
         const auto in_type = session.GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetElementType();
 
         std::vector<Ort::Float16_t> fp16_buf;
@@ -309,7 +309,7 @@ namespace sam3d
         const auto& spec = graph_specs_.at(role);
         auto& session = sessions_.at(role);
 
-        auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        const auto& mem = inference::default_memory_info();
 
         std::vector<const char*> in_names;
         std::vector<Ort::Value> in_values;

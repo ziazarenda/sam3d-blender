@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numbers>
 #include <stdexcept>
 
 namespace face
@@ -12,7 +13,7 @@ namespace face
 
         double normalize_radians(double angle) noexcept
         {
-            return angle - kTwoPi * std::floor((angle + M_PI) / kTwoPi);
+            return angle - kTwoPi * std::floor((angle + std::numbers::pi) / kTwoPi);
         }
     }
 

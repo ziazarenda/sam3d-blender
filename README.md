@@ -154,7 +154,7 @@ The pose panel is split into two deliberate steps:
    confidence the engine derived for every joint (depth, frame and box
    margins, scaled by the detector score).  The spine is not part of the 2D
    keypoints, so it is projected from the 3D joints of the model itself and
-   drawn as a smooth blue curve along the back.  The **Overlay** switch in the
+   drawn in the same confidence colours along the back.  The **Overlay** switch in the
    preview header turns the drawing off.
 2. **Apply Pose** puts the cached pose - and the face blendshapes - on the
    selected rig.  It never runs the model again, so another rig or another

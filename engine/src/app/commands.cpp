@@ -193,12 +193,20 @@ namespace app
 
             std::uint32_t acc = 0;
             int bits = 0;
+            int padding = 0;
             for (const unsigned char c : text)
             {
-                if (c == '=')
-                    break;
                 if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
                     continue;
+                if (c == '=')
+                {
+                    ++padding;
+                    if (padding > 2)
+                        throw std::runtime_error("invalid base64 padding in image_b64");
+                    continue;
+                }
+                if (padding > 0)
+                    throw std::runtime_error("unexpected base64 data after padding in image_b64");
 
                 const int digit = table[c];
                 if (digit < 0)
@@ -212,6 +220,8 @@ namespace app
                     out.push_back(static_cast<std::uint8_t>((acc >> bits) & 0xFFu));
                 }
             }
+            if (bits == 6 || (padding == 1 && bits != 2) || (padding == 2 && bits != 4))
+                throw std::runtime_error("truncated base64 payload in image_b64");
             return out;
         }
 

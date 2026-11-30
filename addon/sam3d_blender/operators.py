@@ -23,78 +23,31 @@ from . import (
 from .image_formats import IMAGE_FILTER_GLOB
 
 
-# The operator that currently runs an estimation; it keeps the interface
-# responsive and offers the cancel button.
-_ACTIVE_ESTIMATE = None
+_ACTIVE_JOBS: dict[str, dict | None] = {"pose": None, "face": None}
 
-# The face estimation runs independently of the pose estimation, so both
-# can be in flight at the same time.
-_ACTIVE_FACE_ESTIMATE = None
-
-
-def _active_estimate():
-    """The running estimation, or None when there is none.
-
-    The reference is kept until the worker thread really stopped: a
-    cancelled inference may still be winding down, and a second one must
-    not start while it does.  A thread that is done releases the reference.
-    """
-    global _ACTIVE_ESTIMATE
-
-    active = _ACTIVE_ESTIMATE
-    if active is None:
+def _active_job(kind: str) -> dict | None:
+    job = _ACTIVE_JOBS.get(kind)
+    if job is None:
         return None
-
-    try:
-        state = getattr(active, "_state", None)
-    except ReferenceError:
+    if job["state"].get("done"):
+        _ACTIVE_JOBS[kind] = None
         return None
-    if state is None or state.get("done"):
-        _ACTIVE_ESTIMATE = None
-        active = None
-    return active
+    return job
 
+def _cancel_job(kind: str) -> None:
+    job = _active_job(kind)
+    if job is not None:
+        try:
+            job["cancel"]()
+        except Exception:
+            pass
+    _ACTIVE_JOBS[kind] = None
 
 def cancel_active_estimate() -> None:
-    """Stops a running estimation, for example when the extension is disabled."""
-    global _ACTIVE_ESTIMATE
-
-    active = _active_estimate()
-    if active is not None:
-        try:
-            active.request_cancel()
-        except Exception:  # noqa: BLE001 - never block the unregister
-            pass
-    _ACTIVE_ESTIMATE = None
-
-
-def _active_face_estimate():
-    """The running face estimation, or None when there is none."""
-    global _ACTIVE_FACE_ESTIMATE
-
-    active = _ACTIVE_FACE_ESTIMATE
-    if active is None:
-        return None
-
-    state = getattr(active, "_state", None)
-    if state is None or state.get("done"):
-        _ACTIVE_FACE_ESTIMATE = None
-        active = None
-    return active
-
+    _cancel_job("pose")
 
 def cancel_active_face_estimate() -> None:
-    """Stops a running face estimation, for example when the extension is disabled."""
-    global _ACTIVE_FACE_ESTIMATE
-
-    active = _active_face_estimate()
-    if active is not None:
-        try:
-            active.request_cancel()
-        except Exception:  # noqa: BLE001 - never block the unregister
-            pass
-    _ACTIVE_FACE_ESTIMATE = None
-
+    _cancel_job("face")
 
 def _preferences(context):
     """Returns the extension preferences, or None when they are missing.
@@ -371,6 +324,7 @@ class SAM3D_OT_download_models(bpy.types.Operator):
         if prefs is not None:
             phase = state.get("phase") or "body"
             prefs.models_status = f"Downloading {phase} models... {percent}%"
+        _redraw(context)
         return {"PASS_THROUGH"}
 
     def _finish(self, context) -> None:
@@ -407,6 +361,10 @@ class SAM3D_OT_worker_stop(bpy.types.Operator):
     )
     bl_options = {"REGISTER"}
 
+    @classmethod
+    def poll(cls, context):
+        return cli.WORKER.running
+
     def execute(self, context):
         cli.WORKER.stop()
         self.report({"INFO"}, "Worker stopped; the models will reload on the next run")
@@ -419,8 +377,8 @@ class SAM3D_OT_select_image(bpy.types.Operator):
     bl_idname = "sam3d.select_image"
     bl_label = "Browse"
     bl_description = (
-        "Pick a reference image (JPEG, PNG, BMP, Targa or Netpbm - the "
-        "formats sam3d-cli can decode)"
+        "Pick a reference image (JPEG, PNG, BMP, Targa, Netpbm, WebP, TIFF, "
+        "OpenEXR or Radiance HDR)"
     )
     bl_options = {"REGISTER"}
 
@@ -531,6 +489,9 @@ class SAM3D_OT_select_map_file(bpy.types.Operator):
             return {"CANCELLED"}
 
         try:
+            if os.path.getsize(path) > 5 * 1024 * 1024:
+                self.report({"ERROR"}, "Map file is too large (> 5 MB)")
+                return {"CANCELLED"}
             with open(path, "r", encoding="utf-8") as handle:
                 text = handle.read()
             data = json.loads(text)
@@ -607,6 +568,18 @@ def _target_mesh(context):
     return None
 
 
+def _apply_map_template(
+    context, operator, *, prop_name: str, text_name: str, template: dict, label: str
+) -> None:
+    content = json.dumps(template, indent=2, sort_keys=False) + "\n"
+    setattr(context.scene.sam3d_pose, prop_name, content)
+    text = _write_text_block(text_name, content)
+    if _show_text_block(context, text):
+        operator.report({"INFO"}, f"{label} template created; edit it in the text editor")
+    else:
+        operator.report({"INFO"}, f"{label} template created as the text block '{text_name}'")
+
+
 class SAM3D_OT_new_bone_map(bpy.types.Operator):
     """Creates a bone map template from the bones of the target rig.
 
@@ -641,17 +614,14 @@ class SAM3D_OT_new_bone_map(bpy.types.Operator):
 
         target_bones = [bone.name for bone in armature.pose.bones]
         template = rigs.suggest_bone_map(target_bones, preset)
-        content = json.dumps(template, indent=2, sort_keys=False) + "\n"
-
-        settings.custom_bone_map = content
-        text = _write_text_block("sam3d_bone_map.json", content)
-        if _show_text_block(context, text):
-            self.report({"INFO"}, "Bone map template created; edit it in the text editor")
-        else:
-            self.report(
-                {"INFO"},
-                "Bone map template created as the text block 'sam3d_bone_map.json'",
-            )
+        _apply_map_template(
+            context,
+            self,
+            prop_name="custom_bone_map",
+            text_name="sam3d_bone_map.json",
+            template=template,
+            label="Bone map",
+        )
         return {"FINISHED"}
 
 
@@ -682,23 +652,14 @@ class SAM3D_OT_new_face_map(bpy.types.Operator):
             self.report({"ERROR"}, "Choose the mesh that carries the face shape keys")
             return {"CANCELLED"}
 
-        settings = context.scene.sam3d_pose
-        template = face_applier.suggest_shape_key_map(mesh)
-        content = json.dumps(template, indent=2, sort_keys=False) + "\n"
-
-        settings.custom_face_map = content
-        text = _write_text_block("sam3d_shape_key_map.json", content)
-        if _show_text_block(context, text):
-            self.report(
-                {"INFO"},
-                "Shape key map template created; edit it in the text editor",
-            )
-        else:
-            self.report(
-                {"INFO"},
-                "Shape key map template created as the text block "
-                "'sam3d_shape_key_map.json'",
-            )
+        _apply_map_template(
+            context,
+            self,
+            prop_name="custom_face_map",
+            text_name="sam3d_shape_key_map.json",
+            template=face_applier.suggest_shape_key_map(mesh),
+            label="Shape key map",
+        )
         return {"FINISHED"}
 
 
@@ -725,6 +686,9 @@ def _inference_job(
     face,
     mask_offscreen,
     generation=None,
+    det_score=None,
+    det_nms=None,
+    max_people=None,
 ):
     """Builds the callable that runs the inference off the main thread.
 
@@ -771,6 +735,9 @@ def _inference_job(
                     face=face,
                     face_models=face_models,
                     mask_offscreen=mask_offscreen,
+                    det_score=det_score,
+                    det_nms=det_nms,
+                    max_people=max_people,
                 )
             finally:
                 shutil.rmtree(work_dir, ignore_errors=True)
@@ -819,7 +786,7 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        if _active_estimate() is not None:
+        if _active_job("pose") is not None:
             return False
         settings = getattr(context.scene, "sam3d_pose", None)
         if settings is None:
@@ -833,8 +800,6 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
         return self._start(context)
 
     def _start(self, context):
-        global _ACTIVE_ESTIMATE
-
         if getattr(context, "window", None) is None:
             self.report(
                 {"ERROR"},
@@ -902,7 +867,12 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
         }
         self._state = state
         self._cancel_requested = False
-        _ACTIVE_ESTIMATE = self
+
+        def cancel():
+            state["cancelled"] = True
+            cli.WORKER.cancel()
+
+        _ACTIVE_JOBS["pose"] = {"state": state, "cancel": cancel}
 
         # The generation is captured before the thread starts, so a cancel
         # that arrives before the worker even sees the request is not lost.
@@ -921,6 +891,9 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
             face=bool(settings.face),
             mask_offscreen=bool(settings.mask_offscreen),
             generation=generation,
+            det_score=float(settings.det_score),
+            det_nms=float(settings.det_nms),
+            max_people=int(settings.max_people),
         )
         threading.Thread(
             target=_run_inference_job, args=(job, state), daemon=True
@@ -939,7 +912,10 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
         state = self._state or {}
         state["cancelled"] = True
         self._cancel_requested = True
-        cli.WORKER.cancel()
+        if (job := _active_job("pose")) is not None:
+            job["cancel"]()
+        else:
+            cli.WORKER.cancel()
 
     def modal(self, context, event):
         state = self._state or {}
@@ -952,6 +928,7 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
                 self._finish(context)
                 settings.estimate_running = False
                 settings.estimate_status = "Cancelled"
+                _redraw(context)
                 self.report({"WARNING"}, "The estimation was cancelled")
                 return {"CANCELLED"}
             self.request_cancel()
@@ -973,11 +950,13 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
 
         if state.get("cancelled"):
             settings.estimate_status = "Cancelled"
+            _redraw(context)
             self.report({"WARNING"}, "The estimation was cancelled")
             return {"CANCELLED"}
 
         if state.get("error"):
             settings.estimate_status = "Failed"
+            _redraw(context)
             self.report({"ERROR"}, state["error"])
             return {"CANCELLED"}
 
@@ -988,6 +967,7 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
         # the result belongs to the old one and must not be cached.
         if bpy.path.abspath(settings.image_path or "") != image:
             settings.estimate_status = "The reference image changed"
+            _redraw(context)
             self.report(
                 {"WARNING"},
                 "The reference image changed while estimating; the result "
@@ -999,6 +979,7 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
         people = pose.get("people") or ([pose] if pose else [])
         if not people:
             settings.estimate_status = "No person found"
+            _redraw(context)
             self.report({"ERROR"}, "The engine did not find a person in the image")
             return {"CANCELLED"}
 
@@ -1007,6 +988,7 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
         settings.last_timing = _timing_text(result.get("timing") or {})
         previews.set_estimation(cache, settings.show_overlay)
         settings.estimate_status = "Estimated - press Apply Pose"
+        _redraw(context)
         self.report({"INFO"}, "The pose was estimated; press Apply Pose")
         return {"FINISHED"}
 
@@ -1031,14 +1013,14 @@ class SAM3D_OT_cancel_estimate(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return _active_estimate() is not None
+        return _active_job("pose") is not None
 
     def execute(self, context):
-        active = _active_estimate()
-        if active is None:
+        job = _active_job("pose")
+        if job is None:
             self.report({"INFO"}, "Nothing is running")
             return {"CANCELLED"}
-        active.request_cancel()
+        job["cancel"]()
         settings = getattr(context.scene, "sam3d_pose", None)
         if settings is not None:
             settings.estimate_status = "Cancelling..."
@@ -1214,7 +1196,7 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        if _active_face_estimate() is not None:
+        if _active_job("face") is not None:
             return False
         settings = getattr(context.scene, "sam3d_pose", None)
         if settings is None:
@@ -1228,8 +1210,6 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
         return self._start(context)
 
     def _start(self, context):
-        global _ACTIVE_FACE_ESTIMATE
-
         if getattr(context, "window", None) is None:
             self.report(
                 {"ERROR"},
@@ -1286,7 +1266,12 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
         self._state = state
         self._cancel_requested = False
         self._runner = runner
-        _ACTIVE_FACE_ESTIMATE = self
+
+        def cancel():
+            state["cancelled"] = True
+            runner.cancel()
+
+        _ACTIVE_JOBS["face"] = {"state": state, "cancel": cancel}
 
         job = _face_job(runner, inference_image, face_models)
         threading.Thread(
@@ -1318,6 +1303,7 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
                 self._finish(context)
                 settings.face_estimate_running = False
                 settings.face_estimate_status = "Cancelled"
+                _redraw(context)
                 self.report({"WARNING"}, "The face estimation was cancelled")
                 return {"CANCELLED"}
             self.request_cancel()
@@ -1336,11 +1322,13 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
 
         if state.get("cancelled"):
             settings.face_estimate_status = "Cancelled"
+            _redraw(context)
             self.report({"WARNING"}, "The face estimation was cancelled")
             return {"CANCELLED"}
 
         if state.get("error"):
             settings.face_estimate_status = "Failed"
+            _redraw(context)
             self.report({"ERROR"}, state["error"])
             return {"CANCELLED"}
 
@@ -1351,6 +1339,7 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
         # the result belongs to the old one and must not be cached.
         if bpy.path.abspath(settings.image_path or "") != image:
             settings.face_estimate_status = "The reference image changed"
+            _redraw(context)
             self.report(
                 {"WARNING"},
                 "The reference image changed while estimating; the result "
@@ -1361,6 +1350,7 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
         faces = result.get("faces") or []
         if not faces:
             settings.face_estimate_status = "No face found"
+            _redraw(context)
             self.report({"WARNING"}, "No face was detected in the reference image")
             return {"CANCELLED"}
 
@@ -1368,6 +1358,7 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
         settings.face_estimate_source = image
         previews.set_face(cache, settings.show_face_overlay)
         settings.face_estimate_status = "Estimated - press Apply Face"
+        _redraw(context)
         self.report({"INFO"}, "The face was estimated; press Apply Face")
         return {"FINISHED"}
 
@@ -1392,14 +1383,14 @@ class SAM3D_OT_cancel_face_estimate(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return _active_face_estimate() is not None
+        return _active_job("face") is not None
 
     def execute(self, context):
-        active = _active_face_estimate()
-        if active is None:
+        job = _active_job("face")
+        if job is None:
             self.report({"INFO"}, "Nothing is running")
             return {"CANCELLED"}
-        active.request_cancel()
+        job["cancel"]()
         settings = getattr(context.scene, "sam3d_pose", None)
         if settings is not None:
             settings.face_estimate_status = "Cancelling..."

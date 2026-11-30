@@ -392,8 +392,11 @@ def _lowest_z(armature) -> float | None:
     if lowest is not None:
         return lowest
 
+    world = armature.matrix_world
     points = [
-        value for pb in armature.pose.bones for value in (pb.head.z, pb.tail.z)
+        (world @ point).z
+        for pb in armature.pose.bones
+        for point in (pb.head, pb.tail)
     ]
     return min(points) if points else None
 
@@ -426,16 +429,22 @@ def _apply_root_height(armature, height: float) -> str | None:
     if pb is None:
         return None
 
-    rest = pb.bone.matrix_local.to_3x3()
-    offset = Vector((0.0, 0.0, float(height) - bones[reference].head_local.z))
+    armature_rot_scale = armature.matrix_world.to_3x3()
+    if abs(armature_rot_scale.determinant()) < 1.0e-12:
+        return None
+    inv_armature = armature_rot_scale.inverted()
+    inv_rest = pb.bone.matrix_local.to_3x3().inverted()
+
+    ref_world_z = (armature.matrix_world @ bones[reference].head_local).z
+    offset = Vector((0.0, 0.0, float(height) - ref_world_z))
     if offset.length >= 1.0e-9:
-        pb.location = rest.inverted() @ offset
+        pb.location = inv_rest @ (inv_armature @ offset)
         _refresh()
 
     # The rig has to end up standing on the floor, not sunk into it.
     lowest = _lowest_z(armature)
     if lowest is not None and lowest < 0.0:
-        correction = rest.inverted() @ Vector((0.0, 0.0, -lowest))
+        correction = inv_rest @ (inv_armature @ Vector((0.0, 0.0, -lowest)))
         pb.location = pb.location + correction
         _refresh()
 

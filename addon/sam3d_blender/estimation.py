@@ -86,6 +86,12 @@ def on_clear(hook) -> None:
         _clear_hooks.append(hook)
 
 
+def off_clear(hook) -> None:
+    """Unregisters a clear callback."""
+    while hook in _clear_hooks:
+        _clear_hooks.remove(hook)
+
+
 def store(result: dict, image_path: str) -> Estimation:
     """Keeps a new estimation and returns it."""
     global _cache

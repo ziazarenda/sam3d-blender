@@ -129,7 +129,6 @@ class SAM3D_PG_settings(bpy.types.PropertyGroup):
     insert_keyframe: BoolProperty(name="Keyframe at current frame", default=False)
 
     last_result: StringProperty(default="")
-    last_command: StringProperty(default="")
     last_face_result: StringProperty(default="")
     last_timing: StringProperty(default="")
 
