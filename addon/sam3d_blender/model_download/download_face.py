@@ -98,11 +98,17 @@ def repo_revision():
         return "unknown"
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Download the MediaPipe face landmarker ONNX bundle.")
-    parser.add_argument("--dest", type=Path, default=Path("models/face-landmarker"))
-    parser.add_argument("--manifest", type=Path, default=Path("models/face-landmarker/manifest.json"))
-    args = parser.parse_args()
+def run(
+    dest: Path = Path("models/face-landmarker"),
+    manifest: Path = Path("models/face-landmarker/manifest.json"),
+) -> int:
+    """Downloads the face landmarker bundle into `dest` and writes its manifest.
+
+    Split out of :func:`main` so the Blender extension can call it from its
+    "Download models" operator without going through argparse.
+    """
+    dest = Path(dest)
+    manifest = Path(manifest)
 
     revision = repo_revision()
     print("Bundle: " + SUBDIR + " @ " + REPO + " revision " + revision)
@@ -111,25 +117,25 @@ def main():
     unpinned = []
 
     for name, pin in PINNED.items():
-        dest = args.dest / name
+        target = dest / name
         url = RESOLVE + name
 
-        if dest.is_file() and pin is not None and sha256_file(dest) == pin:
+        if target.is_file() and pin is not None and sha256_file(target) == pin:
             print("[OK]   " + name)
         else:
             print("[GET]  " + name)
-            total, actual = fetch(url, dest, 0)
+            total, actual = fetch(url, target, 0)
             if pin is None:
                 print("       computed sha256 " + actual)
                 unpinned.append((name, actual, total))
             elif actual != pin:
-                dest.unlink(missing_ok=True)
+                target.unlink(missing_ok=True)
                 raise RuntimeError(
                     "SHA-256 mismatch for " + name + ": expected " + pin + ", got " + actual
                 )
 
-        size = dest.stat().st_size
-        digest = pin if pin is not None else sha256_file(dest)
+        size = target.stat().st_size
+        digest = pin if pin is not None else sha256_file(target)
         entries.append({
             "path": name,
             "bytes": size,
@@ -137,7 +143,7 @@ def main():
             "role": ROLES[name],
         })
 
-    manifest = {
+    data = {
         "schema_version": 1,
         "model": "mediapipe_face_landmarker",
         "license": "Apache-2.0",
@@ -148,8 +154,8 @@ def main():
                     "Google neither recommends nor supports ONNX conversion of this bundle",
         "files": entries,
     }
-    args.manifest.parent.mkdir(parents=True, exist_ok=True)
-    args.manifest.write_text(json.dumps(manifest, indent=2) + chr(10))
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(json.dumps(data, indent=2) + chr(10))
 
     if unpinned:
         print()
@@ -160,6 +166,15 @@ def main():
 
     print("Done.")
     return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Download the MediaPipe face landmarker ONNX bundle.")
+    parser.add_argument("--dest", type=Path, default=Path("models/face-landmarker"))
+    parser.add_argument("--manifest", type=Path, default=Path("models/face-landmarker/manifest.json"))
+    args = parser.parse_args()
+
+    return run(dest=args.dest, manifest=args.manifest)
 
 
 if __name__ == "__main__":

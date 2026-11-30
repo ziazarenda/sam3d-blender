@@ -8,8 +8,9 @@ ABI ever lands inside Blender's own interpreter.
 ```
 engine/     C++20 engine: inference, SAM 3D Body, MediaPipe face pipeline
 addon/      Blender Extension (runtime Python, lives entirely inside addon/)
+addon/sam3d_blender/model_download/   SHA-256 verified model downloaders
 models/     downloaded model weights (git-ignored)
-tools/      offline helper scripts (model download)
+tools/      offline helper scripts
 docs/       the exact numerical contracts the engine implements
 ```
 
@@ -23,6 +24,13 @@ pixi run test             # ctest
 pixi run -e cuda configure-cuda
 pixi run -e cuda build-cuda
 pixi run -e cuda test-cuda
+
+# Packaging builds: same code, but the binary gets an $ORIGIN RPATH so it
+# runs from inside the extension zip on any machine.
+pixi run configure-portable
+pixi run build-portable                 # build-portable/sam3d-cli
+pixi run -e cuda configure-portable-cuda
+pixi run -e cuda build-portable-cuda    # build-portable-cuda/sam3d-cli
 ```
 
 ## Using the engine
@@ -34,8 +42,9 @@ pixi run face <image> --landmarks           # include the 478 landmarks in the J
 pixi run face <image> --out result.json     # write the JSON payload to a file
 ```
 
-The JSON payload contains the detection box, the 478 landmarks in image pixel
-coordinates and the 52 ARKit blendshape coefficients.
+The JSON payload contains the detection box in normalized coordinates (0..1),
+the 478 landmarks in image pixel coordinates and the 52 ARKit blendshape
+coefficients.
 
 ### Body inference
 
@@ -58,8 +67,34 @@ Run `sam3d-cli --help` for the full option list.
 ## Blender extension
 
 ```fish
-pixi run package-extension      # writes dist/sam3d_blender-<version>.zip
+pixi run configure-portable && pixi run build-portable            # CPU engine
+pixi run -e cuda configure-portable-cuda && pixi run -e cuda build-portable-cuda   # GPU engine
+
+pixi run package-extension                    # both zips (CUDA skipped if unbuilt)
+pixi run package-extension -- --variant cpu   # CPU only
+pixi run package-extension -- --variant cuda  # GPU only
 ```
+
+Artifacts (each validated with `blender --command extension validate`):
+
+| Zip | Contents |
+|---|---|
+| `dist/sam3d_blender-<v>-cpu.zip` | engine + 59 shared libraries, ~23 MB |
+| `dist/sam3d_blender-<v>-cuda.zip` | the same + ONNX Runtime CUDA EP, cuBLAS, cuDNN, nvRTC, ~1.6 GB |
+
+The packaging script:
+
+1. finds the portable build (`build-portable[-cuda]/sam3d-cli`) and rejects a
+   stale binary whose `--help` has no `--worker`;
+2. requires an `$ORIGIN` RPATH (patching with `patchelf` when available),
+   otherwise the binary would only run on the build machine;
+3. copies the recursive `ldd` closure into `sam3d_blender/bin/`, plus — for
+   the CUDA variant — the libraries ONNX Runtime `dlopen()`s and which `ldd`
+   never lists (`libonnxruntime_providers_cuda.so`, cuBLAS, cuDNN, nvRTC).
+   `libcuda.so.1` stays out: it comes from the NVIDIA driver;
+4. proves the staged bundle with `env -i`: no `LD_LIBRARY_PATH`, no Pixi, and
+   every non-system library must resolve *inside* `bin/`;
+5. builds the zip with `blender --command extension build` and validates it.
 
 Install the zip through **Edit > Preferences > Add-ons > Install from Disk**,
 then open the sidebar in the 3D viewport (**N** panel → **SAM3D** tab).
@@ -67,35 +102,123 @@ then open the sidebar in the 3D viewport (**N** panel → **SAM3D** tab).
 The extension never loads ONNX Runtime into Blender: it runs `sam3d-cli` in a
 subprocess and applies the JSON result.
 
-### Setup
+### Setup (artist quick start)
 
-Everything the extension needs lives in the `sam3d-blender` checkout: the
-built `sam3d-cli` binary and the `models/` directory.  The packaged zip bakes
-the path of the checkout it was built from into
-`sam3d_blender/sam3d_blender.json`, so the extension finds it on its own.
-Open the extension preferences to confirm:
+1. Install the zip (CPU or CUDA) via **Install from Disk**.
+2. Open **Edit > Preferences > Add-ons > SAM 3D Blender**.
+3. The status box shows the engine (bundled, ~green checkmark) and the models.
+4. Press **Download Models** (~1.8 GB, resumable and SHA-256 verified, runs
+   inside Blender — no terminal, no Pixi), or **Find Models** to point the
+   **Models folder** at models you already have.
 
-* **Edit > Preferences > Add-ons > SAM 3D Blender**
+The preferences page is the single place to look:
 
-The page shows a live status for the binary, the body bundle and the face
-models, and lists what is still missing.  **Auto-detect** searches the usual
-places for the checkout if the baked path is wrong, and the repository root
-can always be set by hand.
+* **Status** — engine, models folder, body bundle and face models, each with a
+  checkmark or error icon and the resolved path.
+* **Models folder** — a file browser field, plus **Find Models**,
+  **Download Models** and a button to open the folder.  While a download runs,
+  a progress line is shown and **Esc** leaves it running in the background.
+* **Execution provider** — *Auto* (default) probes `--providers` and looks for
+  an NVIDIA GPU, so a CPU zip on a GPU-less machine and a CUDA zip on a GPU
+  machine both work with zero configuration.
+* **Worker** — shows whether the models are still resident (*Loaded*) or were
+  released (*Unloaded*) and lets the artist free them with **Unload Model**.
+* **▸ Advanced / Developer** — a collapsed section with the settings that are
+  only needed for development: the **Developer checkout** (the baked
+  repository root plus **Auto-detect**), the **Binary** (*Automatic* by
+  default uses the bundled engine and only falls back to a checkout build;
+  `build-cuda`, `build` and *Custom* are still there), **Verify model hashes
+  on every run**, the **Timeout**, **Unload worker when idle** and the
+  **Extra CLI arguments**.
 
 The viewport panel repeats the same status: when something is missing it
-shows a **Setup required** box with a **Setup** button instead of failing
-silently when you press *Estimate pose*.
+shows a **Setup required** box with **Preferences**, **Download Models** and
+**Find Models** buttons instead of failing silently when you press
+*Estimate pose*.
 
 | Panel | What it does |
 |---|---|
-| SAM 3D Pose | Runs SAM 3D Body and applies the result to the armature |
+| SAM 3D Pose | Estimates the pose from a reference image and applies it to the armature |
 | SAM 3D Face | Runs the MediaPipe face pipeline and applies the 52 ARKit blendshapes |
+
+### The two-step workflow
+
+The pose panel is split into two deliberate steps:
+
+1. **Estimate Pose** runs SAM 3D Body on the reference image.  The inference
+   happens on a worker thread, so Blender keeps running and the panel shows a
+   live status with a **Cancel** button.  The result is *only cached* - the
+   armature is not touched.  The **Estimation Preview** then shows the
+   reference image with the 2D skeleton, the joint dots and the person box
+   drawn on top; the limbs are coloured green, yellow or red by the
+   confidence the engine derived for every joint (depth, frame and box
+   margins, scaled by the detector score).  The spine is not part of the 2D
+   keypoints, so it is projected from the 3D joints of the model itself and
+   drawn as a smooth blue curve along the back.  The **Overlay** switch in the
+   preview header turns the drawing off.
+2. **Apply Pose** puts the cached pose - and the face blendshapes - on the
+   selected rig.  It never runs the model again, so another rig or another
+   mapping can be tried without repeating the inference.  **Reset Pose**
+   clears the rig and keeps the cached estimation.
+
+The **SAM 3D Face** panel works the same way: **Estimate Face** runs the
+MediaPipe pipeline on a worker thread and only caches the result - the mesh
+is not touched - and the **Estimation Preview** shows the face box and the 478
+face landmarks on the reference image.  **Apply Face** puts the 52 ARKit
+coefficients on the shape keys of the mesh, **Reset Face** clears them again
+and keeps the cached estimation.
+
+The previews are padded into a square canvas with a fully transparent
+background, so the photograph is never framed by an opaque border, and they
+are drawn large (the icon view is scaled up to 10 and 12 button widths).
+
+The file browser of the image picker offers the formats the engine decodes
+(JPEG, PNG, BMP, Targa and Netpbm) plus the formats Blender reads but the
+engine does not (WebP, TIFF, OpenEXR and Radiance HDR).  Those are converted
+to an 8-bit PNG before the inference - on the main thread, because the
+conversion needs Blender - and the temporary PNG is removed as soon as the
+engine is done with it.  The scene keeps the original file: the previews
+show it and the estimation remembers it.
+
+The panel keeps a fixed order:
+
+1. the image picker,
+2. the collapsible **Reference Preview**,
+3. **Options** (hands, face, mask offscreen bones, root height, keyframes),
+4. **Detection** (manual box or the detector thresholds),
+5. **Estimate Pose** (with the live status and the **Cancel** button),
+6. the collapsible **Estimation Preview** with the **Overlay** switch in its
+   header and the confidence legend below it,
+7. **Target Rig & Mapping**,
+8. **Apply Pose** and **Reset Pose**.
 
 Bone names are translated through a rig preset: **MakeHuman / MPFB2** (the
 default, exact match), **Mixamo**, **Rigify (FK)**, **Auto detect** (ignores
 case and separators) or **Custom map** (a JSON object).  Shape key names are
 matched by name and through a table of common aliases; a custom map is
 available too.
+
+### The custom maps
+
+The **Bone map** and the **Shape key map** are JSON objects whose keys are the
+names of the source (MakeHuman bones, ARKit blendshapes) and whose values are
+the names of the target (rig bones, shape keys).  A value may be a list of
+names when several target names follow one source name:
+
+```json
+{
+  "spine01": "spine",
+  "upperarm01.L": ["upperarm01.L", "upperarm02.L"]
+}
+```
+
+The tooltip of the field shows the schema, **Browse** opens a file browser
+that only shows JSON files, and **New Template** writes a pre-filled template
+into a text block - it lists every source bone and the target bone that most
+likely belongs to it - and assigns it to the field at the same time.  The
+template is derived from the bones of the selected armature and from the shape
+keys of the selected mesh, so it is a good starting point for a rig the
+presets do not know.
 
 ### The Rigify preset
 
@@ -117,10 +240,70 @@ by the mechanism.  The preset therefore drives the controls in front of them.
   T-pose - then ends up in the same world orientation as the MakeHuman rig.
   The reference data is written by `tools/export_makehuman_rest.py`.
 
-The MakeHuman preset is unaffected by all of this: it produces the same pose
-as before.  The Rigify preset matches the MakeHuman rig to 1.6° on the MPFB2
-pair of rigs and to 3.1° on the Rigify human of Blender, which rests in the
-T-pose and was off by 23.6° before.
+The MakeHuman preset keeps every bone of the MakeHuman rig - no control is
+substituted for a bone - but the bones of an anatomical segment now aim at
+the chord of that segment, exactly like the single control of a Rigify or
+Mixamo rig.  The bend *inside* a segment (between `upperleg01` and
+`upperleg02`, between `clavicle` and `shoulder01`) therefore disappears,
+while the bend *between* two segments (the knee, the shoulder) is untouched:
+the reference photograph keeps its 82° knee on the MakeHuman rig as well.
+
+### One segment, one direction
+
+A rig is free to split an anatomical segment over as many bones as it likes:
+MakeHuman has `upperarm01` and `upperarm02`, Rigify has a single
+`upper_arm_fk` control, Mixamo a single `mixamorig:LeftArm`.  The
+retargeter therefore works on *segments* and not on single bones:
+
+* the source supplies the direction: the chord from the first joint of the
+  segment to the last one (the clavicle is the chain
+  `clavicle -> shoulder01`, the upper arm is `upperarm01 -> upperarm02`);
+* every bone of the segment aims at that chord, so a leader bone and its
+  follower bone cannot disagree about where the limb goes;
+* the target keeps its own roll convention, so the rest orientation of the
+  target rig is never overwritten.
+
+The result is that the same pose produces the same world-space bone
+directions on every rig.  The headless test compares MakeHuman, Rigify and
+Mixamo for the same extreme asymmetric pose and requires every limb,
+clavicle, spine and finger segment to agree within 2° - it currently
+measures 0.00° over 42 segments.  The same check against a real, generated
+Rigify rig and the real MPFB2 MakeHuman rig also measures 0.00° per bone
+(it was off by 23.6° before).
+
+### What the three presets have in common
+
+The presets were audited against each other, on the captured rigs as well as
+on the real ones:
+
+* **Root height** - the height is measured from the bone whose head *is* the
+  pelvis (MakeHuman's `root`, the Rigify `torso` control, whose head is the
+  hip joint, and Mixamo's `Hips`) and written into the global control of the
+  rig.  The offset is a world space vector: it is rotated into the rest
+  frame of the control and through the transform of the armature, so the
+  roll of the control - a convention of its rig - never ends up in the
+  offset, and the rig does not have to stand on the origin of the file.
+  MPFB2 builds its Mixamo rig around its hips, and such a rig still has a
+  pelvis: the floor of a rig is its own lowest point, not z=0.
+
+  The correction that keeps the character on the floor wins over the height
+  when the two disagree: Blender's Rigify human is 1.8 m tall with its pelvis
+  at 1.08 m, so putting its pelvis at the predicted 0.92 m would sink its
+  feet 16 cm into the ground.  That character keeps standing on the floor
+  and keeps the pelvis height of its own rig.
+* **Mask offscreen bones** - the retargeter masks a bone that falls out of
+  the frame by writing the rotation of its parent into it.  The add-on
+  leaves such a bone alone: it keeps the rest angle it has against its
+  parent on every rig.  A rig that splits a segment over several bones
+  falls back to the bones of the segment that *were* seen, so a masked shin
+  does not drag the thigh with it.
+* **Hands** - every finger is a chain of three bones in every rig, and the
+  curl and the spread of the chains survive the mapping: the world space
+  direction of every one of the 30 finger bones is the same on MakeHuman,
+  Rigify and Mixamo.
+* **Face** - the blendshapes live on the mesh and not on the armature, so
+  the bone preset cannot change them: the same face comes out of every
+  preset.
 
 ### The Mixamo preset
 
@@ -145,6 +328,11 @@ with `tools/dump_mpfb_mixamo_rigs.py`.
 
 ## Model download
 
+The downloaders live inside the extension
+(`addon/sam3d_blender/model_download/`) so the **Download Models** button can
+run them without a checkout.  They are standard library only, SHA-256
+verified and resumable, and they keep their command line interface:
+
 ```fish
 pixi run download-detector   # models/detectors/yolox_s.onnx
 pixi run download-face       # models/face-landmarker/*
@@ -162,14 +350,22 @@ pixi run download-full       # models/sam3d-body-vith/ (body + hands)
 ## Tests
 
 ```fish
-pixi run test          # 23 ctest suites: engine, CLI and extension
+pixi run test          # 26 ctest suites: engine, CLI and extension
 pixi run test-extension   # rig presets and the blendshape alias table
 pixi run test-blender     # applies a real pose to a rig inside Blender
 pixi run test-mixamo      # drives MPFB2's Mixamo and Mixamo Unity rigs
+python3 addon/tests/test_packaged_extension.py   # the built zip (skips if none)
 ```
 
 The Blender integration test builds an armature from the pose's own bone
 hierarchy, applies the pose and checks that the accumulated world rotations
 reproduce the ones the retargeter produced.  It runs against the captured
 fixtures in `addon/tests/assets/`, so it does not need the model bundle.
+
+It also drives the three presets side by side: the same extreme pose is put
+on a MakeHuman, a Rigify and a Mixamo rig and the world space directions of
+42 segments - every limb, every clavicle, both parts of the spine and all
+30 finger bones - have to agree within 2°, the pelvis has to end up at the
+same height and a masked bone has to keep its rest angle against its parent
+on every rig.
 

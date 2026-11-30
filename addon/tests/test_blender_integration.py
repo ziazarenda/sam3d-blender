@@ -13,10 +13,14 @@ Run with:
 
 from __future__ import annotations
 
+import copy
 import json
+import math
+import os
 import pathlib
 import re
 import sys
+import tempfile
 
 import bpy
 from mathutils import Matrix, Quaternion, Vector
@@ -209,6 +213,975 @@ def test_pose_application_with_source_rig(pose_path: str) -> None:
     bpy.data.objects.remove(armature, do_unlink=True)
 
 
+# -- the cross rig equivalence ---------------------------------------------
+
+# The anatomical segments the cross rig test compares.  Every entry names the
+# MakeHuman bones of the segment, the Rigify control that stands for it and
+# the Mixamo bone that stands for it.  A rig that splits a segment over
+# several bones lists all of them: the comparison uses the direction of the
+# chain, so every rig may represent a segment the way it likes.
+CROSS_RIG_SEGMENTS = (
+    (
+        "clavicle.L",
+        ("clavicle.L", "shoulder01.L"),
+        ("shoulder.L",),
+        ("mixamorig:LeftShoulder",),
+    ),
+    (
+        "clavicle.R",
+        ("clavicle.R", "shoulder01.R"),
+        ("shoulder.R",),
+        ("mixamorig:RightShoulder",),
+    ),
+    (
+        "upperarm.L",
+        ("upperarm01.L", "upperarm02.L"),
+        ("upper_arm_fk.L",),
+        ("mixamorig:LeftArm",),
+    ),
+    (
+        "upperarm.R",
+        ("upperarm01.R", "upperarm02.R"),
+        ("upper_arm_fk.R",),
+        ("mixamorig:RightArm",),
+    ),
+    (
+        "lowerarm.L",
+        ("lowerarm01.L", "lowerarm02.L"),
+        ("forearm_fk.L",),
+        ("mixamorig:LeftForeArm",),
+    ),
+    (
+        "lowerarm.R",
+        ("lowerarm01.R", "lowerarm02.R"),
+        ("forearm_fk.R",),
+        ("mixamorig:RightForeArm",),
+    ),
+    (
+        "upperleg.L",
+        ("upperleg01.L", "upperleg02.L"),
+        ("thigh_fk.L",),
+        ("mixamorig:LeftUpLeg",),
+    ),
+    (
+        "upperleg.R",
+        ("upperleg01.R", "upperleg02.R"),
+        ("thigh_fk.R",),
+        ("mixamorig:RightUpLeg",),
+    ),
+    (
+        "lowerleg.L",
+        ("lowerleg01.L", "lowerleg02.L"),
+        ("shin_fk.L",),
+        ("mixamorig:LeftLeg",),
+    ),
+    (
+        "lowerleg.R",
+        ("lowerleg01.R", "lowerleg02.R"),
+        ("shin_fk.R",),
+        ("mixamorig:RightLeg",),
+    ),
+    (
+        "spine lower",
+        ("spine05", "spine04", "spine03"),
+        ("spine", "spine.001", "spine.002"),
+        ("mixamorig:Spine",),
+    ),
+    (
+        "spine upper",
+        ("spine02", "spine01"),
+        ("spine.003", "spine.004"),
+        ("mixamorig:Spine1", "mixamorig:Spine2"),
+    ),
+)
+
+# The tolerance of the comparison.  The three rigs are different subdivisions
+# of the same skeleton, so their bones cannot be identical - the angle
+# between the bones of one segment is a property of the rig, not of the
+# pose.  The direction of the segment itself has to agree, though.
+CROSS_RIG_TOLERANCE = 2.0
+
+# The segments whose bones share one rotation.  The MHR skeleton has one
+# joint where the MakeHuman rig has two bones, so every bone of such a
+# segment has to point along the segment - otherwise the joint bends in the
+# middle of it, the mesh tears there and the bone no longer follows the
+# single control of the other rigs.  The spine is not one of them: every
+# spine bone is a joint of its own.
+CROSS_RIG_ALIGNED = {
+    "clavicle.L", "clavicle.R",
+    "upperarm.L", "upperarm.R",
+    "lowerarm.L", "lowerarm.R",
+    "upperleg.L", "upperleg.R",
+    "lowerleg.L", "lowerleg.R",
+}
+
+
+# The fingers of the three rigs.  Every finger is a chain of three bones.
+# The Rigify preset names its controls after the finger, the Mixamo preset
+# after the hand and the finger.
+_RIGIFY_FINGER_BONES = {
+    1: ("thumb.01", "thumb.02", "thumb.03"),
+    2: ("f_index.01", "f_index.02", "f_index.03"),
+    3: ("f_middle.01", "f_middle.02", "f_middle.03"),
+    4: ("f_ring.01", "f_ring.02", "f_ring.03"),
+    5: ("f_pinky.01", "f_pinky.02", "f_pinky.03"),
+}
+
+_MIXAMO_FINGER_BONES = {
+    1: "Thumb",
+    2: "Index",
+    3: "Middle",
+    4: "Ring",
+    5: "Pinky",
+}
+
+
+def _finger_segments() -> tuple:
+    """The finger segments the cross rig test compares.
+
+    A finger bone stands for a finger bone in every rig, so the comparison
+    is one bone against one bone - but the finger has to be audited like
+    every other segment: the curl and the spread are the two things a
+    retargeter gets wrong most easily.
+    """
+    entries = []
+    for finger in (1, 2, 3, 4, 5):
+        for side in ("L", "R"):
+            mixamo_side = "Left" if side == "L" else "Right"
+            for segment in (1, 2, 3):
+                source = f"finger{finger}-{segment}.{side}"
+                rigify = f"{_RIGIFY_FINGER_BONES[finger][segment - 1]}.{side}"
+                mixamo = (
+                    f"mixamorig:{mixamo_side}Hand"
+                    f"{_MIXAMO_FINGER_BONES[finger]}{segment}"
+                )
+                entries.append((source, (source,), (rigify,), (mixamo,)))
+    return tuple(entries)
+
+
+def _reference_positions() -> dict:
+    """The rest positions of the reference MakeHuman rig."""
+    positions = dict(rigs.source_rig_data()["positions"])
+    positions.update(rigs.global_positions())
+    return positions
+
+
+def _chord(positions: dict, sources: tuple) -> tuple:
+    """The head of the first and the tail of the last bone of a chain."""
+    head = positions[sources[0]][0]
+    tail = positions[sources[-1]][1]
+    return tuple(head), tuple(tail)
+
+
+def build_rig(name: str, bones: dict, parents: dict, roll: float = 0.0):
+    """Creates an armature from explicit bone geometry.
+
+    `bones` maps a bone name onto its ``(head, tail)`` and `parents` onto the
+    name of its parent.  Every bone gets the same `roll`, so the rigs differ
+    in their roll convention the way real rigs do.
+    """
+    armature_data = bpy.data.armatures.new(name)
+    obj = bpy.data.objects.new(name, armature_data)
+    bpy.context.collection.objects.link(obj)
+
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.mode_set(mode="EDIT")
+
+    for bone_name, (head, tail) in bones.items():
+        bone = armature_data.edit_bones.new(bone_name)
+        bone.head = head
+        bone.tail = tail
+        bone.roll = roll
+        bone.use_connect = False
+
+    for bone_name, parent in parents.items():
+        if parent and parent in armature_data.edit_bones:
+            armature_data.edit_bones[bone_name].parent = armature_data.edit_bones[parent]
+
+    bpy.ops.object.mode_set(mode="OBJECT")
+    return obj
+
+
+def _extreme_pose(base: dict) -> dict:
+    """An extreme, asymmetric pose.
+
+    The left arm goes overhead, the right arm reaches out to the side, the
+    torso twists and both limbs are bent.  Every bone of an anatomical
+    segment shares one rotation, exactly like the retargeter emits them: the
+    MHR skeleton has one joint where the MakeHuman rig has two bones.
+    """
+    pose = copy.deepcopy(base)
+    rotations = pose["bone_world_rotations"]
+
+    def turn(names, *rotations_chain):
+        rotation = Quaternion((1.0, 0.0, 0.0, 0.0))
+        for axis, degrees in rotations_chain:
+            rotation = rotation @ Quaternion(axis, math.radians(degrees))
+        for name in names:
+            rotations[name] = [rotation.w, rotation.x, rotation.y, rotation.z]
+
+    z_axis = (0.0, 0.0, 1.0)
+    y_axis = (0.0, 1.0, 0.0)
+    x_axis = (1.0, 0.0, 0.0)
+
+    # The torso twists from the pelvis up to the head.
+    turn(["root"], (z_axis, 15))
+    turn(["pelvis.L", "pelvis.R"], (z_axis, 22))
+    turn(["spine05"], (z_axis, 28))
+    turn(["spine04"], (z_axis, 44))
+    turn(["spine03"], (z_axis, 61))
+    turn(["spine02"], (z_axis, 79))
+    turn(["spine01"], (z_axis, 96))
+    turn(["neck01"], (z_axis, 104))
+    turn(["neck02"], (z_axis, 112))
+    turn(["neck03"], (z_axis, 119))
+    turn(["head"], (z_axis, 131))
+
+    # The left arm goes overhead, the right arm reaches out to the side.
+    turn(["clavicle.L", "shoulder01.L"], (y_axis, -96))
+    turn(["upperarm01.L", "upperarm02.L"], (y_axis, -96), (z_axis, 21))
+    turn(["lowerarm01.L", "lowerarm02.L"], (y_axis, -96), (z_axis, 21), (x_axis, 64))
+    turn(["wrist.L"], (y_axis, -96), (z_axis, 21), (x_axis, 64), (z_axis, 33))
+
+    turn(["clavicle.R", "shoulder01.R"], (y_axis, 38))
+    turn(["upperarm01.R", "upperarm02.R"], (y_axis, 38), (z_axis, -27))
+    turn(["lowerarm01.R", "lowerarm02.R"], (y_axis, 38), (z_axis, -27), (x_axis, -52))
+    turn(["wrist.R"], (y_axis, 38), (z_axis, -27), (x_axis, -52), (z_axis, -18))
+
+    # Both legs are bent, in opposite directions.
+    turn(["upperleg01.L", "upperleg02.L"], (x_axis, 37))
+    turn(["lowerleg01.L", "lowerleg02.L"], (x_axis, -24))
+    turn(["foot.L"], (x_axis, 18))
+    turn(["toe2-1.L"], (x_axis, 26))
+
+    turn(["upperleg01.R", "upperleg02.R"], (x_axis, -19))
+    turn(["lowerleg01.R", "lowerleg02.R"], (x_axis, 46))
+    turn(["foot.R"], (x_axis, -14))
+    turn(["toe2-1.R"], (x_axis, -21))
+
+    # The hands: every chain curls, and the chains spread apart.  A finger
+    # is three bones in every rig, so the curl has to survive the mapping.
+    parents = pose.setdefault("bone_parents", {})
+    for finger in (1, 2, 3, 4, 5):
+        for side in ("L", "R"):
+            for segment in (1, 2, 3):
+                name = f"finger{finger}-{segment}.{side}"
+                parents[name] = (
+                    f"finger{finger}-{segment - 1}.{side}"
+                    if segment > 1
+                    else f"wrist.{side}"
+                )
+                # The first bone of a chain also spreads the finger away
+                # from the middle finger, the deeper ones only curl.
+                turn(
+                    [name],
+                    (x_axis, 12.0 * segment),
+                    (z_axis, (finger - 3) * 4.0 if segment == 1 else 0.0),
+                )
+
+    return pose
+
+
+def _makehuman_rig(pose: dict, positions: dict):
+    """The reference MakeHuman rig, built from the reference rest data."""
+    names = [
+        name
+        for name in (pose.get("bone_world_rotations") or {})
+        if name in positions
+    ]
+    bones = {name: positions[name] for name in names}
+    parents = {
+        name: (pose.get("bone_parents") or {}).get(name, "")
+        for name in names
+    }
+    return build_rig("SAM3DReference", bones, parents)
+
+
+def _rigify_rig(positions: dict):
+    """A rig that stands in for a generated Rigify rig.
+
+    The bones are named like the Rigify controls and every limb segment is
+    covered by a single control, exactly like Rigify does it.  The controls
+    rest in the same place as the MakeHuman bones they stand for, but they
+    are rolled differently - the roll of a bone is a convention of its rig.
+    """
+    bones = {
+        "root": ((0.0, 0.0, 0.0), (0.0, 0.0, 0.05)),
+        "torso": _chord(positions, ("root", "spine01")),
+        "hips": positions["pelvis.L"],
+    }
+    parents = {
+        "root": "",
+        "torso": "root",
+        "hips": "root",
+    }
+
+    for index, source in enumerate(("spine05", "spine04", "spine03", "spine02", "spine01")):
+        name = "spine" if index == 0 else f"spine.{index:03d}"
+        bones[name] = positions[source]
+        parents[name] = "torso" if index == 0 else f"spine.{index - 1:03d}"
+
+    bones["neck"] = _chord(positions, ("neck01", "neck03"))
+    parents["neck"] = "spine.004"
+    bones["head"] = positions["head"]
+    parents["head"] = "neck"
+
+    segments = (
+        ("shoulder", ("clavicle", "shoulder01"), "torso"),
+        ("upper_arm_fk", ("upperarm01", "upperarm02"), "shoulder"),
+        ("forearm_fk", ("lowerarm01", "lowerarm02"), "upper_arm_fk"),
+        ("hand_fk", ("wrist", "wrist"), "forearm_fk"),
+        ("thigh_fk", ("upperleg01", "upperleg02"), "hips"),
+        ("shin_fk", ("lowerleg01", "lowerleg02"), "thigh_fk"),
+        ("foot_fk", ("foot", "foot"), "shin_fk"),
+        ("toe_fk", ("toe2-1", "toe2-1"), "foot_fk"),
+    )
+    for side in ("L", "R"):
+        for control, (first, last), parent in segments:
+            name = f"{control}.{side}"
+            bones[name] = _chord(
+                positions, (f"{first}.{side}", f"{last}.{side}")
+            )
+            parents[name] = (
+                f"{parent}.{side}" if parent in {"shoulder", "upper_arm_fk",
+                                                "forearm_fk", "thigh_fk",
+                                                "shin_fk", "foot_fk"}
+                else parent
+            )
+
+        # The fingers hang off the hand control.
+        parent = f"hand_fk.{side}"
+        for finger in (1, 2, 3, 4, 5):
+            for segment, control in enumerate(_RIGIFY_FINGER_BONES[finger], start=1):
+                name = f"{control}.{side}"
+                bones[name] = positions[f"finger{finger}-{segment}.{side}"]
+                parents[name] = parent
+                parent = name
+
+    return build_rig("SAM3DRigify", bones, parents, roll=0.6)
+
+
+def _mixamo_rig(positions: dict, offset_z: float = 0.0):
+    """A rig that stands in for a Mixamo rig.
+
+    `offset_z` moves the whole rig up or down, which is how a rig that
+    stands around its hips instead of on the origin of the file is made.
+    """
+    if offset_z:
+        positions = {
+            name: (
+                (head[0], head[1], head[2] + offset_z),
+                (tail[0], tail[1], tail[2] + offset_z),
+            )
+            for name, (head, tail) in positions.items()
+        }
+
+    bones = {
+        "mixamorig:Hips": positions["root"],
+        "mixamorig:Spine": _chord(positions, ("spine05", "spine03")),
+        "mixamorig:Spine1": positions["spine02"],
+        "mixamorig:Spine2": positions["spine01"],
+        "mixamorig:Neck": _chord(positions, ("neck01", "neck02")),
+        "mixamorig:Head": _chord(positions, ("neck03", "head")),
+    }
+    parents = {
+        "mixamorig:Hips": "",
+        "mixamorig:Spine": "mixamorig:Hips",
+        "mixamorig:Spine1": "mixamorig:Spine",
+        "mixamorig:Spine2": "mixamorig:Spine1",
+        "mixamorig:Neck": "mixamorig:Spine2",
+        "mixamorig:Head": "mixamorig:Neck",
+    }
+
+    segments = (
+        ("Shoulder", ("clavicle", "shoulder01"), "mixamorig:Hips"),
+        ("Arm", ("upperarm01", "upperarm02"), "Shoulder"),
+        ("ForeArm", ("lowerarm01", "lowerarm02"), "Arm"),
+        ("Hand", ("wrist", "wrist"), "ForeArm"),
+        ("UpLeg", ("upperleg01", "upperleg02"), "mixamorig:Hips"),
+        ("Leg", ("lowerleg01", "lowerleg02"), "UpLeg"),
+        ("Foot", ("foot", "foot"), "Leg"),
+        ("ToeBase", ("toe2-1", "toe2-1"), "Foot"),
+    )
+    for side, mixamo_side in (("L", "Left"), ("R", "Right")):
+        for control, (first, last), parent in segments:
+            name = f"mixamorig:{mixamo_side}{control}"
+            bones[name] = _chord(
+                positions, (f"{first}.{side}", f"{last}.{side}")
+            )
+            parents[name] = (
+                parent
+                if parent.startswith("mixamorig:")
+                else f"mixamorig:{mixamo_side}{parent}"
+            )
+
+        # The fingers hang off the hand bone.
+        parent = f"mixamorig:{mixamo_side}Hand"
+        for finger in (1, 2, 3, 4, 5):
+            for segment in (1, 2, 3):
+                name = (
+                    f"mixamorig:{mixamo_side}Hand"
+                    f"{_MIXAMO_FINGER_BONES[finger]}{segment}"
+                )
+                bones[name] = positions[f"finger{finger}-{segment}.{side}"]
+                parents[name] = parent
+                parent = name
+
+    return build_rig("SAM3DMixamo", bones, parents, roll=-0.45)
+
+
+def _chain_vector(armature, names) -> Vector:
+    """The summed vector of the bones of a chain, in world space."""
+    total = Vector((0.0, 0.0, 0.0))
+    for name in names:
+        pose_bone = armature.pose.bones.get(name)
+        if pose_bone is None:
+            return Vector((0.0, 0.0, 0.0))
+        total += pose_bone.tail - pose_bone.head
+    return total
+
+
+def _angle_degrees(first: Vector, second: Vector) -> float:
+    return math.degrees(first.normalized().angle(second.normalized()))
+
+
+def test_cross_rig_equivalence(pose_path: str) -> None:
+    """The three presets must put the body in the same world space pose.
+
+    A Rigify rig, a Mixamo rig and a MakeHuman rig subdivide the body
+    differently: Rigify drives a whole limb segment with one control, while
+    MakeHuman splits that segment over two bones.  The comparison therefore
+    uses the *chain* of the bones of a segment: the direction a segment
+    points at has to be the same in every rig, or the same photograph would
+    produce three different poses.
+    """
+    with open(pose_path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+
+    base = (data.get("people") or [data])[0]
+    pose = _extreme_pose(base)
+    positions = _reference_positions()
+
+    reference = _makehuman_rig(pose, positions)
+    rigify = _rigify_rig(positions)
+    mixamo = _mixamo_rig(positions)
+
+    try:
+        reference_names = [bone.name for bone in reference.pose.bones]
+        rigify_names = [bone.name for bone in rigify.pose.bones]
+        mixamo_names = [bone.name for bone in mixamo.pose.bones]
+
+        reference_mapping = rigs.resolve(
+            "makehuman", rigs.MAKEHUMAN_BONES, reference_names, ""
+        )
+        rigify_mapping = rigs.resolve("rigify", rigs.MAKEHUMAN_BONES, rigify_names, "")
+        mixamo_mapping = rigs.resolve("mixamo", rigs.MAKEHUMAN_BONES, mixamo_names, "")
+
+        check(
+            len(rigify_mapping) >= 30,
+            f"the Rigify preset only mapped {len(rigify_mapping)} bones",
+        )
+        check(
+            len(mixamo_mapping) >= 30,
+            f"the Mixamo preset only mapped {len(mixamo_mapping)} bones",
+        )
+
+        # The fingers have to be mapped on every rig, or the comparison
+        # below would compare bones that never moved.
+        for finger in (1, 2, 3, 4, 5):
+            for side in ("L", "R"):
+                for segment in (1, 2, 3):
+                    source = f"finger{finger}-{segment}.{side}"
+                    check(
+                        source in reference_mapping,
+                        f"the MakeHuman preset did not map {source}",
+                    )
+                    check(
+                        source in rigify_mapping,
+                        f"the Rigify preset did not map {source}",
+                    )
+                    check(
+                        source in mixamo_mapping,
+                        f"the Mixamo preset did not map {source}",
+                    )
+
+        pose_applier.apply_pose(
+            reference,
+            pose,
+            reference_mapping,
+            apply_root_height=True,
+            source_rig=rigs.makehuman_source_rig_data(),
+        )
+        pose_applier.apply_pose(
+            rigify,
+            pose,
+            rigify_mapping,
+            apply_root_height=True,
+            source_rig=rigs.source_rig_data(),
+        )
+        pose_applier.apply_pose(
+            mixamo,
+            pose,
+            mixamo_mapping,
+            apply_root_height=True,
+            source_rig=rigs.mixamo_source_rig_data(),
+        )
+        bpy.context.view_layer.update()
+
+        worst = 0.0
+        segments = CROSS_RIG_SEGMENTS + _finger_segments()
+        for label, sources, rigify_targets, mixamo_targets in segments:
+            reference_vector = _chain_vector(reference, sources)
+            check(
+                reference_vector.length > 1.0e-6,
+                f"{label}: the reference chain is degenerate",
+            )
+            if reference_vector.length <= 1.0e-6:
+                continue
+
+            for target, armature in (
+                ("rigify", rigify),
+                ("mixamo", mixamo),
+            ):
+                names = rigify_targets if target == "rigify" else mixamo_targets
+                target_vector = _chain_vector(armature, names)
+                check(
+                    target_vector.length > 1.0e-6,
+                    f"{label}: the {target} chain is degenerate",
+                )
+                if target_vector.length <= 1.0e-6:
+                    continue
+                error = _angle_degrees(reference_vector, target_vector)
+                worst = max(worst, error)
+                check(
+                    error < CROSS_RIG_TOLERANCE,
+                    f"{label}: the {target} chain ({', '.join(names)}) is "
+                    f"{error:.3f} degrees away from the reference",
+                )
+
+                # Every bone of the segment has to point along the segment
+                # itself.  A rig that splits a segment over two bones would
+                # otherwise bend the joint in the middle of it and the mesh
+                # would tear there - and the bone would no longer follow the
+                # single control of the other rigs.
+                if label not in CROSS_RIG_ALIGNED:
+                    continue
+                for source in sources:
+                    bone_vector = _chain_vector(reference, (source,))
+                    check(
+                        bone_vector.length > 1.0e-6,
+                        f"{label}: the {source} bone is degenerate",
+                    )
+                    if bone_vector.length <= 1.0e-6:
+                        continue
+                    error = _angle_degrees(bone_vector, target_vector)
+                    worst = max(worst, error)
+                    check(
+                        error < CROSS_RIG_TOLERANCE,
+                        f"{label}: the {source} bone is {error:.3f} degrees "
+                        f"away from the {target} chain",
+                    )
+
+        # The pelvis has to end up at the same height in every rig.
+        heights = {
+            "makehuman": reference.pose.bones["root"].head.z,
+            "rigify": rigify.pose.bones["torso"].head.z,
+            "mixamo": mixamo.pose.bones["mixamorig:Hips"].head.z,
+        }
+        expected = (pose.get("bone_translations") or {}).get("root")
+        if expected is not None:
+            for name, height in heights.items():
+                check(
+                    abs(height - float(expected[2])) < 0.02,
+                    f"{name}: the pelvis sits at {height:.4f} m, expected "
+                    f"{float(expected[2]):.4f} m",
+                )
+        spread = max(heights.values()) - min(heights.values())
+        check(
+            spread < 0.02,
+            f"the pelvis height differs by {spread:.4f} m between the rigs",
+        )
+
+        print(
+            f"cross rig: {len(segments)} segments, "
+            f"maximum direction error {worst:.4f} degrees, "
+            f"pelvis spread {spread * 1000:.1f} mm"
+        )
+    finally:
+        for armature in (reference, rigify, mixamo):
+            bpy.data.objects.remove(armature, do_unlink=True)
+
+
+def _relative_angle(armature, name: str):
+    """The angle between a bone and its parent, in world space.
+
+    The angle is a property of the rig, not of the world: a bone that was
+    not driven keeps it, whatever the pose is.
+    """
+    pose_bone = armature.pose.bones.get(name)
+    if pose_bone is None or pose_bone.parent is None:
+        return None
+    parent = pose_bone.parent
+    return _angle_degrees(pose_bone.tail - pose_bone.head, parent.tail - parent.head)
+
+
+def _targets_of(mapping: dict, sources) -> list:
+    """The target bones a set of source bones drives."""
+    targets = []
+    for source in sources:
+        value = mapping.get(source)
+        if value is None:
+            continue
+        if isinstance(value, str):
+            value = (value,)
+        for target in value:
+            if target not in targets:
+                targets.append(target)
+    return targets
+
+
+def test_offscreen_mask(pose_path: str) -> None:
+    """The offscreen mask must mean the same thing on every rig.
+
+    The retargeter masks a bone that falls out of the frame by writing the
+    rotation of its parent into it: the bone keeps the rest angle it has
+    against its parent instead of following a prediction nobody can see.
+    The add-on has to reproduce that on every rig.
+
+    A rig that splits a segment over several bones - MakeHuman splits the
+    shin over two bones while Rigify and Mixamo drive it with one control -
+    has to fall back to the bones of the segment that *were* seen.  When the
+    whole segment is masked, every rig keeps the rest angle.
+    """
+    with open(pose_path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+
+    base = (data.get("people") or [data])[0]
+    pose = copy.deepcopy(base)
+
+    rotations = pose["bone_world_rotations"]
+    parents = pose.get("bone_parents") or {}
+    visibility = pose.get("bone_visibility") or {}
+
+    def mask(name: str) -> None:
+        """Masks a bone the way the retargeter does: the parent's rotation."""
+        visibility[name] = False
+        parent = parents.get(name)
+        if parent and parent in rotations:
+            rotations[name] = list(rotations[parent])
+
+    # The whole shin falls out of the frame.
+    for side in ("L", "R"):
+        mask(f"lowerleg01.{side}")
+        mask(f"lowerleg02.{side}")
+
+    # Only the second bone of the left forearm is masked: the segment is
+    # still seen through the first bone.
+    mask("lowerarm02.L")
+
+    pose["offscreen_masked"] = True
+    pose["bone_visibility"] = visibility
+
+    positions = _reference_positions()
+    reference = _makehuman_rig(pose, positions)
+    rigify = _rigify_rig(positions)
+    mixamo = _mixamo_rig(positions)
+
+    try:
+        reference_names = [bone.name for bone in reference.pose.bones]
+        rigify_names = [bone.name for bone in rigify.pose.bones]
+        mixamo_names = [bone.name for bone in mixamo.pose.bones]
+
+        reference_mapping = rigs.resolve(
+            "makehuman", rigs.MAKEHUMAN_BONES, reference_names, ""
+        )
+        rigify_mapping = rigs.resolve("rigify", rigs.MAKEHUMAN_BONES, rigify_names, "")
+        mixamo_mapping = rigs.resolve("mixamo", rigs.MAKEHUMAN_BONES, mixamo_names, "")
+
+        masked_sources = ("lowerleg01.L", "lowerleg01.R",
+                          "lowerleg02.L", "lowerleg02.R")
+        visible_source = "lowerarm01.L"
+
+        # The rest angles of the bones that have to keep them.
+        rest_angles = {}
+        for label, armature, mapping in (
+            ("makehuman", reference, reference_mapping),
+            ("rigify", rigify, rigify_mapping),
+            ("mixamo", mixamo, mixamo_mapping),
+        ):
+            for source in masked_sources:
+                for target in _targets_of(mapping, (source,)):
+                    rest_angles[(label, target)] = _relative_angle(armature, target)
+
+        for armature, mapping, source_rig in (
+            (reference, reference_mapping, rigs.makehuman_source_rig_data()),
+            (rigify, rigify_mapping, rigs.source_rig_data()),
+            (mixamo, mixamo_mapping, rigs.mixamo_source_rig_data()),
+        ):
+            pose_applier.apply_pose(
+                armature, pose, mapping, False, source_rig=source_rig
+            )
+        bpy.context.view_layer.update()
+
+        # The masked segment keeps its rest angle against the parent.
+        for (label, target), rest in rest_angles.items():
+            check(rest is not None, f"{label}: {target} has no parent")
+            if rest is None:
+                continue
+            posed = _relative_angle(
+                {"makehuman": reference, "rigify": rigify, "mixamo": mixamo}[label],
+                target,
+            )
+            check(
+                posed is not None and abs(posed - rest) < 0.5,
+                f"{label}: the masked bone {target} moved from {rest:.2f} to "
+                f"{posed:.2f} degrees against its parent",
+            )
+
+            # A segment whose bones are all masked is not driven at all.
+            pose_bone = {
+                "makehuman": reference, "rigify": rigify, "mixamo": mixamo
+            }[label].pose.bones.get(target)
+            check(
+                pose_bone is not None and _is_identity(pose_bone),
+                f"{label}: the masked bone {target} was driven",
+            )
+
+        # The segment that was seen through its other bone is still driven,
+        # and all three rigs agree on its direction.
+        reference_vector = _chain_vector(reference, (visible_source,))
+        check(
+            reference_vector.length > 1.0e-6,
+            "the visible forearm bone is degenerate",
+        )
+        worst = 0.0
+        for label, armature, mapping, targets in (
+            ("rigify", rigify, rigify_mapping, ("forearm_fk.L",)),
+            ("mixamo", mixamo, mixamo_mapping, ("mixamorig:LeftForeArm",)),
+        ):
+            vector = _chain_vector(armature, targets)
+            check(
+                vector.length > 1.0e-6,
+                f"{label}: the masked forearm is degenerate",
+            )
+            if vector.length <= 1.0e-6:
+                continue
+            error = _angle_degrees(reference_vector, vector)
+            worst = max(worst, error)
+            check(
+                error < CROSS_RIG_TOLERANCE,
+                f"{label}: the masked forearm is {error:.3f} degrees away "
+                f"from the visible bone",
+            )
+
+        # The forearm has to be off its rest direction: the pose is extreme.
+        for label, armature, mapping in (
+            ("makehuman", reference, reference_mapping),
+            ("rigify", rigify, rigify_mapping),
+            ("mixamo", mixamo, mixamo_mapping),
+        ):
+            for target in _targets_of(mapping, (visible_source,)):
+                rest = armature.data.bones.get(target)
+                if rest is None:
+                    continue
+                posed_bone = armature.pose.bones.get(target)
+                if posed_bone is None:
+                    continue
+                rest_direction = rest.tail_local - rest.head_local
+                error = _angle_degrees(posed_bone.tail - posed_bone.head, rest_direction)
+                check(
+                    error > 5.0,
+                    f"{label}: the forearm {target} did not move at all",
+                )
+
+        print(
+            f"offscreen mask: {len(rest_angles)} masked bones keep their rest "
+            f"angle, the visible forearm agrees within {worst:.4f} degrees"
+        )
+    finally:
+        for armature in (reference, rigify, mixamo):
+            bpy.data.objects.remove(armature, do_unlink=True)
+
+
+def test_root_height(pose_path: str) -> None:
+    """The root height has to land on the pelvis of every rig.
+
+    The height is measured from the bone whose head *is* the pelvis and
+    written into the global control of the rig.  Two things have to work on
+    every rig: the pelvis has to be found even when the rig does not stand
+    on the origin of the file - MPFB2 builds its Mixamo rig around its
+    hips - and the offset has to be a world space offset even when the
+    armature itself is placed somewhere else in the scene.
+    """
+    with open(pose_path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+
+    base = (data.get("people") or [data])[0]
+    pose = _extreme_pose(base)
+    positions = _reference_positions()
+
+    reference = _makehuman_rig(pose, positions)
+    rigify = _rigify_rig(positions)
+    mixamo = _mixamo_rig(positions)
+
+    try:
+        # The pelvis of every rig.
+        check(
+            rigs.root_height_reference(reference.data.bones) == "root",
+            "the MakeHuman rig does not measure the height from its root",
+        )
+        check(
+            rigs.root_height_reference(rigify.data.bones) == "torso",
+            "the Rigify rig does not measure the height from its torso",
+        )
+        check(
+            rigs.root_height_reference(mixamo.data.bones) == "mixamorig:Hips",
+            "the Mixamo rig does not measure the height from its hips",
+        )
+
+        # A rig that stands around its hips instead of on the origin of the
+        # file: the pelvis is still the pelvis.
+        shifted = _mixamo_rig(positions, offset_z=-0.87)
+        check(
+            rigs.root_height_reference(shifted.data.bones) == "mixamorig:Hips",
+            "a rig that stands around its hips has no pelvis to measure from",
+        )
+        bpy.data.objects.remove(shifted, do_unlink=True)
+
+        # The height is a world space height: the armature may be placed
+        # anywhere in the scene.
+        expected = (pose.get("bone_translations") or {}).get("root")
+        if expected is None:
+            return
+        height = float(expected[2])
+
+        mixamo.location = (0.0, 0.0, 0.5)
+        names = [bone.name for bone in mixamo.pose.bones]
+        mapping = rigs.resolve("mixamo", rigs.MAKEHUMAN_BONES, names, "")
+        pose_applier.apply_pose(
+            mixamo,
+            pose,
+            mapping,
+            True,
+            source_rig=rigs.mixamo_source_rig_data(),
+        )
+        bpy.context.view_layer.update()
+
+        hips = mixamo.pose.bones["mixamorig:Hips"]
+        world_head = mixamo.matrix_world @ hips.head
+        check(
+            abs(world_head.z - height) < 0.02,
+            f"the pelvis sits at {world_head.z:.4f} m, expected {height:.4f} m",
+        )
+
+        # The character must not sink into the floor.
+        lowest = pose_applier._lowest_z(mixamo)
+        check(
+            lowest is None or lowest >= -0.001,
+            f"the character sinks {lowest:.4f} m below the floor",
+        )
+
+        print(
+            f"root height: the pelvis sits at {world_head.z:.4f} m, "
+            f"the lowest point at {lowest:.4f} m"
+        )
+    finally:
+        for armature in (reference, rigify, mixamo):
+            bpy.data.objects.remove(armature, do_unlink=True)
+
+
+def test_face_is_the_same_for_every_preset(pose_path: str, face_path: str) -> None:
+    """The face must not depend on the bone preset.
+
+    The blendshapes live on the mesh and not on the armature, so the preset
+    that drives the bones cannot change them.  A rig that rolls its bones
+    differently must not twist the face, and the face must not be lost when
+    the pose is applied to a rig the preset does not know.
+    """
+    from sam3d_blender import estimation
+
+    with open(pose_path, "r", encoding="utf-8") as handle:
+        pose_doc = json.load(handle)
+    with open(face_path, "r", encoding="utf-8") as handle:
+        face_doc = json.load(handle)
+
+    faces = face_doc.get("faces") or []
+    if not faces:
+        check(False, "the face payload contains no faces")
+        return
+
+    base = (pose_doc.get("people") or [pose_doc])[0]
+    pose = _extreme_pose(base)
+    positions = _reference_positions()
+
+    mesh_data = bpy.data.meshes.new("SAM3DFaceAudit")
+    mesh = bpy.data.objects.new("SAM3DFaceAudit", mesh_data)
+    bpy.context.collection.objects.link(mesh)
+    mesh.shape_key_add(name="Basis")
+    keys = {}
+    for name in ("jawOpen", "mouthSmileLeft", "browInnerUp"):
+        key = mesh.shape_key_add(name=name)
+        key.value = 0.0
+        keys[name] = key
+
+    settings = bpy.context.scene.sam3d_pose
+    settings.face = True
+    settings.face_mesh = mesh
+
+    armatures = {
+        "makehuman": _makehuman_rig(pose, positions),
+        "rigify": _rigify_rig(positions),
+        "mixamo": _mixamo_rig(positions),
+    }
+
+    try:
+        estimation.store({"output": {"face": faces}, "pose": pose_doc}, "")
+
+        scores = face_applier.scores_from_result(faces[0])
+        results = {}
+        for preset, armature in armatures.items():
+            settings.armature = armature
+            settings.rig_preset = preset
+            result = bpy.ops.sam3d.apply_pose()
+            check("FINISHED" in result, f"apply_pose ({preset}) returned {result}")
+            results[preset] = {name: key.value for name, key in keys.items()}
+
+        expected = {
+            name: max(0.0, min(1.0, float(scores.get(name, 0.0))))
+            for name in keys
+        }
+        for preset, values in results.items():
+            for name, value in values.items():
+                check(
+                    abs(value - expected[name]) < 1e-5,
+                    f"{preset}: the shape key {name} is {value}, expected "
+                    f"{expected[name]}",
+                )
+
+        # Every preset has to produce exactly the same face.
+        reference = results["makehuman"]
+        for preset, values in results.items():
+            check(
+                values == reference,
+                f"{preset}: the face differs from the MakeHuman preset: "
+                f"{values} != {reference}",
+            )
+
+        print(
+            f"face: {len(keys)} shape keys are the same for "
+            f"{len(results)} bone presets"
+        )
+    finally:
+        settings.armature = None
+        settings.face_mesh = None
+        settings.rig_preset = "makehuman"
+        settings.face = False
+        estimation.clear()
+        bpy.data.objects.remove(mesh, do_unlink=True)
+        for armature in armatures.values():
+            bpy.data.objects.remove(armature, do_unlink=True)
+
+
 def test_face_application(face_path: str) -> None:
     with open(face_path, "r", encoding="utf-8") as handle:
         data = json.load(handle)
@@ -252,9 +1225,632 @@ def test_face_application(face_path: str) -> None:
     bpy.data.objects.remove(mesh, do_unlink=True)
 
 
+def test_face_two_step_workflow(face_path: str) -> None:
+    """The face panel must work like the pose panel: estimate, then apply."""
+    from sam3d_blender import estimation
+
+    with open(face_path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+
+    faces = data.get("faces") or []
+    if not faces:
+        check(False, "the face payload contains no faces")
+        return
+
+    mesh_data = bpy.data.meshes.new("SAM3DTestFaceTwoStep")
+    mesh = bpy.data.objects.new("SAM3DTestFaceTwoStep", mesh_data)
+    bpy.context.collection.objects.link(mesh)
+    mesh.shape_key_add(name="Basis")
+    key = mesh.shape_key_add(name="Jaw Open")
+    key.value = 0.0
+
+    settings = bpy.context.scene.sam3d_pose
+    settings.face_mesh = mesh
+
+    estimation.clear_face()
+    check(
+        not bpy.ops.sam3d.apply_face.poll(),
+        "Apply Face must be disabled without a cached estimation",
+    )
+
+    # Caching a face estimation must not move a single shape key.
+    estimation.store_face(data, "")
+    check(
+        bpy.ops.sam3d.apply_face.poll(),
+        "Apply Face must be enabled with a cached estimation",
+    )
+    check(
+        abs(mesh.data.shape_keys.key_blocks["Jaw Open"].value) < 1e-6,
+        "the cached estimation must not touch the mesh",
+    )
+
+    result = bpy.ops.sam3d.apply_face()
+    check("FINISHED" in result, f"apply_face returned {result}")
+    scores = face_applier.scores_from_result(faces[0])
+    expected = max(0.0, min(1.0, float(scores.get("jawOpen", 0.0))))
+    check(
+        abs(mesh.data.shape_keys.key_blocks["Jaw Open"].value - expected) < 1e-5,
+        f"Apply Face did not set the shape key: "
+        f"{mesh.data.shape_keys.key_blocks['Jaw Open'].value} != {expected}",
+    )
+
+    # Reset clears the expression but keeps the cached estimation.
+    result = bpy.ops.sam3d.reset_face()
+    check("FINISHED" in result, f"reset_face returned {result}")
+    check(
+        abs(mesh.data.shape_keys.key_blocks["Jaw Open"].value) < 1e-6,
+        "Reset Face did not clear the shape key",
+    )
+    check(
+        estimation.get_face() is not None,
+        "Reset Face must keep the cached estimation",
+    )
+    check(
+        bpy.ops.sam3d.apply_face.poll(),
+        "Apply Face must stay enabled after a reset",
+    )
+
+    estimation.clear_face()
+    settings.face_mesh = None
+    bpy.data.objects.remove(mesh, do_unlink=True)
+
+
+def test_map_templates() -> None:
+    """The New Template buttons must fill the maps from the scene."""
+    from sam3d_blender import rigs
+
+    armature = build_armature(
+        {"upperarm01.L": "spine01", "head": "spine01"},
+        ["spine01", "upperarm01.L", "head"],
+    )
+    bpy.context.view_layer.objects.active = armature
+
+    settings = bpy.context.scene.sam3d_pose
+    settings.armature = armature
+    settings.rig_preset = "makehuman"
+
+    check(
+        bpy.ops.sam3d.new_bone_map.poll(),
+        "New Template must be available for an armature",
+    )
+    result = bpy.ops.sam3d.new_bone_map()
+    check("FINISHED" in result, f"new_bone_map returned {result}")
+
+    text = settings.custom_bone_map
+    check(bool(text), "the bone map template is empty")
+    try:
+        template = json.loads(text)
+    except ValueError as exc:
+        check(False, f"the bone map template is not valid JSON: {exc}")
+        template = {}
+
+    check(isinstance(template, dict), "the bone map template is not an object")
+    check(
+        template.get("spine01") == "spine01",
+        f"the template misses the matching bones: {template.get('spine01')!r}",
+    )
+    for source in rigs.MAKEHUMAN_BONES:
+        check(
+            source in template,
+            f"the template misses the source bone {source!r}",
+        )
+
+    block = bpy.data.texts.get("sam3d_bone_map.json")
+    check(block is not None, "the bone map template is not a text block")
+    if block is not None:
+        check(
+            block.as_string().strip() == text.strip(),
+            "the text block and the bone map field differ",
+        )
+
+    # The shape key template works the same way.
+    mesh_data = bpy.data.meshes.new("SAM3DTestTemplateFace")
+    mesh = bpy.data.objects.new("SAM3DTestTemplateFace", mesh_data)
+    bpy.context.collection.objects.link(mesh)
+    mesh.shape_key_add(name="Basis")
+    mesh.shape_key_add(name="Jaw Open")
+    settings.face_mesh = mesh
+
+    check(
+        bpy.ops.sam3d.new_face_map.poll(),
+        "New Template must be available for a mesh",
+    )
+    result = bpy.ops.sam3d.new_face_map()
+    check("FINISHED" in result, f"new_face_map returned {result}")
+    try:
+        template = json.loads(settings.custom_face_map)
+    except ValueError as exc:
+        check(False, f"the shape key template is not valid JSON: {exc}")
+        template = {}
+
+    check(
+        template.get("jawOpen") == "Jaw Open",
+        f"the shape key template misses the matching keys: {template.get('jawOpen')!r}",
+    )
+    check(
+        len(template) == len(face_applier.BLENDSHAPE_NAMES),
+        f"the shape key template has {len(template)} entries, "
+        f"expected {len(face_applier.BLENDSHAPE_NAMES)}",
+    )
+
+    settings.custom_bone_map = ""
+    settings.custom_face_map = ""
+    settings.face_mesh = None
+    settings.armature = None
+    bpy.data.objects.remove(mesh, do_unlink=True)
+    bpy.data.objects.remove(armature, do_unlink=True)
+
+
+def test_map_file_picker() -> None:
+    """The Browse button must load a JSON map from disk."""
+    import tempfile
+
+    settings = bpy.context.scene.sam3d_pose
+    payload = {"spine01": "spine", "upperarm01.L": ["upperarm01.L", "upperarm02.L"]}
+
+    with tempfile.TemporaryDirectory() as work:
+        path = os.path.join(work, "map.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+
+        result = bpy.ops.sam3d.select_map_file(filepath=path, target="bone")
+        check("FINISHED" in result, f"select_map_file returned {result}")
+        check(
+            settings.custom_bone_map.strip() == json.dumps(payload),
+            f"the bone map was not loaded: {settings.custom_bone_map!r}",
+        )
+
+        result = bpy.ops.sam3d.select_map_file(filepath=path, target="shape")
+        check("FINISHED" in result, f"select_map_file returned {result}")
+        check(
+            settings.custom_face_map.strip() == json.dumps(payload),
+            f"the shape key map was not loaded: {settings.custom_face_map!r}",
+        )
+
+    # A file that is not JSON has to be refused.
+    settings.custom_bone_map = ""
+    settings.custom_face_map = ""
+    with tempfile.TemporaryDirectory() as work:
+        path = os.path.join(work, "broken.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("{not json")
+        try:
+            result = bpy.ops.sam3d.select_map_file(filepath=path, target="bone")
+        except RuntimeError:
+            result = {"CANCELLED"}
+        check("CANCELLED" in result, f"a broken map was accepted: {result}")
+        check(not settings.custom_bone_map, "a broken map was loaded anyway")
+
+
+def test_preview_overlay() -> None:
+    """The preview must carry the projected spine and transparent padding."""
+    from sam3d_blender import previews
+
+    image_path = str(REPO / "engine/tests/assets/portrait.jpg")
+    if not os.path.isfile(image_path):
+        return
+
+    # A synthetic engine output: one joint in the middle of the image and
+    # the camera data that projects it there.
+    width = 800
+    height = 600
+    focal = 400.0
+    joints = [[0.0] * 3 for _ in range(127)]
+    for index in previews.MHR_SPINE_JOINTS:
+        joints[index] = [0.0, float(index) * 0.01, 4.0]
+    output = {
+        "pred_joint_coords": [joints],
+        "focal_length": [focal],
+        "pred_cam_t": [[0.0, 0.0, 0.0]],
+        "pred_keypoints_2d": [[[0.0, 0.0] for _ in range(70)]],
+        "keypoint_confidence": [[1.0] * 70],
+        "skeleton_pairs": [],
+        "detections": [],
+    }
+
+    points = previews._project_mhr_joints(output, width, height)
+    check(
+        len(points) == len(previews.MHR_SPINE_JOINTS),
+        f"the spine has {len(points)} points, expected "
+        f"{len(previews.MHR_SPINE_JOINTS)}",
+    )
+    if len(points) == len(previews.MHR_SPINE_JOINTS):
+        first = joints[previews.MHR_SPINE_JOINTS[0]]
+        expected_x = focal * (first[0] / first[2]) + width * 0.5
+        expected_y = focal * (first[1] / first[2]) + height * 0.5
+        check(
+            abs(points[0][0] - expected_x) < 1e-3
+            and abs(points[0][1] - expected_y) < 1e-3,
+            f"the spine is projected to {points[0]}, expected "
+            f"({expected_x}, {expected_y})",
+        )
+
+    from sam3d_blender import estimation
+
+    cache = estimation.store({"output": output, "pose": {}}, image_path)
+    previews.set_estimation(cache, True)
+    pixels = previews.slot_pixels("estimation", "estimation")
+    check(pixels is not None, "the estimation preview has no pixels")
+    if pixels is not None:
+        preview_height, preview_width = pixels.shape[:2]
+        check(
+            preview_width == preview_height,
+            f"the preview canvas is not square: {preview_width}x{preview_height}",
+        )
+        check(
+            all(abs(float(value)) < 1e-6 for value in pixels[0, 0]),
+            f"the padding is not transparent: {pixels[0, 0]}",
+        )
+        blue = (
+            (pixels[:, :, 2] > 0.6)
+            & (pixels[:, :, 0] < 0.6)
+            & (pixels[:, :, 1] < 0.9)
+        )
+        check(int(blue.sum()) > 10, f"the spine was not drawn: {int(blue.sum())}")
+
+    estimation.clear()
+
+
+def test_inference_job_end_to_end() -> None:
+    """The inference job must return a complete, cacheable payload.
+
+    This runs the real engine when the optional model bundle is present and
+    checks the documents the extension caches: the retargeted pose and the
+    skeleton metadata the preview draws.
+    """
+    from sam3d_blender import cli, operators
+
+    prefs = operators._preferences(bpy.context)
+    if prefs is None:
+        return
+
+    bundle, manifest, detector, face_models = cli.model_paths(cli.models_dir(prefs))
+    if not os.path.isdir(bundle):
+        print("skipping the end-to-end estimate: the model bundle is missing")
+        return
+
+    runner = cli.Sam3dCli.from_preferences(prefs)
+    if not os.path.isfile(runner.executable):
+        print("skipping the end-to-end estimate: the binary is missing")
+        return
+
+    image = str(REPO / "engine/tests/assets/portrait.jpg")
+    settings = bpy.context.scene.sam3d_pose
+    job = operators._inference_job(
+        worker_settings=cli.worker_settings(prefs, scene_settings=settings),
+        runner=runner,
+        image=image,
+        bbox=None,
+        bundle=bundle,
+        manifest=manifest,
+        detector=detector,
+        face_models=face_models,
+        hands=False,
+        face=False,
+        mask_offscreen=False,
+    )
+
+    state: dict = {}
+    operators._run_inference_job(job, state)
+    check(not state.get("error"), f"the inference job failed: {state.get('error')}")
+
+    result = state.get("result") or {}
+    output = result.get("output") or {}
+    check(len(output.get("skeleton_pairs") or []) == 65, "the result has no skeleton links")
+    check(len(output.get("keypoint_names") or []) == 70, "the result has no keypoint names")
+    confidence = output.get("keypoint_confidence") or []
+    check(
+        bool(confidence) and len(confidence[0]) == 70,
+        "the result has no per-joint confidence",
+    )
+    check(bool(result.get("pose")), "the result has no pose document")
+
+
+def _write_test_image(path: pathlib.Path, file_format: str, width: int = 32,
+                      height: int = 24) -> None:
+    """Writes a small RGB test image in the given format with Blender."""
+    image = bpy.data.images.new("SAM3DTestImage", width=width, height=height, alpha=False)
+    pixels = [0.0] * (width * height * 4)
+    for index in range(width * height):
+        pixels[index * 4 + 0] = (index % width) / float(width)
+        pixels[index * 4 + 1] = 0.5
+        pixels[index * 4 + 2] = 1.0 - (index % height) / float(height)
+        pixels[index * 4 + 3] = 1.0
+    image.pixels.foreach_set(pixels)
+    image.file_format = file_format
+    image.filepath_raw = str(path)
+    image.save()
+    bpy.data.images.remove(image)
+
+
+def test_image_conversion() -> None:
+    """Formats the engine cannot decode must be converted to a PNG."""
+    from sam3d_blender import image_conversion
+
+    with tempfile.TemporaryDirectory(prefix="sam3d_convert_test_") as work:
+        folder = pathlib.Path(work)
+
+        for extension, file_format in (
+            ("webp", "WEBP"),
+            ("tif", "TIFF"),
+            ("tiff", "TIFF"),
+            ("exr", "OPEN_EXR"),
+        ):
+            source = folder / f"sample.{extension}"
+            _write_test_image(source, file_format)
+            if not source.is_file():
+                check(False, f"Blender did not write the {extension} file")
+                continue
+
+            before = len(bpy.data.images)
+            converted = image_conversion.convert_if_needed(str(source))
+            check(
+                converted != str(source),
+                f"a .{extension} file must not be handed to the engine unchanged",
+            )
+            check(converted.endswith(".png"), "the converted file must be a PNG")
+            check(os.path.isfile(converted), "the converted PNG is missing")
+            check(
+                len(bpy.data.images) == before,
+                f"the .{extension} conversion leaked an image datablock",
+            )
+
+            # The size must not change: the 2D keypoints of the engine stay
+            # valid for the original image.
+            probe = bpy.data.images.load(converted, check_existing=False)
+            try:
+                check(
+                    tuple(probe.size) == (32, 24),
+                    f"the .{extension} conversion changed the image size",
+                )
+            finally:
+                bpy.data.images.remove(probe)
+            check(
+                len(bpy.data.images) == before,
+                f"the .{extension} check leaked an image datablock",
+            )
+
+            # A native file is passed through untouched.
+            native = folder / "sample.png"
+            _write_test_image(native, "PNG")
+            check(
+                image_conversion.convert_if_needed(str(native)) == str(native),
+                "a PNG must not be converted",
+            )
+
+            # The temporary file disappears when the engine is done with it.
+            image_conversion.release(converted)
+            check(
+                not os.path.isfile(converted),
+                f"the converted .{extension} PNG was not removed",
+            )
+
+
+def test_converted_images_are_cleaned_up() -> None:
+    """The converted files must not survive the cache or the extension."""
+    from sam3d_blender import estimation, image_conversion
+
+    with tempfile.TemporaryDirectory(prefix="sam3d_convert_test_") as work:
+        source = pathlib.Path(work) / "sample.webp"
+        _write_test_image(source, "WEBP")
+
+        directory = image_conversion.managed_directory()
+        stale = os.path.join(directory, "stale.png")
+        with open(stale, "wb") as handle:
+            handle.write(b"not a png")
+
+        # Clearing the cache (which happens when a new image is picked) must
+        # remove the leftovers.
+        estimation.clear()
+        check(not os.path.exists(stale), "the converted files must not survive the cache")
+
+        # A file that is still in use survives the cleanup.
+        converted = image_conversion.convert_if_needed(str(source))
+        image_conversion.cleanup()
+        check(
+            os.path.isfile(converted),
+            "a converted file that is in use must not be removed",
+        )
+        image_conversion.release(converted)
+        check(
+            not os.path.isfile(converted),
+            "the converted file was not removed after it was released",
+        )
+
+
+def test_estimate_uses_the_converted_image() -> None:
+    """The engine must see the converted PNG, the scene keeps the original."""
+    from sam3d_blender import cli, estimation, image_conversion, operators
+
+    prefs = operators._preferences(bpy.context)
+    if prefs is None:
+        return
+
+    bundle, manifest, detector, face_models = cli.model_paths(cli.models_dir(prefs))
+    if not os.path.isdir(bundle):
+        print("skipping the converted-image estimate: the model bundle is missing")
+        return
+
+    runner = cli.Sam3dCli.from_preferences(prefs)
+    if not os.path.isfile(runner.executable):
+        print("skipping the converted-image estimate: the binary is missing")
+        return
+
+    source = REPO / "engine/tests/assets/portrait.jpg"
+    if not os.path.isfile(source):
+        return
+
+    with tempfile.TemporaryDirectory(prefix="sam3d_convert_test_") as work:
+        # The reference image in a format the engine cannot decode.
+        webp = pathlib.Path(work) / "portrait.webp"
+        _write_test_image(webp, "WEBP", width=64, height=64)
+
+        converted = image_conversion.convert_if_needed(str(webp))
+        check(converted.endswith(".png"), "the converted file must be a PNG")
+
+        settings = bpy.context.scene.sam3d_pose
+        job = operators._inference_job(
+            worker_settings=cli.worker_settings(prefs, scene_settings=settings),
+            runner=runner,
+            image=converted,
+            bbox=None,
+            bundle=bundle,
+            manifest=manifest,
+            detector=detector,
+            face_models=face_models,
+            hands=False,
+            face=False,
+            mask_offscreen=False,
+        )
+
+        state: dict = {}
+        operators._run_inference_job(job, state)
+        check(not state.get("error"), f"the inference job failed: {state.get('error')}")
+        check(
+            not os.path.isfile(converted),
+            "the converted PNG must be gone after the inference",
+        )
+
+        # The engine really read the converted PNG.
+        result = state.get("result") or {}
+        output = result.get("output") or {}
+        check(
+            len(output.get("keypoint_names") or []) == 70,
+            "the engine did not decode the converted PNG",
+        )
+
+        # The scene keeps the original file; the cache remembers it too.
+        estimation.clear()
+        settings.image_path = str(webp)
+        check(
+            settings.image_path == str(webp),
+            "the scene must keep the original reference image",
+        )
+        settings.image_path = ""
+
+
 def _valid_icons() -> set:
     parameter = bpy.types.UILayout.bl_rna.functions["operator"].parameters["icon"]
     return {item.identifier for item in parameter.enum_items}
+
+
+def _is_identity(pose_bone) -> bool:
+    """True when the bone still carries its rest rotation."""
+    return _world_error(pose_bone.rotation_quaternion.to_matrix(), Matrix.Identity(3)) < 1e-6
+
+
+def test_two_step_workflow(pose_path: str) -> None:
+    """Estimate caches the pose, Apply puts it on the rig, Reset clears it."""
+    from sam3d_blender import estimation
+
+    with open(pose_path, "r", encoding="utf-8") as handle:
+        pose = json.load(handle)
+
+    person = (pose.get("people") or [pose])[0]
+    parents = person.get("bone_parents") or {}
+    world_raw = person.get("bone_world_rotations") or {}
+    names = [name for name in world_raw if name in rigs.MAKEHUMAN_BONES]
+    armature = build_armature(parents, names)
+
+    settings = bpy.context.scene.sam3d_pose
+    settings.armature = armature
+
+    # Without an estimation the apply button stays disabled.
+    estimation.clear()
+    check(
+        not bpy.ops.sam3d.apply_pose.poll(),
+        "Apply Pose must be disabled without a cached estimation",
+    )
+
+    # Caching an estimation must not move a single bone.
+    estimation.store({"output": {}, "pose": pose}, "")
+    check(
+        bpy.ops.sam3d.apply_pose.poll(),
+        "Apply Pose must be enabled with a cached estimation",
+    )
+    check(
+        all(_is_identity(bone) for bone in armature.pose.bones),
+        "the cached estimation must not touch the armature",
+    )
+
+    result = bpy.ops.sam3d.apply_pose()
+    check("FINISHED" in result, f"apply_pose returned {result}")
+    bpy.context.view_layer.update()
+    moved = [bone for bone in armature.pose.bones if not _is_identity(bone)]
+    check(len(moved) > 0, "Apply Pose did not move any bone")
+
+    # Reset clears the rig but keeps the estimation.
+    result = bpy.ops.sam3d.reset_pose()
+    check("FINISHED" in result, f"reset_pose returned {result}")
+    check(
+        all(_is_identity(bone) for bone in armature.pose.bones),
+        "Reset Pose did not clear the bones",
+    )
+    check(estimation.get() is not None, "Reset Pose must keep the cached estimation")
+    check(
+        bpy.ops.sam3d.apply_pose.poll(),
+        "Apply Pose must stay enabled after a reset",
+    )
+
+    estimation.clear()
+    bpy.data.objects.remove(armature, do_unlink=True)
+
+
+def test_estimate_never_touches_the_rig() -> None:
+    """The estimate operator only fills the cache."""
+    from sam3d_blender import estimation
+
+    estimation.clear()
+    settings = bpy.context.scene.sam3d_pose
+    settings.image_path = ""
+
+    # Without a reference image there is nothing to estimate.
+    try:
+        result = bpy.ops.sam3d.estimate_pose()
+    except RuntimeError:
+        # Blender raises when the poll of an operator fails.
+        result = {"CANCELLED"}
+    check("CANCELLED" in result, f"estimate_pose returned {result}")
+    check(estimation.get() is None, "a failed estimate must not cache anything")
+
+    # With an image the operator is offered to the artist.
+    image_path = str(REPO / "engine/tests/assets/portrait.jpg")
+    if os.path.isfile(image_path):
+        settings.image_path = image_path
+        check(
+            bpy.ops.sam3d.estimate_pose.poll(),
+            "Estimate Pose must be available for an existing image",
+        )
+        settings.image_path = ""
+
+    estimation.clear()
+
+
+def test_previews_leave_nothing_behind() -> None:
+    """The previews must not leak image datablocks into the .blend file."""
+    from sam3d_blender import estimation, previews
+
+    image_path = str(REPO / "engine/tests/assets/portrait.jpg")
+    if not os.path.isfile(image_path):
+        return
+
+    before = len(bpy.data.images)
+    settings = bpy.context.scene.sam3d_pose
+    settings.image_path = image_path
+    check(
+        len(bpy.data.images) == before,
+        "the reference preview leaked an image datablock",
+    )
+
+    cache = estimation.store({"output": {}, "pose": {}}, image_path)
+    previews.set_estimation(cache, True)
+    check(
+        len(bpy.data.images) == before,
+        "the estimation preview leaked an image datablock",
+    )
+
+    estimation.clear()
+    settings.image_path = ""
 
 
 class _MockLayout:
@@ -268,6 +1864,8 @@ class _MockLayout:
         self.icons = icons
         self.operators = []
         self.properties = []
+        self.templates = []
+        self.sections = []
 
     def _icon(self, icon):
         if icon is not None:
@@ -275,10 +1873,15 @@ class _MockLayout:
 
     def label(self, text="", icon="NONE", **kwargs):
         self._icon(icon)
+        if text:
+            self.sections.append(text)
 
     def prop(self, data, prop, **kwargs):
         self._icon(kwargs.get("icon"))
         self.properties.append(prop)
+        text = kwargs.get("text", "")
+        if text:
+            self.sections.append(text)
 
     def operator(self, idname, **kwargs):
         self._icon(kwargs.get("icon"))
@@ -315,6 +1918,9 @@ class _MockLayout:
     def template_list(self, *args, **kwargs):
         pass
 
+    def template_icon_view(self, *args, **kwargs):
+        self.templates.append("template_icon_view")
+
 
 def test_panel_draw() -> None:
     """Both panels must be able to draw without an invalid argument."""
@@ -338,6 +1944,78 @@ def test_panel_draw() -> None:
                 f"{panel_class.__name__} calls the foreign operator {operator!r}",
             )
 
+    # The pose panel must offer the whole workflow in the documented order.
+    layout = _MockLayout(icons)
+    sam3d_blender.panels.SAM3D_PT_panel.draw_into(None, layout, bpy.context)
+    expected_order = (
+        "sam3d.select_image",
+        "sam3d.estimate_pose",
+        "sam3d.apply_pose",
+        "sam3d.reset_pose",
+    )
+    positions = [layout.operators.index(name) for name in expected_order
+                 if name in layout.operators]
+    check(len(positions) == len(expected_order),
+          f"the panel misses an operator: {layout.operators}")
+    check(positions == sorted(positions),
+          f"the panel draws the operators out of order: {layout.operators}")
+
+    # The sections must follow the documented order as well: the image
+    # picker, the reference preview, the options, the detection, the
+    # estimation preview, the rig and finally apply and reset.
+    expected_sections = (
+        "Reference Image",
+        "Reference Preview",
+        "Options",
+        "Detection",
+        "Estimation Preview",
+        "Target Rig & Mapping",
+    )
+    section_positions = []
+    for name in expected_sections:
+        if name not in layout.sections:
+            check(False, f"the panel misses the section {name!r}: {layout.sections}")
+            continue
+        section_positions.append(layout.sections.index(name))
+    check(
+        section_positions == sorted(section_positions),
+        f"the panel draws the sections out of order: {layout.sections}",
+    )
+
+    # The face panel must offer the same two step workflow.
+    layout = _MockLayout(icons)
+    sam3d_blender.panels.SAM3D_PT_face_panel.draw_into(None, layout, bpy.context)
+    expected_order = (
+        "sam3d.select_image",
+        "sam3d.estimate_face",
+        "sam3d.apply_face",
+        "sam3d.reset_face",
+    )
+    positions = [layout.operators.index(name) for name in expected_order
+                 if name in layout.operators]
+    check(len(positions) == len(expected_order),
+          f"the face panel misses an operator: {layout.operators}")
+    check(positions == sorted(positions),
+          f"the face panel draws the operators out of order: {layout.operators}")
+
+    expected_sections = (
+        "Reference Image",
+        "Reference Preview",
+        "Options",
+        "Shape Key Map",
+        "Estimation Preview",
+    )
+    section_positions = []
+    for name in expected_sections:
+        if name not in layout.sections:
+            check(False, f"the face panel misses the section {name!r}: {layout.sections}")
+            continue
+        section_positions.append(layout.sections.index(name))
+    check(
+        section_positions == sorted(section_positions),
+        f"the face panel draws the sections out of order: {layout.sections}",
+    )
+
     # The preferences page must draw as well.
     class _FakePreferences:
         repo_root = ""
@@ -347,11 +2025,37 @@ def test_panel_draw() -> None:
         verify_hashes = True
         timeout = 180
         extra_args = ""
+        models_root = ""
+        models_status = ""
+        worker_idle_minutes = 0
+        show_advanced = False
 
     preferences = sam3d_blender.preferences.SAM3D_AP_preferences
     layout = _MockLayout(icons)
     preferences.draw_into(_FakePreferences(), layout, bpy.context)
     check(len(layout.properties) > 0, "the preferences page draws no property")
+
+    # The advanced section is hidden until it is opened.
+    check(
+        "repo_root" not in layout.properties,
+        "the developer checkout is drawn without the advanced section open",
+    )
+    check(
+        "verify_hashes" not in layout.properties,
+        "the model hash check is drawn without the advanced section open",
+    )
+
+    class _OpenPreferences(_FakePreferences):
+        show_advanced = True
+
+    layout = _MockLayout(icons)
+    preferences.draw_into(_OpenPreferences(), layout, bpy.context)
+    for name in ("repo_root", "executable", "verify_hashes", "timeout",
+                 "worker_idle_minutes", "extra_args"):
+        check(
+            name in layout.properties,
+            f"the advanced section misses {name!r}: {layout.properties}",
+        )
 
 
 def test_icons() -> None:
@@ -373,10 +2077,22 @@ def test_operators_registered() -> None:
     for name in (
         "estimate_pose",
         "estimate_face",
+        "cancel_face_estimate",
+        "apply_face",
+        "reset_face",
         "reset_pose",
         "detect_repo",
+        "detect_models",
+        "open_models_folder",
+        "download_models",
         "open_preferences",
         "worker_stop",
+        "select_image",
+        "select_map_file",
+        "new_bone_map",
+        "new_face_map",
+        "cancel_estimate",
+        "apply_pose",
     ):
         check(
             hasattr(bpy.types, f"SAM3D_OT_{name}"),
@@ -476,10 +2192,30 @@ def main() -> int:
         test_preferences_reachable()
         test_detect_repo_operator()
         test_panel_draw()
+        test_two_step_workflow(args[0])
+        test_estimate_never_touches_the_rig()
+        test_previews_leave_nothing_behind()
+        test_image_conversion()
+        test_converted_images_are_cleaned_up()
+        test_inference_job_end_to_end()
+        test_estimate_uses_the_converted_image()
     test_pose_application(args[0])
     test_pose_application_with_rest_orientations(args[0])
     test_pose_application_with_source_rig(args[0])
+    test_cross_rig_equivalence(args[0])
+    test_offscreen_mask(args[0])
+    test_root_height(args[0])
     test_face_application(args[1])
+    if registered:
+        test_face_is_the_same_for_every_preset(args[0], args[1])
+        test_face_two_step_workflow(args[1])
+        test_map_templates()
+        test_map_file_picker()
+        test_preview_overlay()
+
+    # The directory of the converted images must be known before the
+    # extension is disabled, so the cleanup can be checked.
+    conversion_directory = sam3d_blender.image_conversion._TEMP_DIR
 
     if FAILURES:
         for message in FAILURES:
@@ -494,6 +2230,31 @@ def main() -> int:
             addon_utils.disable("sam3d_blender", default_set=True)
         except Exception:  # noqa: BLE001
             sam3d_blender.unregister()
+
+        # The previews must be gone when the extension is disabled.
+        check(
+            not sam3d_blender.previews._COLLECTIONS,
+            "the preview collections were not released",
+        )
+        check(
+            not hasattr(bpy.types.WindowManager, "sam3d_reference_preview"),
+            "the preview properties were not removed",
+        )
+        check(
+            sam3d_blender._on_load_post not in bpy.app.handlers.load_post,
+            "the load handler was not removed",
+        )
+        check(
+            conversion_directory is None
+            or not os.path.isdir(conversion_directory),
+            "the directory of the converted images was not removed",
+        )
+
+    if FAILURES:
+        for message in FAILURES:
+            print("FAIL:", message)
+        print(f"{len(FAILURES)} check(s) failed")
+        return 1
 
     print("Blender integration test passed")
     return 0

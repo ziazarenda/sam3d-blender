@@ -4,12 +4,76 @@ from __future__ import annotations
 
 import bpy
 
-from . import cli, face_applier, operators
+from . import cli, estimation, face_applier, operators, previews
+from .ui import BUTTON_SCALE_Y, INPUT_SCALE_Y
+
+
+# The previews are drawn as large icon views; the scale is the size of the
+# icon relative to the button Blender would use by default.
+REFERENCE_PREVIEW_SCALE = 10.0
+ESTIMATION_PREVIEW_SCALE = 12.0
 
 
 def _preferences(context):
     """The extension preferences, or None when they cannot be reached."""
     return operators._preferences(context)
+
+
+def _collapsible_header(layout, settings, prop: str, title: str):
+    """A disclosure header for one of the preview sections.
+
+    Returns the header row so that the caller can put widgets - like the
+    overlay switch - into the header itself.
+    """
+    row = layout.row(align=True)
+    icon = "DISCLOSURE_TRI_DOWN" if getattr(settings, prop) else "DISCLOSURE_TRI_RIGHT"
+    row.prop(settings, prop, text=title, icon=icon, emboss=False)
+    return row
+
+
+def _map_row(layout, settings, prop: str, target: str):
+    """The text field of a map with its *Browse* and *New Template* buttons.
+
+    The buttons are on their own row: the text field needs the whole width
+    of the panel to show a JSON document.
+    """
+    field = layout.row(align=True)
+    field.scale_y = INPUT_SCALE_Y
+    field.prop(settings, prop, text="")
+
+    row = layout.row(align=True)
+    row.scale_y = BUTTON_SCALE_Y
+    op = row.operator("sam3d.select_map_file", text="Browse", icon="FILE_FOLDER")
+    op.target = target
+    if target == "bone":
+        row.operator("sam3d.new_bone_map", text="New Template", icon="ADD")
+    else:
+        row.operator("sam3d.new_face_map", text="New Template", icon="ADD")
+    return row
+
+
+def _setup_box(layout, context):
+    """The box that explains what still has to be configured."""
+    prefs = _preferences(context)
+    if prefs is None:
+        box = layout.box()
+        box.label(text="Extension is not configured", icon="ERROR")
+        box.operator("sam3d.open_preferences", icon="PREFERENCES")
+        return
+
+    problems = cli.setup_problems(prefs)
+    if not problems:
+        return
+
+    box = layout.box()
+    box.label(text="Setup required", icon="ERROR")
+    for problem in problems:
+        box.label(text=problem)
+    row = box.row(align=True)
+    row.scale_y = BUTTON_SCALE_Y
+    row.operator("sam3d.open_preferences", text="Preferences", icon="PREFERENCES")
+    row.operator("sam3d.download_models", text="Download Models", icon="IMPORT")
+    box.operator("sam3d.detect_models", text="Find Models", icon="FILE_REFRESH")
 
 
 class SAM3D_PT_panel(bpy.types.Panel):
@@ -25,10 +89,20 @@ class SAM3D_PT_panel(bpy.types.Panel):
     def draw_into(self, layout, context):
         settings = context.scene.sam3d_pose
 
-        column = layout.column(align=True)
-        column.prop(settings, "image_path", text="")
-        column.prop(settings, "armature", text="")
+        # 1. The reference image.
+        picker = layout.box()
+        picker.label(text="Reference Image")
+        row = picker.row(align=True)
+        row.scale_y = INPUT_SCALE_Y
+        row.prop(settings, "image_path", text="")
+        row.operator("sam3d.select_image", text="", icon="FILE_FOLDER")
 
+        # 2. The reference preview.
+        _collapsible_header(layout, settings, "reference_preview_open", "Reference Preview")
+        if settings.reference_preview_open:
+            previews.draw_reference(layout, context, REFERENCE_PREVIEW_SCALE)
+
+        # 3. The options of the run.
         options = layout.box()
         options.label(text="Options")
         options.prop(settings, "hands")
@@ -37,12 +111,7 @@ class SAM3D_PT_panel(bpy.types.Panel):
         options.prop(settings, "apply_root_height")
         options.prop(settings, "insert_keyframe")
 
-        rig = layout.box()
-        rig.label(text="Rig")
-        rig.prop(settings, "rig_preset")
-        if settings.rig_preset == "custom":
-            rig.prop(settings, "custom_bone_map")
-
+        # 4. How the person is found in the image.
         detection = layout.box()
         detection.label(text="Detection")
         detection.prop(settings, "use_manual_bbox")
@@ -54,23 +123,41 @@ class SAM3D_PT_panel(bpy.types.Panel):
             detection.prop(settings, "max_people")
 
         # Setup: show what is missing instead of failing silently later on.
-        prefs = _preferences(context)
-        if prefs is None:
-            setup = layout.box()
-            setup.label(text="Extension is not configured", icon="ERROR")
-            setup.operator("sam3d.open_preferences", icon="PREFERENCES")
-        else:
-            problems = cli.setup_problems(prefs)
-            if problems:
-                setup = layout.box()
-                setup.label(text="Setup required", icon="ERROR")
-                for problem in problems:
-                    setup.label(text=problem)
-                setup.operator("sam3d.open_preferences", icon="PREFERENCES")
-                setup.operator("sam3d.detect_repo", icon="FILE_REFRESH")
+        _setup_box(layout, context)
 
-        layout.operator("sam3d.estimate_pose", icon="ARMATURE_DATA")
-        layout.operator("sam3d.reset_pose", icon="LOOP_BACK")
+        # 5. The estimation itself; it never touches the armature.
+        row = layout.row(align=True)
+        row.scale_y = BUTTON_SCALE_Y
+        if settings.estimate_running:
+            row.operator("sam3d.cancel_estimate", text="Cancel", icon="CANCEL")
+        else:
+            row.operator("sam3d.estimate_pose", icon="ARMATURE_DATA")
+        if settings.estimate_status:
+            layout.label(text=settings.estimate_status, icon="INFO")
+
+        # 6. The estimation preview with the confidence coloured skeleton.
+        header = _collapsible_header(
+            layout, settings, "estimation_preview_open", "Estimation Preview"
+        )
+        header.prop(settings, "show_overlay", text="Overlay")
+        if settings.estimation_preview_open:
+            previews.draw_estimation(layout, context, ESTIMATION_PREVIEW_SCALE)
+            if settings.show_overlay and estimation.get() is not None:
+                previews.draw_legend(layout)
+
+        # 7. The rig the pose is applied to.
+        rig = layout.box()
+        rig.label(text="Target Rig & Mapping")
+        rig.prop(settings, "armature")
+        rig.prop(settings, "rig_preset")
+        if settings.rig_preset == "custom":
+            _map_row(rig, settings, "custom_bone_map", "bone")
+
+        # 8. Apply the cached pose or clear the rig again.
+        row = layout.row(align=True)
+        row.scale_y = BUTTON_SCALE_Y
+        row.operator("sam3d.apply_pose", icon="ARMATURE_DATA")
+        row.operator("sam3d.reset_pose", icon="LOOP_BACK")
 
         if settings.last_result:
             layout.label(text=settings.last_result, icon="CHECKMARK")
@@ -98,18 +185,34 @@ class SAM3D_PT_face_panel(bpy.types.Panel):
     def draw_into(self, layout, context):
         settings = context.scene.sam3d_pose
 
-        column = layout.column(align=True)
-        column.prop(settings, "image_path", text="")
-        column.prop(settings, "face_mesh", text="")
+        # 1. The reference image; the same picker as the pose panel.
+        picker = layout.box()
+        picker.label(text="Reference Image")
+        row = picker.row(align=True)
+        row.scale_y = INPUT_SCALE_Y
+        row.prop(settings, "image_path", text="")
+        row.operator("sam3d.select_image", text="", icon="FILE_FOLDER")
 
+        # 2. The reference preview.
+        _collapsible_header(layout, settings, "reference_preview_open", "Reference Preview")
+        if settings.reference_preview_open:
+            previews.draw_reference(layout, context, REFERENCE_PREVIEW_SCALE)
+
+        # 3. The options of the run.
         options = layout.box()
         options.label(text="Options")
+        options.prop(settings, "face_mesh")
         options.prop(settings, "insert_keyframe")
 
+        # 4. The shape key map.
         mapping = layout.box()
-        mapping.label(text="Shape keys")
-        mapping.prop(settings, "custom_face_map")
+        mapping.label(text="Shape Key Map")
+        _map_row(mapping, settings, "custom_face_map", "shape")
+        mapping.label(
+            text=f"{len(face_applier.BLENDSHAPE_NAMES)} ARKit coefficients"
+        )
 
+        # Setup: the face models have to be there before the pipeline runs.
         prefs = _preferences(context)
         if prefs is None:
             setup = layout.box()
@@ -118,11 +221,36 @@ class SAM3D_PT_face_panel(bpy.types.Panel):
         elif not cli.describe_setup(prefs)["face_models_ok"]:
             setup = layout.box()
             setup.label(text="Face models are missing", icon="ERROR")
-            setup.operator("sam3d.open_preferences", icon="PREFERENCES")
+            row = setup.row(align=True)
+            row.scale_y = BUTTON_SCALE_Y
+            row.operator("sam3d.open_preferences", text="Preferences", icon="PREFERENCES")
+            row.operator("sam3d.download_models", text="Download Models", icon="IMPORT")
 
-        layout.operator("sam3d.estimate_face", icon="FACE_MAPS")
+        # 5. The estimation itself; it never touches the mesh.
+        row = layout.row(align=True)
+        row.scale_y = BUTTON_SCALE_Y
+        if settings.face_estimate_running:
+            row.operator(
+                "sam3d.cancel_face_estimate", text="Cancel", icon="CANCEL"
+            )
+        else:
+            row.operator("sam3d.estimate_face", icon="FACE_MAPS")
+        if settings.face_estimate_status:
+            layout.label(text=settings.face_estimate_status, icon="INFO")
+
+        # 6. The estimation preview with the face box and the landmarks.
+        header = _collapsible_header(
+            layout, settings, "face_estimation_preview_open", "Estimation Preview"
+        )
+        header.prop(settings, "show_face_overlay", text="Overlay")
+        if settings.face_estimation_preview_open:
+            previews.draw_face(layout, context, ESTIMATION_PREVIEW_SCALE)
+
+        # 7. Apply the cached expression or clear it again.
+        row = layout.row(align=True)
+        row.scale_y = BUTTON_SCALE_Y
+        row.operator("sam3d.apply_face", icon="FACE_MAPS")
+        row.operator("sam3d.reset_face", icon="LOOP_BACK")
 
         if settings.last_face_result:
             layout.label(text=settings.last_face_result, icon="CHECKMARK")
-
-        layout.label(text=f"{len(face_applier.BLENDSHAPE_NAMES)} ARKit coefficients")

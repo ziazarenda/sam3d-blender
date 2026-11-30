@@ -12,6 +12,8 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
+import time
 
 ADDON = pathlib.Path(__file__).resolve().parents[1] / "sam3d_blender"
 REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -29,6 +31,8 @@ def _load(name: str):
 rigs = _load("rigs")
 face_applier = _load("face_applier")
 cli = _load("cli")
+estimation = _load("estimation")
+image_formats = _load("image_formats")
 
 failures: list[str] = []
 
@@ -36,6 +40,125 @@ failures: list[str] = []
 def check(condition: bool, message: str) -> None:
     if not condition:
         failures.append(message)
+
+
+def test_image_filter_matches_the_engine() -> None:
+    """The native formats must match the engine exactly.
+
+    The engine builds stb_image with STBI_ONLY_JPEG/PNG/BMP/TGA/PNM; the
+    native list of the extension is the contract with that build, so the two
+    must stay in sync.  The browser offers more - the formats Blender can
+    read and the extension converts - but never less.
+    """
+    engine = (REPO / "engine/src/inference/image_io.cpp").read_text(encoding="utf-8")
+    native_glob = image_formats.NATIVE_IMAGE_FILTER_GLOB
+
+    for define, extensions in (
+        ("STBI_ONLY_JPEG", ("jpg", "jpeg")),
+        ("STBI_ONLY_PNG", ("png",)),
+        ("STBI_ONLY_BMP", ("bmp",)),
+        ("STBI_ONLY_TGA", ("tga",)),
+        ("STBI_ONLY_PNM", ("ppm", "pgm", "pnm")),
+    ):
+        check(f"#define {define}" in engine, f"the engine no longer defines {define}")
+        for extension in extensions:
+            check(
+                f"*.{extension}" in native_glob,
+                f"the native filter misses *.{extension}",
+            )
+            check(
+                f"*.{extension.upper()}" in native_glob,
+                f"the native filter misses *.{extension.upper()}",
+            )
+
+    for extension in ("tif", "tiff", "webp", "gif", "exr", "hdr", "psd"):
+        check(
+            f"*.{extension}" not in native_glob,
+            f"the native filter offers the unsupported *.{extension}",
+        )
+
+    check(
+        native_glob.count(";") + 1 == len(image_formats.NATIVE_IMAGE_EXTENSIONS) * 2,
+        "the native filter must hold every extension in lower and upper case",
+    )
+
+
+def test_image_filter_covers_the_convertible_formats() -> None:
+    """The browser offers the native formats and the convertible ones.
+
+    Everything Blender reads but the engine cannot decode is converted to
+    a PNG before the inference, so those files may be picked as well.
+    """
+    glob = image_formats.IMAGE_FILTER_GLOB
+
+    check(
+        tuple(image_formats.CONVERTIBLE_IMAGE_EXTENSIONS) == ("webp", "tif", "tiff", "exr", "hdr"),
+        "the convertible formats must be webp, tif, tiff, exr and hdr",
+    )
+    check(
+        tuple(image_formats.SUPPORTED_IMAGE_EXTENSIONS)
+        == tuple(image_formats.NATIVE_IMAGE_EXTENSIONS)
+        + tuple(image_formats.CONVERTIBLE_IMAGE_EXTENSIONS),
+        "the supported formats must be the native plus the convertible ones",
+    )
+    check(
+        not set(image_formats.NATIVE_IMAGE_EXTENSIONS)
+        & set(image_formats.CONVERTIBLE_IMAGE_EXTENSIONS),
+        "a format cannot be native and convertible at the same time",
+    )
+
+    for extension in image_formats.SUPPORTED_IMAGE_EXTENSIONS:
+        check(
+            f"*.{extension}" in glob,
+            f"the file filter misses *.{extension}",
+        )
+        check(
+            f"*.{extension.upper()}" in glob,
+            f"the file filter misses *.{extension.upper()}",
+        )
+
+    for extension in ("gif", "psd", "dds", "svg"):
+        check(
+            f"*.{extension}" not in glob,
+            f"the file filter offers the unsupported *.{extension}",
+        )
+
+    check(
+        glob.count(";") + 1 == len(image_formats.SUPPORTED_IMAGE_EXTENSIONS) * 2,
+        "the file filter must hold every extension in lower and upper case",
+    )
+
+    # The helpers decide what the engine gets to see.
+    check(image_formats.is_native("a/b.PNG"), "a PNG is native")
+    check(image_formats.is_native("a/b.jpg"), "a JPEG is native")
+    check(not image_formats.is_native("a/b.webp"), "a WebP is not native")
+    check(image_formats.is_convertible("a/b.WEBP"), "a WebP is convertible")
+    check(image_formats.is_convertible("a/b.tif"), "a TIFF is convertible")
+    check(image_formats.is_convertible("a/b.tiff"), "a TIFF is convertible")
+    check(image_formats.is_convertible("a/b.exr"), "an EXR is convertible")
+    check(image_formats.is_convertible("a/b.hdr"), "an HDR is convertible")
+    check(not image_formats.is_convertible("a/b.png"), "a PNG is not convertible")
+    check(not image_formats.is_convertible("a/b.gif"), "a GIF is not convertible")
+
+
+def test_estimation_cache() -> None:
+    """The estimation cache keeps the payload and hands out the person."""
+    estimation.clear()
+    check(estimation.get() is None, "a fresh cache must be empty")
+
+    payload = {
+        "output": {"active_provider": "cpu", "face": [{"jawOpen": 0.5}]},
+        "pose": {"people": [{"bone_parents": {}}]},
+    }
+    cache = estimation.store(payload, "/tmp/reference.png")
+    check(estimation.get() is cache, "the cache does not return the stored estimation")
+    check(cache.image_path == "/tmp/reference.png", "the cache forgot the image path")
+    check(cache.output.get("active_provider") == "cpu", "the raw output is missing")
+    check(cache.person() == {"bone_parents": {}}, "the cache does not return the person")
+    check(bool(cache.faces), "the cache does not return the face results")
+
+    estimation.clear()
+    check(estimation.get() is None, "clear() did not empty the cache")
 
 
 def test_makehuman_identity() -> None:
@@ -483,7 +606,7 @@ def test_worker_infer_roundtrip() -> None:
         handle = cli.WorkerHandle(command_builder=_fake_command)
         with _fake_worker_env("normal", log=log_path):
             try:
-                check(handle.status() == "Idle", "a fresh handle must be idle")
+                check(handle.status() == "Unloaded", "a fresh handle must be unloaded")
                 response = handle.infer(_worker_settings(timeout=10), image="portrait.jpg")
 
                 check(handle.status() == "Loaded", "the worker must be loaded after infer")
@@ -496,7 +619,7 @@ def test_worker_infer_roundtrip() -> None:
             finally:
                 handle.stop()
 
-        check(handle.status() == "Idle", "the worker must be idle after stop")
+        check(handle.status() == "Unloaded", "the worker must be unloaded after stop")
         check(handle.idle_seconds() is None, "a stopped worker has no idle time")
 
 
@@ -555,9 +678,80 @@ def test_worker_reports_unsupported_binary() -> None:
             except cli.WorkerUnsupported as exc:
                 raised = exc
             check(raised is not None, "an old binary must raise WorkerUnsupported")
-            check(handle.status() == "Idle", "no worker process may stay behind")
+            check(handle.status() == "Unloaded", "no worker process may stay behind")
         finally:
             handle.stop()
+
+
+def test_worker_cancel_stops_the_request() -> None:
+    """A cancelled request must end at once and not restart the worker."""
+    with tempfile.TemporaryDirectory() as work:
+        marker = os.path.join(work, "marker")
+        log_path = os.path.join(work, "starts.log")
+        handle = cli.WorkerHandle(command_builder=_fake_command)
+        with _fake_worker_env("hang_once", marker=marker, log=log_path):
+            try:
+                # The generation is captured before the request starts, the
+                # way the operator does it.
+                generation = handle.generation()
+                handle.cancel()
+
+                raised = None
+                try:
+                    handle.infer(
+                        _worker_settings(timeout=10),
+                        image="a.png",
+                        generation=generation,
+                    )
+                except cli.WorkerCancelled as exc:
+                    raised = exc
+                check(raised is not None, "a cancelled request must raise WorkerCancelled")
+                check(
+                    _starts(log_path) == 0,
+                    "a cancelled request must not start a worker",
+                )
+            finally:
+                handle.stop()
+
+
+def test_worker_cancel_ends_a_running_request() -> None:
+    """Cancelling a hanging request must kill the worker at once."""
+    with tempfile.TemporaryDirectory() as work:
+        marker = os.path.join(work, "marker")
+        log_path = os.path.join(work, "starts.log")
+        handle = cli.WorkerHandle(command_builder=_fake_command)
+        with _fake_worker_env("hang_once", marker=marker, log=log_path):
+            try:
+                generation = handle.generation()
+                outcome: dict = {}
+
+                def request():
+                    try:
+                        handle.infer(
+                            _worker_settings(timeout=30),
+                            image="a.png",
+                            generation=generation,
+                        )
+                    except cli.WorkerCancelled:
+                        outcome["cancelled"] = True
+                    except Exception as exc:  # noqa: BLE001
+                        outcome["error"] = str(exc)
+
+                thread = threading.Thread(target=request)
+                thread.start()
+                # Wait until the worker hangs inside the request.
+                deadline = time.monotonic() + 10.0
+                while _starts(log_path) == 0 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                time.sleep(0.2)
+
+                handle.cancel()
+                thread.join(timeout=10)
+                check(not thread.is_alive(), "the cancelled request must end")
+                check(outcome.get("cancelled"), f"the request did not end: {outcome}")
+                check(handle.status() == "Unloaded", "the cancelled worker must be gone")
+            finally:
+                handle.stop()
 
 
 def test_worker_infer_normalizes_the_response() -> None:

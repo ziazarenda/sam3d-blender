@@ -22,18 +22,23 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Download YOLOX-S ONNX detector.")
-    parser.add_argument("--dest", type=Path, default=Path("models/detectors/yolox_s.onnx"))
-    parser.add_argument("--manifest", type=Path, default=Path("models/detectors/manifest.json"))
-    args = parser.parse_args()
+def run(
+    dest: Path = Path("models/detectors/yolox_s.onnx"),
+    manifest: Path = Path("models/detectors/manifest.json"),
+) -> int:
+    """Downloads the detector into `dest` and writes its manifest.
 
-    args.dest.parent.mkdir(parents=True, exist_ok=True)
-    if args.dest.is_file() and sha256_file(args.dest).lower() == EXPECTED_SHA256:
-        print(f"[OK]   {args.dest}")
+    Split out of :func:`main` so the Blender extension can call it from its
+    "Download models" operator without going through argparse.
+    """
+    dest = Path(dest)
+    manifest = Path(manifest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file() and sha256_file(dest).lower() == EXPECTED_SHA256:
+        print(f"[OK]   {dest}")
     else:
-        part = args.dest.with_suffix(".onnx.part")
-        print(f"[GET]  {args.dest} <- {URL}")
+        part = dest.with_suffix(".onnx.part")
+        print(f"[GET]  {dest} <- {URL}")
         req = urllib.request.Request(URL, headers={"User-Agent": "sam3d-makehuman-downloader/1.0"})
         hasher = hashlib.sha256()
         total = 0
@@ -51,21 +56,30 @@ def main() -> int:
         if actual != EXPECTED_SHA256:
             part.unlink(missing_ok=True)
             raise RuntimeError(f"SHA-256 mismatch: expected {EXPECTED_SHA256}, got {actual}")
-        part.replace(args.dest)
+        part.replace(dest)
         print(f"[OK]   downloaded {total} bytes")
 
-    manifest = {
+    data = {
         "schema_version": 1,
         "model": "yolox_s",
         "license": "Apache-2.0",
         "source": "https://huggingface.co/hr16/yolox-onnx",
-        "path": args.dest.name,
-        "bytes": args.dest.stat().st_size,
+        "path": dest.name,
+        "bytes": dest.stat().st_size,
         "sha256": EXPECTED_SHA256,
         "person_class_id": 0,
     }
-    args.manifest.write_text(json.dumps(manifest, indent=2) + chr(10), encoding="utf-8")
+    manifest.write_text(json.dumps(data, indent=2) + chr(10), encoding="utf-8")
     return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Download YOLOX-S ONNX detector.")
+    parser.add_argument("--dest", type=Path, default=Path("models/detectors/yolox_s.onnx"))
+    parser.add_argument("--manifest", type=Path, default=Path("models/detectors/manifest.json"))
+    args = parser.parse_args()
+
+    return run(dest=args.dest, manifest=args.manifest)
 
 
 if __name__ == "__main__":
