@@ -124,6 +124,28 @@ def run_scenario(binary: str, bundle: str, manifest: str, image: str, log) -> No
         keypoints = result.get("pred_keypoints_3d") or []
         if not keypoints or len(keypoints[0]) != 70:
             raise TestFailure("pred_keypoints_3d is not [B, 70, 3]")
+        # The skeleton overlay metadata: static MHR-70 names/links plus the
+        # derived per-joint confidence.
+        names = result.get("keypoint_names") or []
+        if len(names) != 70 or names[0] != "nose" or names[69] != "neck":
+            raise TestFailure(f"keypoint_names is not the MHR-70 table: {names[:3]}...")
+        pairs = result.get("skeleton_pairs") or []
+        if len(pairs) != 65:
+            raise TestFailure(f"expected 65 skeleton_pairs, got {len(pairs)}")
+        for pair in pairs:
+            if (
+                not isinstance(pair, list)
+                or len(pair) != 2
+                or not all(isinstance(i, int) and 0 <= i < 70 for i in pair)
+            ):
+                raise TestFailure(f"bad skeleton pair: {pair}")
+        confidence = result.get("keypoint_confidence") or []
+        if len(confidence) != result["batch_size"] or len(confidence[0]) != 70:
+            raise TestFailure("keypoint_confidence is not [B, 70]")
+        for row in confidence:
+            for value in row:
+                if not isinstance(value, (int, float)) or not 0.0 <= value <= 1.0:
+                    raise TestFailure(f"confidence outside [0, 1]: {value}")
         if first.get("pose") is not None:
             raise TestFailure("pose must be null when makehuman was not requested")
         timing = first.get("timing_ms") or {}

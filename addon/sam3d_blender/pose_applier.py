@@ -116,21 +116,39 @@ def _source_depths(pose_data: dict) -> dict:
     return depths
 
 
-def _pick_primary_sources(mapping: dict, pose_data: dict) -> dict:
+def _pick_primary_sources(
+    mapping: dict,
+    pose_data: dict,
+    chains: dict | None = None,
+) -> dict:
     """For every target bone, the deepest source bone that maps onto it.
 
     A source bone may be mapped onto more than one target; the value of the
-    mapping is then a list of target names.
+    mapping is then a list of target names.  `chains` overrides the mapping
+    when the source rig declares the segments of the skeleton: every bone of
+    a segment follows the rotation of the segment's deepest source bone.
+    Sources that are not part of `mapping` - the masked ones - are skipped,
+    so a target whose deepest source is offscreen still falls back to a
+    source that was seen.
     """
     depths = _source_depths(pose_data)
+
+    if chains is None:
+        chains = {}
+        for source, targets in mapping.items():
+            if isinstance(targets, str):
+                targets = (targets,)
+            for target in targets:
+                chains.setdefault(target, []).append(source)
+
     primary: dict[str, str] = {}
     best: dict[str, int] = {}
 
-    for source, targets in mapping.items():
-        if isinstance(targets, str):
-            targets = (targets,)
-        depth = depths.get(source, 0)
-        for target in targets:
+    for target, chain in chains.items():
+        for source in chain:
+            if source not in mapping:
+                continue
+            depth = depths.get(source, 0)
             if target not in best or depth > best[target]:
                 best[target] = depth
                 primary[target] = source
@@ -337,6 +355,13 @@ def _source_chains(source_rig: dict) -> dict:
 
     `source_rig` carries the bone mapping and the hierarchy of the source
     rig; the chains are what the target bone stands for.
+
+    A segment of the source skeleton may be represented by several target
+    bones: the MakeHuman rig keeps every bone of a segment while Rigify and
+    Mixamo drive the whole segment with a single control.  The chain of a
+    segment is then the same for all of its target bones, so that every bone
+    of the segment follows the direction of the segment's chord and the
+    presets end up with the same world space directions.
     """
     mapping = source_rig.get("mapping") or {}
     depths = source_rig.get("depths") or {}
@@ -349,10 +374,34 @@ def _source_chains(source_rig: dict) -> dict:
         for target in targets:
             chains.setdefault(target, []).append((depth, source))
 
-    return {
+    result = {
         target: [source for _depth, source in sorted(entries)]
         for target, entries in chains.items()
     }
+
+    # The explicit segment table wins over the mapping: the source bones of
+    # a segment always belong together, no matter how the target rig names
+    # the bones that stand for them.
+    for sources in (source_rig.get("segments") or {}).values():
+        if not sources:
+            continue
+        targets: list = []
+        for source in sources:
+            mapped = mapping.get(source)
+            if mapped is None:
+                continue
+            if isinstance(mapped, str):
+                mapped = (mapped,)
+            for target in mapped:
+                if target not in targets:
+                    targets.append(target)
+        if not targets:
+            continue
+        ordered = sorted(sources, key=lambda name: depths.get(name, 0))
+        for target in targets:
+            result[target] = ordered
+
+    return result
 
 
 def _lowest_z(armature) -> float | None:
@@ -363,6 +412,9 @@ def _lowest_z(armature) -> float | None:
     sees and it hangs further down than any bone - the heel sits below the
     toe bone - so it is preferred; a rig with no mesh attached falls back to
     the skeleton.
+
+    Everything is measured in world space: the armature does not have to
+    stand on the origin of the file.
     """
     meshes = [
         obj
@@ -392,8 +444,11 @@ def _lowest_z(armature) -> float | None:
     if lowest is not None:
         return lowest
 
+    matrix = armature.matrix_world
     points = [
-        value for pb in armature.pose.bones for value in (pb.head.z, pb.tail.z)
+        value
+        for pb in armature.pose.bones
+        for value in ((matrix @ pb.head).z, (matrix @ pb.tail).z)
     ]
     return min(points) if points else None
 
@@ -406,7 +461,9 @@ def _apply_root_height(armature, height: float) -> str | None:
     :func:`rigs.root_height_reference` - and written into a parentless global
     control, which is what :func:`rigs.root_height_carrier` looks for.  The
     offset is a world space vector and the bone's location lives in its own
-    rest frame, so it is rotated back into that frame first.
+    rest frame, so it is rotated back into that frame first - and back out
+    of the frame of the armature, which does not have to stand on the
+    origin either.
 
     Landing the pelvis on its predicted height is not enough to keep the
     character on the ground, though.  The hip sockets hang off the pelvis,
@@ -423,20 +480,27 @@ def _apply_root_height(armature, height: float) -> str | None:
     if reference is None or carrier is None:
         return None
     pb = armature.pose.bones.get(carrier)
-    if pb is None:
+    reference_bone = armature.pose.bones.get(reference)
+    if pb is None or reference_bone is None:
         return None
 
+    world = armature.matrix_world
     rest = pb.bone.matrix_local.to_3x3()
-    offset = Vector((0.0, 0.0, float(height) - bones[reference].head_local.z))
+
+    # The pelvis in world space: the predicted height is a height above the
+    # floor and the rig does not have to stand on the origin of the file.
+    pelvis = world @ reference_bone.head
+    offset = Vector((0.0, 0.0, float(height) - pelvis.z))
     if offset.length >= 1.0e-9:
-        pb.location = rest.inverted() @ offset
+        local = world.to_3x3().inverted() @ offset
+        pb.location = rest.inverted() @ local
         _refresh()
 
     # The rig has to end up standing on the floor, not sunk into it.
     lowest = _lowest_z(armature)
     if lowest is not None and lowest < 0.0:
-        correction = rest.inverted() @ Vector((0.0, 0.0, -lowest))
-        pb.location = pb.location + correction
+        correction = world.to_3x3().inverted() @ Vector((0.0, 0.0, -lowest))
+        pb.location = pb.location + rest.inverted() @ correction
         _refresh()
 
     return carrier
@@ -448,6 +512,7 @@ def apply_pose(
     mapping: dict,
     apply_root_height: bool = False,
     source_rig: dict | None = None,
+    rest_matrices: dict | None = None,
 ) -> int:
     """Applies `pose_data` to `armature` using the bone name `mapping`.
 
@@ -474,17 +539,22 @@ def apply_pose(
                    if source not in masked}
     else:
         driving = mapping
-    primary = _pick_primary_sources(driving, pose_data)
 
     if source_rig:
         source_rig = dict(source_rig)
         source_rig["mapping"] = mapping
         source_rig["depths"] = _source_depths(pose_data)
 
+    chains = _source_chains(source_rig) if source_rig else {}
+    primary = _pick_primary_sources(driving, pose_data, chains or None)
+
     target_rest = {
         pb.name: pb.bone.matrix_local.to_3x3() for pb in armature.pose.bones
     }
-    rest_matrices = _source_rest_matrices(source_rig, target_rest, deltas)
+    computed = _source_rest_matrices(source_rig, target_rest, deltas)
+    if rest_matrices:
+        computed.update(rest_matrices)
+    rest_matrices = computed
 
     target_pose: dict[str, tuple] = {}
     for target, source in primary.items():
@@ -544,6 +614,8 @@ def apply_pose(
         if not changed:
             break
 
+    _apply_mpfb_refinements(armature)
+
     if apply_root_height and root_translation is not None:
         _apply_root_height(armature, float(root_translation[2]))
 
@@ -553,3 +625,78 @@ def apply_pose(
 def unmapped_bones(mapping: dict, pose_data: dict) -> list:
     """The pose bones that the rig preset could not resolve."""
     return sorted(name for name in (pose_data.get("bone_world_rotations") or {}) if name not in mapping)
+
+def _swing_twist_y(q: Quaternion) -> tuple[Quaternion, Quaternion]:
+    """Decomposes quaternion `q` into (swing, twist) around the local Y axis."""
+    twist = Quaternion((q.w, 0.0, q.y, 0.0))
+    if twist.magnitude < 1.0e-6:
+        twist = Quaternion((1.0, 0.0, 0.0, 0.0))
+    else:
+        twist.normalize()
+    swing = q @ twist.inverted()
+    swing.normalize()
+    return swing, twist
+
+
+def _apply_mpfb_refinements(armature) -> None:
+    """Distributes twist across MPFB split-limb bones, lifts clavicles, and syncs IK helpers."""
+    pbones = armature.pose.bones
+    ident = Quaternion((1.0, 0.0, 0.0, 0.0))
+
+    for side in ("L", "R"):
+        clav = pbones.get(f"clavicle.{side}")
+        shld = pbones.get(f"shoulder01.{side}")
+        u1 = pbones.get(f"upperarm01.{side}")
+        if clav is not None and u1 is not None:
+            u_swing, _ = _swing_twist_y(u1.rotation_quaternion)
+            clav_lift = ident.slerp(u_swing, 0.25)
+            clav.rotation_quaternion = clav.rotation_quaternion @ clav_lift
+            if shld is not None:
+                shld.rotation_quaternion = shld.rotation_quaternion @ ident.slerp(u_swing, 0.10)
+            u1.rotation_quaternion = clav_lift.inverted() @ u1.rotation_quaternion
+
+        for seg in ("upperarm", "lowerarm", "upperleg"):
+            b1 = pbones.get(f"{seg}01.{side}")
+            b2 = pbones.get(f"{seg}02.{side}")
+            if b1 is None or b2 is None:
+                continue
+            if any(c.type in ("COPY_ROTATION", "IK") and not c.mute for c in b2.constraints):
+                continue
+            swing1, twist1 = _swing_twist_y(b1.rotation_quaternion)
+            t_prox = ident.slerp(twist1, 0.35)
+            t_dist = ident.slerp(twist1, 0.65)
+            b1.rotation_quaternion = swing1 @ t_prox
+            b2.rotation_quaternion = t_dist @ b2.rotation_quaternion
+
+    _refresh()
+
+    ik_pairs = [
+        ("hand_ik.L", "wrist.L"),
+        ("hand_ik.R", "wrist.R"),
+        ("elbow_ik.L", "lowerarm01.L"),
+        ("elbow_ik.R", "lowerarm01.R"),
+        ("foot_ik.L", "foot.L"),
+        ("foot_ik.R", "foot.R"),
+        ("knee_ik.L", "lowerleg01.L"),
+        ("knee_ik.R", "lowerleg01.R"),
+    ]
+    moved_ik = False
+    for ik_name, target_name in ik_pairs:
+        ik_pb = pbones.get(ik_name)
+        tgt_pb = pbones.get(target_name)
+        if ik_pb is None or tgt_pb is None:
+            continue
+        rest_mat = ik_pb.bone.matrix_local
+        if ik_pb.parent is not None:
+            parent_mat = ik_pb.parent.matrix @ ik_pb.parent.bone.matrix_local.inverted() @ rest_mat
+        else:
+            parent_mat = rest_mat
+        ik_pb.location = parent_mat.inverted() @ tgt_pb.head
+        if "hand_ik" in ik_name or "foot_ik" in ik_name:
+            desired_world = tgt_pb.matrix.to_3x3()
+            ik_pb.rotation_quaternion = (parent_mat.to_3x3().inverted() @ desired_world).to_quaternion()
+        moved_ik = True
+
+
+    if moved_ik:
+        _refresh()

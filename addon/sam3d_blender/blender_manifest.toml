@@ -9,7 +9,7 @@ type = "add-on"
 
 website = "https://github.com/truedaniyyel/sam3d-blender"
 
-tags = ["Object", "Pose", "Animation"]
+tags = ["Object", "Animation", "Rigging"]
 
 blender_version_min = "4.2.0"
 
@@ -21,3 +21,4 @@ license = ["SPDX:GPL-3.0-or-later"]
 
 [permissions]
 files = "Import and export the pose JSON produced by sam3d-cli"
+network = "Download the SHA-256 verified model bundles"

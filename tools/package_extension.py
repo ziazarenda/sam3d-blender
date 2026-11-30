@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package the Blender extension into an installable zip.
+"""Package the Blender extension into an installable, self-contained zip.
 
 Blender 4.2+ installs extensions from a zip archive that contains the
 add-on package directory at the top level:
@@ -7,20 +7,38 @@ add-on package directory at the top level:
     sam3d_blender/
         blender_manifest.toml
         __init__.py
-        ...
+        bin/
+            sam3d-cli
+            libonnxruntime.so.1
+            ...
+
+This script bundles the engine binary plus every non-system shared library it
+needs into ``sam3d_blender/bin/`` and verifies the result runs in a pristine
+environment (no Pixi, no LD_LIBRARY_PATH), so an artist can install the zip
+into Blender and go.
 
 Usage:
-    pixi run package-extension
-    pixi run package-extension -- --out dist
+    pixi run package-extension                  # CPU + CUDA zips (if built)
+    pixi run package-extension -- --variant cpu
+    pixi run package-extension -- --variant cuda --with-cuda-runtime
+    pixi run package-extension -- --no-blender-build
+
+Requirements:
+    * a portable build tree:  pixi run build-portable   (or build-portable-cuda)
+      configured with -DSAM3D_PORTABLE=ON so the binary carries an $ORIGIN RPATH
+    * Blender 5.x on PATH for `blender --command extension build|validate`
+      (falls back to plain zipfile with a warning when Blender is missing)
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import zipfile
@@ -30,8 +48,39 @@ PACKAGE = ROOT / "addon" / "sam3d_blender"
 MANIFEST = PACKAGE / "blender_manifest.toml"
 
 # Written next to the package so the installed extension knows where the
-# engine checkout, the models and the built binary live.
+# engine checkout, the models and the bundled binary live.
 CONFIG_NAME = "sam3d_blender.json"
+
+SYSTEM_LIB_PREFIXES = ("/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/")
+
+# Libraries ONNX Runtime loads with dlopen(), so `ldd` never lists them.
+# The CUDA EP needs this set at runtime; libcuda.so.1 comes from the NVIDIA
+# driver and libnvcuextend* is optional - neither may ever be bundled.
+CUDA_ALWAYS = (
+    "libonnxruntime_providers_cuda.so*",
+    "libonnxruntime_providers_shared.so*",
+    "libcudart.so.12*",
+    "libcublas.so.12*",
+    "libcublasLt.so.12*",
+    "libcudnn.so.9*",
+    "libcudnn_graph.so.9*",
+    "libcudnn_heuristic.so.9*",
+    "libcudnn_ops.so.9*",
+    "libcudnn_engines_precompiled.so.9*",
+    "libcudnn_engines_runtime_compiled.so.9*",
+    "libnvrtc.so.12*",
+    "libnvrtc-builtins.so.12*",
+)
+CUDA_OPTIONAL = (
+    "libcudnn_adv.so.9*",
+    "libcudnn_cnn.so.9*",
+    "libcufft.so*",
+    "libcufftw.so*",
+    "libcusparse.so*",
+    "libcurand.so*",
+    "libnvJitLink.so*",
+)
+CUDA_EXCLUDED = ("libcuda.so*", "libnvcuextend*")
 
 
 def manifest_version() -> str:
@@ -48,50 +97,567 @@ def manifest_id() -> str:
     return match.group(1) if match else "sam3d_blender"
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", default=str(ROOT / "dist"))
-    args = parser.parse_args()
+# --------------------------------------------------------------------------- #
+# Locating and validating the engine binary
+# --------------------------------------------------------------------------- #
 
+
+def candidate_binaries(variant: str) -> list[pathlib.Path]:
+    suffix = "-cuda" if variant == "cuda" else ""
+    # The portable build tree first (it carries the $ORIGIN RPATH), then the
+    # regular tree as a fallback so the error message can explain the fix.
+    return [
+        ROOT / f"build-portable{suffix}" / "sam3d-cli",
+        ROOT / f"build{suffix}" / "sam3d-cli",
+    ]
+
+
+def run_help(binary: pathlib.Path) -> str:
+    try:
+        completed = subprocess.run(
+            [str(binary), "--help"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f"{binary} cannot be executed: {exc}")
+    return (completed.stdout or "") + (completed.stderr or "")
+
+
+def require_current(binary: pathlib.Path) -> None:
+    """Rejects binaries older than the persistent-worker feature.
+
+    A stale build silently packages an engine without ``--worker``; the addon
+    then falls back per run and the artist loses the model cache.  ``--help``
+    is cheap and lists every subcommand.
+    """
+    text = run_help(binary)
+    if "--worker" not in text:
+        raise SystemExit(
+            f"{binary} is stale (its --help does not list --worker).\n"
+            "Rebuild it with `pixi run build-portable`"
+            " (or `pixi run -e cuda build-portable-cuda`)."
+        )
+
+
+def rpath_of(binary: pathlib.Path) -> str:
+    try:
+        completed = subprocess.run(
+            ["readelf", "-d", str(binary)], capture_output=True, text=True, timeout=30
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    entries = []
+    for line in (completed.stdout or "").splitlines():
+        if "RPATH" in line or "RUNPATH" in line:
+            entries.append(line.split("[", 1)[-1].rsplit("]", 1)[0])
+    return ":".join(entries)
+
+
+def require_origin_rpath(binary: pathlib.Path) -> None:
+    rpath = rpath_of(binary)
+    if "$ORIGIN" in rpath:
+        return
+    patchelf = shutil.which("patchelf")
+    if patchelf:
+        print(f"Patching {binary.name} RPATH {rpath or '(none)'} -> $ORIGIN")
+        subprocess.run(
+            [patchelf, "--set-rpath", "$ORIGIN", str(binary)],
+            check=True,
+            capture_output=True,
+        )
+        if "$ORIGIN" in rpath_of(binary):
+            return
+    raise SystemExit(
+        f"{binary} has no $ORIGIN RPATH (found {rpath or '(none)'}), so it would "
+        "only run on the build machine.\n"
+        "Rebuild it as a portable build: `pixi run build-portable`"
+        " (CMake -DSAM3D_PORTABLE=ON)."
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Collecting the shared libraries
+# --------------------------------------------------------------------------- #
+
+
+def ldd_names(path: pathlib.Path) -> dict[str, str]:
+    """``{soname: resolved path}`` for one file, following no further."""
+    try:
+        completed = subprocess.run(
+            ["ldd", str(path)], capture_output=True, text=True, timeout=60
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f"ldd {path} failed: {exc}")
+
+    found: dict[str, str] = {}
+    missing: list[str] = []
+    for line in (completed.stdout or "").splitlines():
+        line = line.strip()
+        if "=>" not in line:
+            continue
+        name, _, rest = line.partition("=>")
+        name = name.strip()
+        rest = rest.split("(")[0].strip()
+        if not rest or rest == "not found":
+            if name not in ("linux-vdso.so.1",):
+                missing.append(name)
+            continue
+        found[name] = rest
+    if missing:
+        raise SystemExit(
+            f"ldd {path.name} cannot resolve: {', '.join(sorted(set(missing)))}"
+        )
+    return found
+
+
+def is_system(path: str) -> bool:
+    real = os.path.realpath(path)
+    return real.startswith(SYSTEM_LIB_PREFIXES)
+
+
+def collect_libraries(binary: pathlib.Path) -> dict[str, str]:
+    """Recursive ``ldd`` closure of `binary`, minus the system libraries.
+
+    glibc, ld-linux and the like stay on the target machine; everything that
+    comes out of the Pixi environment (ONNX Runtime, protobuf, absl, libstdc++
+    ...) travels inside the zip.
+    """
+    closure: dict[str, str] = {}
+    queue = [binary]
+    seen = {os.path.realpath(binary)}
+    while queue:
+        current = queue.pop()
+        for name, path in ldd_names(current).items():
+            if name in closure:
+                continue
+            real = os.path.realpath(path)
+            if is_system(path) or real in seen:
+                continue
+            closure[name] = path
+            seen.add(real)
+            queue.append(pathlib.Path(path))
+    return closure
+
+
+def cuda_library_dir() -> pathlib.Path:
+    """Where the CUDA runtime libraries live for this checkout."""
+    prefix = os.environ.get("CONDA_PREFIX", "")
+    if prefix:
+        lib = pathlib.Path(prefix, "lib")
+        if lib.is_dir() and any(lib.glob("libcudart.so.12*")):
+            return lib
+    candidate = ROOT / ".pixi" / "envs" / "cuda" / "lib"
+    if candidate.is_dir():
+        return candidate
+    raise SystemExit(
+        "Cannot find the CUDA environment libraries; run this through "
+        "`pixi run -e cuda ...` or pass --cuda-lib-dir."
+    )
+
+
+def gather_cuda_libraries(
+    lib_dir: pathlib.Path, with_optional: bool
+) -> dict[str, str]:
+    """CUDA runtime libraries that ONNX Runtime dlopen()s (invisible to ldd)."""
+    patterns = list(CUDA_ALWAYS)
+    if with_optional:
+        patterns += CUDA_OPTIONAL
+    found: dict[str, str] = {}
+    for pattern in patterns:
+        if any(part in pattern for part in CUDA_EXCLUDED):
+            continue
+        for match in sorted(lib_dir.glob(pattern)):
+            if match.is_symlink() and not match.exists():
+                continue
+            # Keep the soname the loader asks for (libcudart.so.12), not the
+            # fully versioned file name it resolves to.
+            real = match.resolve()
+            soname = soname_of(real) or match.name
+            if soname not in found:
+                found[soname] = str(real)
+    if not found:
+        raise SystemExit(f"No CUDA libraries matched in {lib_dir}")
+    return found
+
+
+_SONAME_CACHE: dict[str, str] = {}
+
+
+def soname_of(path: pathlib.Path) -> str:
+    key = str(path)
+    if key in _SONAME_CACHE:
+        return _SONAME_CACHE[key]
+    name = ""
+    try:
+        completed = subprocess.run(
+            ["readelf", "-d", key], capture_output=True, text=True, timeout=30
+        )
+        for line in (completed.stdout or "").splitlines():
+            if "SONAME" in line:
+                name = line.split("[", 1)[-1].rsplit("]", 1)[0]
+                break
+    except (OSError, subprocess.SubprocessError):
+        pass
+    _SONAME_CACHE[key] = name
+    return name
+
+
+def copy_libraries(bin_dir: pathlib.Path, libraries: dict[str, str]) -> int:
+    """Copies each library under the soname the loader looks up."""
+    total = 0
+    for name in sorted(libraries):
+        source = pathlib.Path(libraries[name])
+        target = bin_dir / name
+        if target.exists():
+            continue
+        shutil.copy2(source, target)
+        total += target.stat().st_size
+    return total
+
+
+# --------------------------------------------------------------------------- #
+# Verifying the staged package
+# --------------------------------------------------------------------------- #
+
+
+def verify_staged(bin_dir: pathlib.Path) -> None:
+    """Proves the staged engine runs with an empty environment.
+
+    ``env -i`` drops LD_LIBRARY_PATH, CONDA_PREFIX and every other crutch, so
+    only the binary's own $ORIGIN RPATH can satisfy its dependencies.
+    """
+    binary = bin_dir / "sam3d-cli"
+    binary.chmod(binary.stat().st_mode | 0o755)
+
+    for args in (["--help"], ["--providers"]):
+        try:
+            completed = subprocess.run(
+                ["env", "-i", str(binary), *args],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                cwd=str(bin_dir),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise SystemExit(f"Verification could not run {binary}: {exc}")
+        if completed.returncode != 0:
+            raise SystemExit(
+                f"`sam3d-cli {' '.join(args)}` failed in a clean environment "
+                f"(exit {completed.returncode}):\n"
+                f"{completed.stdout}\n{completed.stderr}"
+            )
+
+    completed = subprocess.run(
+        ["env", "-i", "ldd", str(binary)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    unresolved = [
+        line.strip()
+        for line in (completed.stdout or "").splitlines()
+        if "not found" in line
+    ]
+    if unresolved:
+        raise SystemExit(
+            "Libraries still missing in a clean environment:\n  "
+            + "\n  ".join(unresolved)
+        )
+
+    # The binary's RPATH also lists the build machine's library directory, so
+    # `ldd` here would happily fall back to it and hide a library the bundle
+    # is missing.  Every non-system library must resolve inside bin/ itself.
+    bin_real = os.path.realpath(bin_dir)
+    stray = []
+    for line in (completed.stdout or "").splitlines():
+        if "=>" not in line:
+            continue
+        _, _, rest = line.partition("=>")
+        path = rest.split("(")[0].strip()
+        if not path or path.startswith("linux-vdso"):
+            continue
+        real = os.path.realpath(path)
+        if is_system(real):
+            continue
+        if not real.startswith(bin_real + os.sep):
+            stray.append(f"{line.strip()} (expected inside {bin_dir})")
+    if stray:
+        raise SystemExit(
+            "These libraries were resolved outside the bundle, so the zip "
+            "would not run on another machine:\n  " + "\n  ".join(stray)
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Staging and building the archive
+# --------------------------------------------------------------------------- #
+
+
+def stage_package(
+    staged: pathlib.Path,
+    binary: pathlib.Path,
+    libraries: dict[str, str],
+    variant: str,
+    include_models: bool,
+) -> None:
+    if staged.exists():
+        shutil.rmtree(staged)
+    staged.mkdir(parents=True)
+
+    for path in sorted(PACKAGE.rglob("*")):
+        if not path.is_file() or "__pycache__" in path.parts:
+            continue
+        relative = path.relative_to(PACKAGE)
+        # bin/ is regenerated below from the chosen build; never inherit a
+        # stale manual copy from the source tree.
+        if relative.parts and relative.parts[0] == "bin":
+            continue
+        target = staged / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
+
+    bin_dir = staged / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(binary, bin_dir / "sam3d-cli")
+    (bin_dir / "sam3d-cli").chmod(0o755)
+    copy_libraries(bin_dir, libraries)
+
+    if include_models:
+        models = ROOT / "models"
+        if not models.is_dir():
+            raise SystemExit(f"--include-models given but {models} is missing")
+        shutil.copytree(
+            models, staged / "models", symlinks=True, dirs_exist_ok=True
+        )
+
+    (staged / CONFIG_NAME).write_text(
+        json.dumps(
+            {
+                "repo_root": str(ROOT),
+                "binary": "bin/sam3d-cli",
+                "variant": variant,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+def build_zip_blender(staged: pathlib.Path, archive: pathlib.Path) -> bool:
+    blender = shutil.which("blender")
+    if not blender:
+        return False
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    completed = subprocess.run(
+        [
+            blender,
+            "--background",
+            "--factory-startup",
+            "--quiet",
+            "--command",
+            "extension",
+            "build",
+            "--source-dir",
+            str(staged),
+            "--output-filepath",
+            str(archive),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if completed.returncode != 0 or not archive.is_file():
+        print(completed.stdout)
+        print(completed.stderr, file=sys.stderr)
+        raise SystemExit("blender --command extension build failed")
+    return True
+
+
+def build_zip_plain(staged: pathlib.Path, archive: pathlib.Path) -> None:
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as bundle:
+        for path in sorted(staged.rglob("*")):
+            if path.is_file():
+                info = zipfile.ZipInfo.from_file(path, path.relative_to(staged.parent))
+                # Keep the executable bit: Blender extracts with Python's
+                # zipfile, which honours external_attr.
+                bundle.writestr(info, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+
+
+def validate_zip(archive: pathlib.Path) -> None:
+    blender = shutil.which("blender")
+    if not blender:
+        return
+    completed = subprocess.run(
+        [
+            blender,
+            "--background",
+            "--factory-startup",
+            "--quiet",
+            "--command",
+            "extension",
+            "validate",
+            str(archive),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if completed.returncode != 0:
+        print(completed.stdout)
+        print(completed.stderr, file=sys.stderr)
+        raise SystemExit(f"blender extension validate failed for {archive}")
+    print(f"Validated {archive.name} with blender --command extension validate")
+
+
+def package(args: argparse.Namespace) -> int:
     if not MANIFEST.is_file():
         raise SystemExit(f"Missing {MANIFEST}")
 
-    out_dir = pathlib.Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     version = manifest_version()
-    archive = out_dir / f"{manifest_id()}-{version}.zip"
+    ext_id = manifest_id()
+    variants = ["cpu", "cuda"] if args.variant == "both" else [args.variant]
 
-    files = sorted(
-        path for path in PACKAGE.rglob("*")
-        if path.is_file() and "__pycache__" not in path.parts
-    )
-    if not files:
-        raise SystemExit(f"No files found in {PACKAGE}")
+    built = []
+    for variant in variants:
+        binary = (
+            pathlib.Path(args.binary).resolve()
+            if args.binary and variant == variants[0]
+            else None
+        )
+        if binary is None:
+            for candidate in candidate_binaries(variant):
+                if candidate.is_file():
+                    binary = candidate
+                    break
+        if binary is None:
+            if variant == "cuda" and args.variant == "both":
+                print(
+                    f"Skipping the CUDA zip: no build-cuda binary "
+                    f"(looked in {candidate_binaries('cuda')[0].parent}).",
+                    file=sys.stderr,
+                )
+                continue
+            looked = ", ".join(str(p) for p in candidate_binaries(variant))
+            raise SystemExit(
+                f"No sam3d-cli binary for the {variant} variant (looked in: "
+                f"{looked}).\nBuild it with `pixi run build-portable`"
+                " (or `pixi run -e cuda build-portable-cuda`)."
+            )
 
-    # Stage the package so the generated configuration does not end up in the
-    # source tree.
-    with tempfile.TemporaryDirectory(prefix="sam3d_extension_") as staging:
-        staged = pathlib.Path(staging) / PACKAGE.name
-        staged.mkdir(parents=True)
-        for path in files:
-            target = staged / path.relative_to(PACKAGE)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, target)
+        require_current(binary)
+        require_origin_rpath(binary)
 
-        (staged / CONFIG_NAME).write_text(
-            json.dumps({"repo_root": str(ROOT)}, indent=2) + "\n", encoding="utf-8"
+        libraries = collect_libraries(binary)
+        if variant == "cuda":
+            lib_dir = (
+                pathlib.Path(args.cuda_lib_dir)
+                if args.cuda_lib_dir
+                else cuda_library_dir()
+            )
+            libraries.update(
+                gather_cuda_libraries(lib_dir, args.with_cuda_runtime)
+            )
+            # The CUDA EP is dlopen()ed too; its own dependencies (cuBLAS,
+            # cuDNN, ...) must be reachable from the bundle.
+            for name in ("libonnxruntime_providers_cuda.so",):
+                source = libraries.get(name)
+                if source:
+                    libraries.update(
+                        {
+                            k: v
+                            for k, v in ldd_names(pathlib.Path(source)).items()
+                            if not is_system(v)
+                        }
+                    )
+
+        binary_size = binary.stat().st_size
+        lib_total = sum(
+            os.path.getsize(os.path.realpath(p)) for p in libraries.values()
+        )
+        print(
+            f"[{variant}] {binary} "
+            f"({binary_size / 1024 / 1024:.1f} MiB), "
+            f"{len(libraries)} libraries ({lib_total / 1024 / 1024:.1f} MiB)"
         )
 
-        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
-            for path in sorted(staged.rglob("*")):
-                if path.is_file():
-                    bundle.write(path, path.relative_to(staged.parent))
+        archive_name = f"{ext_id}-{version}-{variant}.zip"
+        archive = pathlib.Path(args.out) / archive_name
 
-    print(f"Wrote {archive} ({archive.stat().st_size / 1024:.1f} KiB)")
-    print(f"Baked repository root: {ROOT}")
+        with tempfile.TemporaryDirectory(prefix="sam3d_extension_") as staging:
+            staged = pathlib.Path(staging) / PACKAGE.name
+            stage_package(
+                staged,
+                binary,
+                libraries,
+                variant,
+                include_models=args.include_models,
+            )
+            verify_staged(staged / "bin")
+
+            if args.no_blender_build:
+                build_zip_plain(staged, archive)
+            elif not build_zip_blender(staged, archive):
+                print(
+                    "WARNING: blender not on PATH; built the zip with "
+                    "zipfile instead (no manifest validation).",
+                    file=sys.stderr,
+                )
+                build_zip_plain(staged, archive)
+
+        if not args.no_blender_build:
+            validate_zip(archive)
+
+        size = archive.stat().st_size / 1024 / 1024
+        print(f"Wrote {archive} ({size:.1f} MiB, variant={variant})")
+        built.append(archive)
+
+    if not built:
+        raise SystemExit("No package was built.")
     print("Install it in Blender with Edit > Preferences > Add-ons > Install from Disk")
     return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", default=str(ROOT / "dist"))
+    parser.add_argument(
+        "--variant",
+        choices=("cpu", "cuda", "both"),
+        default="both",
+        help="which engine build to bundle (default: both, CUDA skipped if unbuilt)",
+    )
+    parser.add_argument(
+        "--binary",
+        default="",
+        help="explicit sam3d-cli path (single variant only)",
+    )
+    parser.add_argument(
+        "--cuda-lib-dir",
+        default="",
+        help="directory holding the CUDA runtime libraries",
+    )
+    parser.add_argument(
+        "--with-cuda-runtime",
+        action="store_true",
+        help="also bundle the optional CUDA libraries (cuFFT, cuSPARSE, ...)",
+    )
+    parser.add_argument(
+        "--include-models",
+        action="store_true",
+        help="bundle models/ into the zip (adds ~1.8 GB; off by default)",
+    )
+    parser.add_argument(
+        "--no-blender-build",
+        action="store_true",
+        help="skip blender --command extension build and use plain zipfile",
+    )
+    args = parser.parse_args()
+
+    if args.binary and args.variant == "both":
+        parser.error("--binary requires a single --variant")
+    return package(args)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ import json
 import os
 import queue
 import shlex
+import shutil
 import subprocess
 import threading
 import time
@@ -20,6 +21,13 @@ from dataclasses import dataclass, field
 from typing import Sequence
 
 EXECUTABLE_NAME = "sam3d-cli"
+
+# The packaged extension carries the engine in sam3d_blender/bin/, next to the
+# shared libraries it needs; the binary's $ORIGIN RPATH points at them.
+BUNDLED_BIN_DIR = "bin"
+
+# The folders a models directory is recognised by.
+MODELS_ENTRIES = ("sam3d-body-vith", "detectors", "face-landmarker")
 
 # Markers that identify a sam3d-blender checkout.
 REPO_MARKERS = (
@@ -31,6 +39,24 @@ REPO_MARKERS = (
 
 class Sam3dError(RuntimeError):
     """Raised when the CLI cannot be run or reports a failure."""
+
+
+def bundled_binary() -> str:
+    """Path of the engine shipped inside the extension (it may not exist)."""
+    name = EXECUTABLE_NAME + (".exe" if os.name == "nt" else "")
+    return os.path.join(os.path.dirname(os.path.realpath(__file__)), BUNDLED_BIN_DIR, name)
+
+
+def ensure_executable(path: str) -> str:
+    """Restores the executable bit that extracting a zip drops (POSIX only)."""
+    if os.name == "posix" and os.path.isfile(path):
+        try:
+            mode = os.stat(path).st_mode
+            if mode & 0o111 != 0o111:
+                os.chmod(path, mode | 0o755)
+        except OSError:
+            pass
+    return path
 
 
 @dataclass
@@ -59,6 +85,7 @@ class Sam3dCli:
     provider: str = "cuda"
     verify_hashes: bool = True
     _env: dict = field(default_factory=dict, repr=False)
+    _process: subprocess.Popen | None = field(default=None, repr=False)
 
     # -- discovery ---------------------------------------------------------
 
@@ -70,7 +97,7 @@ class Sam3dCli:
             repo_root=root,
             timeout=max(10, int(getattr(prefs, "timeout", 180))),
             extra_args=getattr(prefs, "extra_args", "") or "",
-            provider=getattr(prefs, "provider", "cuda"),
+            provider=resolve_provider(prefs),
             verify_hashes=bool(getattr(prefs, "verify_hashes", True)),
         )
 
@@ -82,6 +109,19 @@ class Sam3dCli:
             cmd += shlex.split(self.extra_args)
         return cmd
 
+    def cancel(self) -> None:
+        """Kills the command that is currently running.
+
+        The next run starts a fresh process; the models are loaded again, so
+        a cancelled run costs the same as the first one.
+        """
+        proc = self._process
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:  # pragma: no cover - the process just died
+                pass
+
     def run(self, args: Sequence[str]) -> Sam3dResult:
         cmd = self.command(args)
         if not os.path.isfile(self.executable):
@@ -91,20 +131,28 @@ class Sam3dCli:
         env.update(self._env)
 
         try:
-            completed = subprocess.run(
+            process = subprocess.Popen(
                 cmd,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=self.timeout,
                 cwd=self.repo_root if os.path.isdir(self.repo_root) else None,
                 env=env,
             )
-        except subprocess.TimeoutExpired as exc:
-            raise Sam3dError(f"Inference timed out after {self.timeout} s") from exc
         except OSError as exc:
             raise Sam3dError(f"Cannot run the binary: {exc}") from exc
 
-        return Sam3dResult(completed.returncode, completed.stdout or "", completed.stderr or "")
+        self._process = process
+        try:
+            stdout, stderr = process.communicate(timeout=self.timeout)
+        except subprocess.TimeoutExpired as exc:
+            process.kill()
+            process.communicate()
+            raise Sam3dError(f"Inference timed out after {self.timeout} s") from exc
+        finally:
+            self._process = None
+
+        return Sam3dResult(process.returncode, stdout or "", stderr or "")
 
     def run_json(self, args: Sequence[str], output_path: str, extra_args: Sequence[str] = ()) -> dict:
         """Runs the CLI and loads the JSON document it wrote to `output_path`."""
@@ -175,11 +223,31 @@ class Sam3dCli:
         return {"output": output, "pose": pose}
 
     def face(self, image: str, output_path: str, face_models: str = "") -> dict:
-        args = ["--face", image]
+        """Runs the face pipeline and returns its JSON document.
+
+        The landmarks are always requested: the face preview draws them on
+        top of the reference image, so the artist can see what the pipeline
+        actually found before the blendshapes are applied.
+
+        The engine exits with 2 when it found no face at all; the document
+        it wrote is still valid then, so an empty result is reported as an
+        empty list of faces instead of as an error.
+        """
+        args = ["--face", image, "--landmarks"]
         if face_models:
             args += ["--face-models", face_models]
         args += ["--provider", self.provider]
-        return self.run_json(args, output_path)
+
+        result = self.run([*args, "--out", output_path])
+        if not os.path.isfile(output_path):
+            raise Sam3dError("Face inference failed: " + result.diagnostics)
+
+        with open(output_path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+
+        if result.returncode != 0 and not data.get("faces"):
+            raise Sam3dError("Face inference failed: " + result.diagnostics)
+        return data
 
 
 # ---------------------------------------------------------------------------
@@ -220,6 +288,10 @@ class _WorkerFailure(Exception):
     """The worker crashed, hung or broke the JSON-lines protocol."""
 
 
+class WorkerCancelled(Exception):
+    """The request was cancelled while it was running."""
+
+
 class WorkerHandle:
     """Owns one ``sam3d-cli --worker`` process and its JSON-lines protocol.
 
@@ -240,6 +312,7 @@ class WorkerHandle:
         self._last_activity = 0.0
         self._cold_load_ms = 0.0
         self._unsupported = False
+        self._cancel_generation = 0
 
     # -- state -------------------------------------------------------------
 
@@ -253,8 +326,8 @@ class WorkerHandle:
         return self._cold_load_ms
 
     def status(self) -> str:
-        """``"Loaded"`` while the models are resident, ``"Idle"`` otherwise."""
-        return "Loaded" if self.running else "Idle"
+        """``"Loaded"`` while the models are resident, ``"Unloaded"`` otherwise."""
+        return "Loaded" if self.running else "Unloaded"
 
     def idle_seconds(self):
         """Seconds since the last completed request, or None when stopped."""
@@ -396,6 +469,29 @@ class WorkerHandle:
                 pass
         self._forget()
 
+    def cancel(self) -> None:
+        """Drops a running request.
+
+        The worker process is killed, so the pending request fails at once
+        instead of waiting for the timeout.  The next request starts a fresh
+        worker.
+
+        The cancellation is remembered in a generation counter: every request
+        captures the counter when it starts, so a request that is cancelled
+        before it even reaches the worker - or that is still winding down
+        while the next one starts - is never mistaken for a fresh run.
+        """
+        self._cancel_generation += 1
+        self._kill()
+
+    def generation(self) -> int:
+        """The current cancellation generation.
+
+        A caller captures it before it starts a request and hands it to
+        :meth:`infer`, so that a cancel that arrives in between is not lost.
+        """
+        return self._cancel_generation
+
     def _kill(self) -> None:
         """Forces the worker down after a crash or hang."""
         proc = self._proc
@@ -472,13 +568,17 @@ class WorkerHandle:
         return fallback
 
     def _request(self, payload: dict, timeout: int) -> dict:
+        proc = self._proc
+        if proc is None:
+            raise _WorkerFailure("the worker is not running")
+
         self._next_id += 1
         request_id = self._next_id
         payload = dict(payload, id=request_id)
 
         try:
-            self._proc.stdin.write(json.dumps(payload) + "\n")
-            self._proc.stdin.flush()
+            proc.stdin.write(json.dumps(payload) + "\n")
+            proc.stdin.flush()
         except (OSError, ValueError) as exc:
             raise _WorkerFailure(f"cannot write to the worker: {exc}") from exc
 
@@ -501,11 +601,19 @@ class WorkerHandle:
         bbox: Sequence[float] | None = None,
         mask_offscreen: bool = False,
         makehuman: bool = True,
+        generation: int | None = None,
     ) -> dict:
-        """Runs one body inference, restarting the worker at most once."""
+        """Runs one body inference, restarting the worker at most once.
+
+        `generation` is the cancellation generation the caller captured when
+        it started the request; a cancel that arrives in the meantime ends
+        the request instead of letting it restart the worker.
+        """
         if self._unsupported:
             raise WorkerUnsupported("the sam3d-cli binary does not support --worker")
 
+        if generation is None:
+            generation = self._cancel_generation
         options = {"makehuman": bool(makehuman), "mask_offscreen": bool(mask_offscreen)}
         if bbox is not None:
             options["bbox"] = [float(v) for v in bbox]
@@ -513,13 +621,21 @@ class WorkerHandle:
 
         failure: _WorkerFailure | None = None
         for _attempt in range(2):
+            if self._cancel_generation != generation:
+                raise WorkerCancelled("the request was cancelled")
+
             try:
                 self._ensure_running(settings)
                 response = self._request(payload, settings.timeout)
             except _WorkerFailure as exc:
                 failure = exc
                 self._kill()
+                if self._cancel_generation != generation:
+                    raise WorkerCancelled("the request was cancelled") from exc
                 continue
+
+            if self._cancel_generation != generation:
+                raise WorkerCancelled("the request was cancelled")
 
             if response.get("ok") is not True:
                 # The worker answered: a bad request is not retried.
@@ -537,19 +653,27 @@ WORKER = WorkerHandle()
 atexit.register(WORKER.stop)
 
 
-def model_paths(root: str):
-    """The bundle, manifest, detector manifest and face model directory."""
-    bundle = os.path.join(root, "models", "sam3d-body-vith", "weights")
-    manifest = os.path.join(root, "models", "sam3d-body-vith", "metadata", "manifest.json")
-    detector = os.path.join(root, "models", "detectors", "manifest.json")
-    face_models = os.path.join(root, "models", "face-landmarker")
+def model_paths(models_root: str):
+    """The bundle, manifest, detector manifest and face model directory.
+
+    `models_root` is the folder that holds ``sam3d-body-vith/``,
+    ``detectors/`` and ``face-landmarker/`` - see :func:`models_dir` for how
+    it is discovered.  An empty root means "nothing configured": every path
+    comes back empty instead of a cwd-relative one that could match by luck.
+    """
+    if not models_root:
+        return "", "", "", ""
+    bundle = os.path.join(models_root, "sam3d-body-vith", "weights")
+    manifest = os.path.join(models_root, "sam3d-body-vith", "metadata", "manifest.json")
+    detector = os.path.join(models_root, "detectors", "manifest.json")
+    face_models = os.path.join(models_root, "face-landmarker")
     return bundle, manifest, detector, face_models
 
 
 def worker_settings(prefs, *, scene_settings) -> WorkerSettings:
     """The worker configuration for the current preferences and scene settings."""
     runner = Sam3dCli.from_preferences(prefs)
-    bundle, manifest, detector, face_models = model_paths(runner.repo_root)
+    bundle, manifest, detector, face_models = model_paths(models_dir(prefs))
     return WorkerSettings(
         executable=runner.executable,
         repo_root=runner.repo_root,
@@ -685,16 +809,180 @@ def repo_root(prefs) -> str:
     return os.path.abspath(os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, os.pardir))
 
 
+def _abspath(path: str) -> str:
+    """Expands Blender's ``//``-relative paths without importing bpy eagerly."""
+    if not path:
+        return ""
+    if path.startswith("//"):
+        try:
+            import bpy
+
+            return bpy.path.abspath(path)
+        except Exception:  # noqa: BLE001 - cli.py also loads outside Blender
+            return os.path.abspath(path)
+    return os.path.abspath(os.path.expanduser(path))
+
+
+def _has_models_entries(path: str) -> bool:
+    if not path or not os.path.isdir(path):
+        return False
+    return any(os.path.isdir(os.path.join(path, name)) for name in MODELS_ENTRIES)
+
+
+def models_dir(prefs) -> str:
+    """The folder that holds the model bundles.
+
+    Order: the **Models folder** preference (both the folder itself and a
+    checkout picked by mistake are accepted), the ``models/`` directory of a
+    detected checkout, then ``sam3d_blender/models/`` shipped with the
+    extension.  Returns "" when nothing is configured, so the status line can
+    tell the user what to do.
+    """
+    configured = _abspath(getattr(prefs, "models_root", "") or "")
+    if configured:
+        if _has_models_entries(configured):
+            return configured
+        nested = os.path.join(configured, "models")
+        if _has_models_entries(nested):
+            return nested
+        # Keep the user's choice: the status line reports it as missing
+        # instead of silently running with somebody else's models.
+        return configured
+
+    checkout = os.path.join(repo_root(prefs), "models")
+    if _has_models_entries(checkout):
+        return checkout
+
+    bundled = os.path.join(os.path.dirname(os.path.realpath(__file__)), "models")
+    return bundled if _has_models_entries(bundled) else ""
+
+
+def detect_models_root() -> str:
+    """Searches the usual places for an existing models folder."""
+    for candidate in candidate_roots():
+        if not candidate:
+            continue
+        if _has_models_entries(candidate):
+            return os.path.abspath(candidate)
+        nested = os.path.join(candidate, "models")
+        if _has_models_entries(nested):
+            return os.path.abspath(nested)
+
+    bundled = os.path.join(os.path.dirname(os.path.realpath(__file__)), "models")
+    if _has_models_entries(bundled):
+        return bundled
+    return ""
+
+
+def binary_source(prefs, binary: str) -> str:
+    """Where the resolved engine comes from: ``bundled``, ``checkout`` or ``custom``."""
+    if getattr(prefs, "executable", "") == "custom" or not binary:
+        return "custom"
+    if os.path.realpath(binary) == os.path.realpath(bundled_binary()):
+        return "bundled"
+    return "checkout"
+
+
+_CAPABILITIES: dict = {}
+_GPU_PRESENT: list = [None]
+
+
+def binary_capabilities(binary: str) -> dict:
+    """``{"providers": [...]}`` reported by the engine, cached per build.
+
+    Probing spawns the binary, so the result is keyed on its path, mtime and
+    size and the panel status can afford to ask for it on every redraw.
+    """
+    try:
+        stat = os.stat(binary)
+    except OSError:
+        return {"providers": []}
+    key = (os.path.realpath(binary), stat.st_mtime_ns, stat.st_size)
+    cached = _CAPABILITIES.get(key)
+    if cached is not None:
+        return cached
+
+    providers: list = []
+    try:
+        completed = subprocess.run(
+            [binary, "--providers"], capture_output=True, text=True, timeout=30
+        )
+        text = (completed.stdout or "") + (completed.stderr or "")
+        providers = [
+            line.strip().lstrip("-").strip()
+            for line in text.splitlines()
+            if line.strip().startswith("-")
+        ]
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    result = {"providers": providers}
+    _CAPABILITIES[key] = result
+    return result
+
+
+def gpu_present() -> bool:
+    """Best-effort check for an NVIDIA GPU the CUDA provider could use."""
+    if _GPU_PRESENT[0] is not None:
+        return _GPU_PRESENT[0]
+
+    found = False
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        try:
+            found = (
+                subprocess.run(
+                    [smi, "--query-gpu=name", "--format=csv,noheader"],
+                    capture_output=True,
+                    timeout=10,
+                ).returncode
+                == 0
+            )
+        except (OSError, subprocess.SubprocessError):
+            found = False
+    if not found and os.name == "posix":
+        found = any(
+            os.path.exists(path)
+            for path in (
+                "/usr/lib/libcuda.so.1",
+                "/usr/lib64/libcuda.so.1",
+                "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+            )
+        )
+    _GPU_PRESENT[0] = found
+    return found
+
+
+def resolve_provider(prefs) -> str:
+    """Turns the ``auto`` provider into ``cuda`` or ``cpu``.
+
+    CUDA is only chosen when the binary actually reports the CUDA execution
+    provider *and* the machine has an NVIDIA driver, so a CPU build on a GPU
+    machine - or a GPU build on a laptop without one - both just work.
+    """
+    choice = getattr(prefs, "provider", "auto") or "auto"
+    if choice != "auto":
+        return choice
+
+    providers = binary_capabilities(find_executable(prefs, repo_root(prefs)))["providers"]
+    if "CUDAExecutionProvider" in providers and gpu_present():
+        return "cuda"
+    return "cpu"
+
+
 def describe_setup(prefs) -> dict:
     """Everything the panel and the preferences page need to show the user."""
     root = repo_root(prefs)
     binary = find_executable(prefs, root)
-    bundle, manifest, detector, face_models = model_paths(root)
+    models = models_dir(prefs)
+    bundle, manifest, detector, face_models = model_paths(models)
 
     return {
         "root": root,
         "binary": binary,
         "binary_ok": os.path.isfile(binary),
+        "binary_source": binary_source(prefs, binary),
+        "models_root": models,
         "bundle": bundle,
         "bundle_ok": os.path.isdir(bundle),
         "manifest_ok": os.path.isfile(manifest),
@@ -710,30 +998,59 @@ def setup_problems(prefs) -> list:
     problems = []
 
     if not status["binary_ok"]:
-        problems.append(
-            f"The sam3d-cli binary was not found at {status['binary']}. "
-            "Build it with `pixi run build` (or `pixi run -e cuda build-cuda`) "
-            "or point the Binary setting at an existing executable."
-        )
+        if status["binary_source"] == "bundled":
+            problems.append(
+                "The bundled sam3d-cli engine is missing at "
+                f"{status['binary']}. Reinstall the extension with "
+                "Edit > Preferences > Add-ons > Install from Disk."
+            )
+        else:
+            problems.append(
+                f"The sam3d-cli binary was not found at {status['binary']}. "
+                "Build it with `pixi run build-portable` (or `pixi run build`) "
+                "or point the Binary setting at an existing executable."
+            )
     if not status["bundle_ok"]:
         problems.append(
             f"The SAM 3D Body model bundle is missing at {status['bundle']}. "
-            "Download it with `pixi run download-full`."
+            "Press Download Models in the preferences, or point the Models "
+            "folder at an existing models/ directory."
         )
     if not status["face_models_ok"]:
         problems.append(
             f"The face models are missing at {status['face_models']}. "
-            "Download them with `pixi run download-face`."
+            "Press Download Models in the preferences."
         )
 
     return problems
 
 
 def find_executable(prefs, root: str) -> str:
-    choice = getattr(prefs, "executable", "cuda")
+    """The engine to run: a custom path, the bundled one or a checkout build."""
+    choice = getattr(prefs, "executable", "auto") or "auto"
     if choice == "custom":
         custom = getattr(prefs, "custom_executable", "") or ""
         if custom:
             return os.path.abspath(custom)
+
+    bundled = bundled_binary()
+    if choice == "auto":
+        for candidate in (
+            bundled,
+            os.path.join(root, "build-cuda", EXECUTABLE_NAME) if root else "",
+            os.path.join(root, "build", EXECUTABLE_NAME) if root else "",
+        ):
+            if candidate and os.path.isfile(candidate):
+                return ensure_executable(candidate)
+        return ensure_executable(bundled)
+
     folder = "build" if choice == "cpu" else "build-cuda"
-    return os.path.join(root, folder, EXECUTABLE_NAME)
+    checkout = os.path.join(root, folder, EXECUTABLE_NAME) if root else ""
+    if checkout and os.path.isfile(checkout):
+        return ensure_executable(checkout)
+
+    # A packaged install has no checkout to build from: use the engine the
+    # extension shipped with instead of failing on a path that never exists.
+    if os.path.isfile(bundled):
+        return ensure_executable(bundled)
+    return checkout or bundled
