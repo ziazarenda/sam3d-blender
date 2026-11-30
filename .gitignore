@@ -1,6 +1,8 @@
 .pixi/
 build/
 build-cuda/
+build-portable/
+build-portable-cuda/
 cmake-build-*/
 models/
 __pycache__/
@@ -8,3 +10,4 @@ __pycache__/
 .idea/
 dist/
 addon/*.zip
+addon/sam3d_blender/bin/

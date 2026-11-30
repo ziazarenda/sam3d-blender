@@ -207,6 +207,39 @@ _TOE_REST_DATA = (
     pathlib.Path(__file__).with_name("data") / "makehuman_mixamo_toes.json"
 )
 
+# The anatomical segments of the source skeleton.
+#
+# A segment is the group of source bones that describe one anatomical segment
+# of the body: the clavicle and the shoulder bone, the two bones of an upper
+# arm, the two bones of a thigh and so on.  The retargeter emits the *same*
+# world rotation for every bone of a segment, because the MHR skeleton has
+# one joint where the MakeHuman rig has two bones.
+#
+# A target rig represents a segment either with a single bone - the Rigify
+# ``upper_arm_fk`` control and the Mixamo ``LeftArm`` bone both span a whole
+# segment - or with every bone of it, which is what the MakeHuman rig does.
+# The table below lists the source bones of every segment; the target bones
+# are the ones those sources are mapped onto, so the same table serves every
+# preset and every rig can represent a segment the way it likes.
+#
+# The chain of a segment is what the bone of a target rig follows: the chord
+# from the head of the first bone of the segment to the tail of the last one.
+# A MakeHuman bone therefore aims at the chord of its segment exactly like
+# the single control of a Rigify or Mixamo rig, so the three presets end up
+# with the same world space directions.
+SEGMENT_CHAINS = {
+    "clavicle.L": ("clavicle.L", "shoulder01.L"),
+    "clavicle.R": ("clavicle.R", "shoulder01.R"),
+    "upperarm.L": ("upperarm01.L", "upperarm02.L"),
+    "upperarm.R": ("upperarm01.R", "upperarm02.R"),
+    "lowerarm.L": ("lowerarm01.L", "lowerarm02.L"),
+    "lowerarm.R": ("lowerarm01.R", "lowerarm02.R"),
+    "upperleg.L": ("upperleg01.L", "upperleg02.L"),
+    "upperleg.R": ("upperleg01.R", "upperleg02.R"),
+    "lowerleg.L": ("lowerleg01.L", "lowerleg02.L"),
+    "lowerleg.R": ("lowerleg01.R", "lowerleg02.R"),
+}
+
 # The bones whose rest orientation is a convention of the rig instead of an
 # anatomical direction.  The root bone of the MakeHuman rig lies flat at the
 # pelvis and points forward while the Rigify root stands upright, and the
@@ -229,24 +262,42 @@ ROOT_HEIGHT_CARRIERS = ("root", "mixamorig:Hips")
 # bone is the pelvis.
 ROOT_HEIGHT_REFERENCES = ("root", "torso", "mixamorig:Hips")
 
-# How far above the origin a pelvis has to be.  A bone at this height is
-# standing on the floor rather than in the body, so its own height is not
-# where the body is and measuring from it would throw the character into the
-# air.
+# How far above the floor of the rig a pelvis has to be.  A bone at this
+# height is standing on the floor rather than in the body, so its own
+# height is not where the body is and measuring from it would throw the
+# character into the air.
 _ROOT_HEIGHT_MIN = 0.1
+
+
+def rest_floor(bones) -> float:
+    """The lowest point of the rig in its rest pose.
+
+    The floor of a rig is not the origin of the file: Blender's Rigify
+    human stands on z=0 while MPFB2 builds its Mixamo rig around the hips,
+    with its feet a good 80 cm below the origin.  Everything that has to
+    know where the ground is uses this, not the origin.
+    """
+    lowest = None
+    for bone in bones or ():
+        for value in (bone.head_local.z, bone.tail_local.z):
+            if lowest is None or value < lowest:
+                lowest = value
+    return 0.0 if lowest is None else lowest
 
 
 def root_height_reference(bones) -> str | None:
     """The bone whose rest head marks the pelvis height, or None.
 
     `bones` is the bone collection of the target armature.  The first
-    candidate that exists and is not standing on the floor wins; when none
-    does there is nothing to measure the height from, and the pose is left
-    where the rig puts it instead of being moved off its own origin.
+    candidate that exists and does not stand on the floor of the rig wins;
+    when none does there is nothing to measure the height from, and the pose
+    is left where the rig puts it instead of being moved off its own
+    origin.
     """
+    floor = rest_floor(bones)
     for name in ROOT_HEIGHT_REFERENCES:
         bone = bones.get(name) if bones is not None else None
-        if bone is not None and abs(bone.head_local.z) > _ROOT_HEIGHT_MIN:
+        if bone is not None and bone.head_local.z > floor + _ROOT_HEIGHT_MIN:
             return name
     return None
 
@@ -260,7 +311,9 @@ def root_height_carrier(bones) -> str | None:
     return None
 
 _source_rest_cache: dict | None = None
+_makehuman_rest_cache: dict | None = None
 _mixamo_rest_cache: dict | None = None
+_global_position_cache: dict | None = None
 
 
 def _load_rest_data(path) -> dict:
@@ -273,17 +326,19 @@ def _load_rest_data(path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _collect_positions(data: dict) -> dict:
+def _collect_positions(data: dict, include_global: bool = False) -> dict:
     """The validated bone positions of a rest data file.
 
     ``{bone: ((hx, hy, hz), (tx, ty, tz))}``.  The bones whose direction is
     a convention of the rig instead of an anatomical direction (see
     ``_GLOBAL_SOURCE_BONES``) are left out, because aiming a target bone at
     them would follow the reference rig's convention rather than the body.
+    `include_global` keeps them anyway; their *position* still marks the
+    pelvis, which is what the root height is measured from.
     """
     positions: dict = {}
     for name, values in (data.get("positions") or {}).items():
-        if name in _GLOBAL_SOURCE_BONES:
+        if not include_global and name in _GLOBAL_SOURCE_BONES:
             continue
         if (
             isinstance(values, list)
@@ -296,11 +351,31 @@ def _collect_positions(data: dict) -> dict:
     return positions
 
 
+def global_positions() -> dict:
+    """The rest positions of the bones whose direction is a rig convention.
+
+    The root and the pelvis bones are excluded from the source positions -
+    their direction says nothing about the body - but their *position* marks
+    the pelvis, which is what the root height is measured from.
+    """
+    global _global_position_cache
+    if _global_position_cache is None:
+        data = _load_rest_data(_REST_DATA)
+        _global_position_cache = {
+            name: values
+            for name, values in _collect_positions(data, include_global=True).items()
+            if name in _GLOBAL_SOURCE_BONES
+        }
+
+    return dict(_global_position_cache)
+
+
 def source_rig_data() -> dict:
     """The reference MakeHuman rig: rest orientations and bone positions.
 
     Returns ``{"orientations": {bone: (w, x, y, z)},
-    "positions": {bone: ((hx, hy, hz), (tx, ty, tz))}}``.  The deltas of the
+    "positions": {bone: ((hx, hy, hz), (tx, ty, tz))},
+    "segments": {segment: (source bone, ...)}}``.  The deltas of the
     retargeter are relative to the rest orientations of that rig.  A rig that
     rests in a different pose than MakeHuman - a Rigify human in the T-pose
     for example - uses the source bone positions to follow the source
@@ -329,9 +404,41 @@ def source_rig_data() -> dict:
         positions = _collect_positions(data)
         positions.update(_collect_positions(_load_rest_data(_TOE_REST_DATA)))
 
-        _source_rest_cache = {"orientations": orientations, "positions": positions}
+        _source_rest_cache = {
+            "orientations": orientations,
+            "positions": positions,
+            "segments": dict(SEGMENT_CHAINS),
+        }
 
     return _source_rest_cache
+
+
+def makehuman_source_rig_data() -> dict:
+    """The reference MakeHuman rig with the segment chains and the chord
+    prediction switched on.
+
+    The MakeHuman rig keeps every bone of an anatomical segment, so its
+    bones are aimed at the chord of their segment - the same direction the
+    single control of a Rigify or Mixamo rig follows.  Without that the
+    shoulder and the thigh of a MakeHuman character would point twenty and
+    fourteen degrees away from the reference rig.
+    """
+    global _makehuman_rest_cache
+    if _makehuman_rest_cache is None:
+        source = source_rig_data()
+        _makehuman_rest_cache = {
+            "orientations": dict(source.get("orientations") or {}),
+            "positions": dict(source.get("positions") or {}),
+            "segments": dict(source.get("segments") or {}),
+            "predicted_chord": True,
+        }
+
+    return {
+        "orientations": dict(_makehuman_rest_cache["orientations"]),
+        "positions": dict(_makehuman_rest_cache["positions"]),
+        "segments": dict(_makehuman_rest_cache["segments"]),
+        "predicted_chord": bool(_makehuman_rest_cache["predicted_chord"]),
+    }
 
 
 def mixamo_source_rig_data() -> dict:
@@ -349,12 +456,14 @@ def mixamo_source_rig_data() -> dict:
         _mixamo_rest_cache = {
             "orientations": dict(source.get("orientations") or {}),
             "positions": dict(source.get("positions") or {}),
+            "segments": dict(source.get("segments") or {}),
             "predicted_chord": True,
         }
 
     return {
         "orientations": dict(_mixamo_rest_cache["orientations"]),
         "positions": dict(_mixamo_rest_cache["positions"]),
+        "segments": dict(_mixamo_rest_cache["segments"]),
         "predicted_chord": bool(_mixamo_rest_cache["predicted_chord"]),
     }
 
@@ -408,7 +517,11 @@ def stem(name: str) -> tuple:
 
 
 def load_custom_mapping(text: str) -> dict:
-    """Parses a user supplied JSON bone mapping."""
+    """Parses a user supplied JSON bone mapping.
+
+    The value of a source bone is either the name of a target bone or a
+    list of names, when one source bone drives several controls.
+    """
     if not text or not text.strip():
         return {}
     try:
@@ -423,6 +536,10 @@ def load_custom_mapping(text: str) -> dict:
     for source, target in data.items():
         if isinstance(target, str):
             mapping[str(source)] = target
+        elif isinstance(target, (list, tuple)):
+            names = [str(name) for name in target if isinstance(name, str)]
+            if names:
+                mapping[str(source)] = names if len(names) > 1 else names[0]
     return mapping
 
 
@@ -771,6 +888,39 @@ def resolve(
     available = set(target_bones)
     mapping = {source: source for source in source_bones if source in available}
     return _expand_forefoot(mapping, target_bones)
+
+
+def suggest_bone_map(target_bones: Iterable[str], preset: str = "auto") -> dict:
+    """A starting point for a custom bone map.
+
+    The result maps every source bone the retargeter emits onto the target
+    bone that is most likely to be the one: the preset's own table first,
+    then the name based matcher.  A source bone without a match keeps its own
+    name as a placeholder, so the template shows every bone that has to be
+    looked at instead of hiding the ones that were not found.
+
+    A target name that does not exist in the rig is simply ignored by the
+    pose applier, so the template is safe to use as it is.
+    """
+    target_bones = list(target_bones)
+    suggested: dict = {}
+
+    if preset and preset != "custom":
+        try:
+            suggested.update(resolve(preset, MAKEHUMAN_BONES, target_bones))
+        except ValueError:  # pragma: no cover - a broken custom map
+            pass
+
+    for source, target in resolve("auto", MAKEHUMAN_BONES, target_bones).items():
+        suggested.setdefault(source, target)
+
+    template: dict = {}
+    for source in MAKEHUMAN_BONES:
+        value = suggested.get(source, source)
+        if isinstance(value, (list, tuple)):
+            value = list(value)
+        template[source] = value
+    return template
 
 
 def enable_fk(armature) -> int:
