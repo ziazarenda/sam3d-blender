@@ -67,7 +67,8 @@ def _map_row(layout, settings, prop: str, target: str):
     row = layout.row(align=True)
     row.scale_y = BUTTON_SCALE_Y
     op = row.operator("sam3d.select_map_file", text="Browse", icon="FILE_FOLDER")
-    op.target = target
+    if op is not None:
+        op.target = target
     if target == "bone":
         row.operator("sam3d.new_bone_map", text="New Template", icon="ADD")
     else:

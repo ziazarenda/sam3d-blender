@@ -1890,6 +1890,7 @@ class _MockLayout:
             hasattr(bpy.ops, idname.split(".")[0]),
             f"the panel calls the unknown operator {idname!r}",
         )
+        return type("_MockOperatorProps", (), {})()
 
     def row(self, **kwargs):
         return self
