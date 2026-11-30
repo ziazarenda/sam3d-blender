@@ -8,7 +8,7 @@ import bpy
 from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
 
 from . import cli
-from .ui import BUTTON_SCALE_Y, INPUT_SCALE_Y
+from .ui import BUTTON_SCALE_Y, INPUT_SCALE_Y, wrapped_labels
 
 
 class SAM3D_AP_preferences(bpy.types.AddonPreferences):
@@ -200,7 +200,7 @@ class SAM3D_AP_preferences(bpy.types.AddonPreferences):
 
         for problem in problems:
             box = layout.box()
-            box.label(text=problem, icon="ERROR")
+            wrapped_labels(box, problem, icon="ERROR", width=80)
 
         # Everything that is only needed for development hides behind a
         # disclosure triangle.

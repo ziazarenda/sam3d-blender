@@ -48,10 +48,6 @@ COLOR_MEDIUM = (1.00, 0.80, 0.05, 1.0)
 COLOR_LOW = (1.00, 0.12, 0.08, 1.0)
 COLOR_BOX = (1.00, 1.00, 1.00, 0.85)
 
-# The spine is not part of the 2D keypoints, so it is projected from the 3D
-# joints of the model; it gets its own colour so that it stands out from the
-# confidence coloured skeleton.
-COLOR_SPINE = (0.20, 0.55, 1.00, 1.0)
 COLOR_FACE = (1.00, 0.45, 0.85, 1.0)
 
 LEGEND = (
@@ -203,6 +199,7 @@ def _read_pixels(path: str, max_size: int = PREVIEW_MAX_SIZE):
 
         buffer = np.empty(width * height * 4, dtype=np.float32)
         image.pixels.foreach_get(buffer)
+        np.clip(buffer, 0.0, 1.0, out=buffer)
         return (
             buffer.reshape(height, width, 4),
             width,
@@ -432,43 +429,31 @@ def _project_mhr_joints(output: dict, image_width: int, image_height: int):
     return points
 
 
-def _catmull_rom(p0, p1, p2, p3, t: float):
-    """One point of a Catmull-Rom spline."""
-    t2 = t * t
-    t3 = t2 * t
-    return tuple(
-        0.5
-        * (
-            2.0 * b
-            + (-a + c) * t
-            + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2
-            + (-a + 3.0 * b - 3.0 * c + d) * t3
-        )
-        for a, b, c, d in zip(p0, p1, p2, p3)
-    )
-
-
-def _smooth_path(points: list, samples: int = 12) -> list:
-    """A smooth curve through the points."""
-    if len(points) < 3:
-        return list(points)
-
-    # The spline needs a point before the first and after the last one.
-    padded = [points[0]] + list(points) + [points[-1]]
-    result: list = []
-    for index in range(len(padded) - 3):
-        p0, p1, p2, p3 = padded[index : index + 4]
-        for step in range(samples):
-            result.append(_catmull_rom(p0, p1, p2, p3, step / float(samples)))
-    result.append(points[-1])
-    return result
+def _point_confidence(x: float, y: float, image_width: int, image_height: int, bbox: list, det_score: float) -> float:
+    if not math.isfinite(x) or not math.isfinite(y):
+        return 0.0
+    max_x, max_y = float(max(1, image_width - 1)), float(max(1, image_height - 1))
+    img_m = max(8.0, 0.05 * float(min(image_width, image_height)))
+    img_o = math.hypot(max(-x, x - max_x, 0.0), max(-y, y - max_y, 0.0))
+    if img_o >= img_m:
+        return 0.0
+    conf = max(0.0, min(1.0, det_score)) * (1.0 - img_o / img_m)
+    if len(bbox) == 4:
+        bx1, by1, bx2, by2 = (float(v) for v in bbox)
+        bx1, bx2, by1, by2 = min(bx1, bx2), max(bx1, bx2), min(by1, by2), max(by1, by2)
+        box_m = max(8.0, 0.30 * math.hypot(bx2 - bx1, by2 - by1))
+        box_o = math.hypot(max(bx1 - x, x - bx2, 0.0), max(by1 - y, y - by2, 0.0))
+        if box_o >= box_m:
+            return 0.0
+        conf *= 1.0 - box_o / box_m
+    return max(0.0, min(1.0, conf))
 
 
 def _draw_overlay(pixels, width: int, height: int, scale_x: float, scale_y: float,
                   output: dict) -> None:
     """Draws the skeleton, the joints and the person box onto the image."""
     keypoints, confidence, pairs, bbox = _overlay_data(output)
-    if not keypoints:
+    if not keypoints and len(bbox) != 4:
         return
 
     radius = max(1.0, min(width, height) / 160.0)
@@ -490,6 +475,9 @@ def _draw_overlay(pixels, width: int, height: int, scale_x: float, scale_y: floa
             max(1.0, radius * 0.6),
             COLOR_BOX,
         )
+
+    if not keypoints:
+        return
 
     for pair in pairs:
         if len(pair) < 2:
@@ -524,23 +512,20 @@ def _draw_overlay(pixels, width: int, height: int, scale_x: float, scale_y: floa
         _stamp(pixels, center[0], center[1], radius * 1.15, color)
 
 
-def _draw_spine(pixels, width: int, height: int, scale_x: float, scale_y: float,
-                output: dict, source_width: int, source_height: int) -> None:
-    """Draws the projected spine of the model onto the image."""
+def _draw_spine(pixels, width: int, height: int, scale_x: float, scale_y: float, output: dict, source_width: int, source_height: int) -> None:
     points = _project_mhr_joints(output, source_width, source_height)
     if len(points) < 2:
         return
-
+    dets = output.get("detections") or []
+    bbox = (dets[0].get("bbox_xyxy") or []) if dets else []
+    det_score = float(dets[0].get("score", 1.0)) if dets else 1.0
     radius = max(1.0, min(width, height) / 160.0)
-
-    def to_pixels(x: float, y: float):
-        return (x * scale_x, height - 1.0 - y * scale_y)
-
-    curve = _smooth_path([to_pixels(x, y) for x, y in points])
-    _draw_polyline(pixels, curve, radius * 0.8, COLOR_SPINE)
-    for point in curve:
-        _stamp(pixels, point[0], point[1], radius * 1.1, COLOR_SPINE)
-
+    conf = [_point_confidence(x, y, source_width, source_height, bbox, det_score) for x, y in points]
+    pts = [(x * scale_x, height - 1.0 - y * scale_y) for x, y in points]
+    for i in range(len(pts) - 1):
+        _draw_line(pixels, pts[i], pts[i + 1], radius, _confidence_color(min(conf[i], conf[i + 1])))
+    for i, pt in enumerate(pts):
+        _stamp(pixels, pt[0], pt[1], radius * 1.15, _confidence_color(conf[i]))
 
 def _face_box(face: dict, source_width: int, source_height: int):
     """The face box in image pixels, or None when there is none.
@@ -591,7 +576,7 @@ def _draw_face_overlay(pixels, width: int, height: int, scale_x: float,
 
     landmarks = face.get("landmarks") or []
     for ring, closed in FACE_LANDMARK_RINGS:
-        if not ring or ring[-1] >= len(landmarks):
+        if not ring or max(ring) >= len(landmarks):
             continue
         points = []
         for index in ring:

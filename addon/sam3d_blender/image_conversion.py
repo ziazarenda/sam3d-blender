@@ -17,6 +17,7 @@ import hashlib
 import os
 import shutil
 import tempfile
+import threading
 
 from .image_formats import is_convertible
 
@@ -26,26 +27,19 @@ except ImportError:  # pragma: no cover - the module is importable outside Blend
     bpy = None
 
 
-# The directory that holds the converted files; it is created on demand and
-# removed by cleanup().
+_LOCK = threading.Lock()
 _TEMP_DIR: str | None = None
-
-# The converted files that are still in use by a running inference.
-_IN_USE: set[str] = set()
-
+_IN_USE: dict[str, int] = {}
 
 class ConversionError(RuntimeError):
-    """Blender could not read or convert the image."""
-
+    pass
 
 def managed_directory() -> str:
-    """The temporary directory that holds the converted images."""
     global _TEMP_DIR
-
-    if _TEMP_DIR is None or not os.path.isdir(_TEMP_DIR):
-        _TEMP_DIR = tempfile.mkdtemp(prefix="sam3d_convert_")
-    return _TEMP_DIR
-
+    with _LOCK:
+        if _TEMP_DIR is None or not os.path.isdir(_TEMP_DIR):
+            _TEMP_DIR = tempfile.mkdtemp(prefix="sam3d_convert_")
+        return _TEMP_DIR
 
 def _target_path(source: str) -> str:
     """A unique name for the converted copy of `source`.
@@ -131,10 +125,11 @@ def convert_if_needed(path: str) -> str:
         raise ConversionError("the image conversion needs Blender")
 
     target = _target_path(path)
-    if os.path.isfile(target):
-        # The very same file was converted before and is still there.
-        _IN_USE.add(target)
-        return target
+    with _LOCK:
+        if os.path.isfile(target):
+            # The very same file was converted before and is still there.
+            _IN_USE[target] = _IN_USE.get(target, 0) + 1
+            return target
 
     try:
         image = bpy.data.images.load(path, check_existing=False)
@@ -156,31 +151,44 @@ def convert_if_needed(path: str) -> str:
     if not os.path.isfile(target):
         raise ConversionError(f"Blender did not write {target}")
 
-    _IN_USE.add(target)
+    with _LOCK:
+        _IN_USE[target] = _IN_USE.get(target, 0) + 1
     return target
 
 
 def release(path: str) -> None:
-    """Gives a converted file back and removes it."""
-    if not path or path not in _IN_USE:
+    """Gives a converted file back and removes it when no job still uses it."""
+    if not path:
         return
 
-    _IN_USE.discard(path)
-    try:
-        os.remove(path)
-    except OSError:
-        pass
+    remove = False
+    with _LOCK:
+        count = _IN_USE.get(path, 0)
+        if count <= 0:
+            return
+        if count == 1:
+            _IN_USE.pop(path, None)
+            remove = True
+        else:
+            _IN_USE[path] = count - 1
+    if remove:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def cleanup() -> None:
     """Removes every converted file that no inference is using."""
-    directory = _TEMP_DIR
+    with _LOCK:
+        directory = _TEMP_DIR
+        active = set(_IN_USE.keys())
     if not directory or not os.path.isdir(directory):
         return
 
     for name in os.listdir(directory):
         path = os.path.join(directory, name)
-        if path in _IN_USE:
+        if path in active:
             continue
         try:
             if os.path.isdir(path):
@@ -196,7 +204,9 @@ def remove_managed_directory() -> None:
     global _TEMP_DIR
 
     cleanup()
-    directory = _TEMP_DIR
-    _TEMP_DIR = None
+    with _LOCK:
+        directory = _TEMP_DIR
+        _TEMP_DIR = None
+        _IN_USE.clear()
     if directory and os.path.isdir(directory):
         shutil.rmtree(directory, ignore_errors=True)

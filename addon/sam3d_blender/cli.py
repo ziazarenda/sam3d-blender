@@ -106,7 +106,10 @@ class Sam3dCli:
     def command(self, args: Sequence[str]) -> list:
         cmd = [self.executable, *args]
         if self.extra_args:
-            cmd += shlex.split(self.extra_args)
+            try:
+                cmd += shlex.split(self.extra_args)
+            except ValueError as exc:
+                raise Sam3dError(f"Invalid extra CLI arguments: {exc}") from exc
         return cmd
 
     def cancel(self) -> None:
@@ -183,6 +186,9 @@ class Sam3dCli:
         face_models: str = "",
         mask_offscreen: bool = False,
         pose_path: str = "",
+        det_score: float | None = None,
+        det_nms: float | None = None,
+        max_people: int | None = None,
     ) -> dict:
         """Runs the body inference.
 
@@ -199,6 +205,12 @@ class Sam3dCli:
             args += ["--bbox", *(str(float(v)) for v in bbox)]
         elif detector_manifest and os.path.isfile(detector_manifest):
             args += ["--detect", "--detector", detector_manifest]
+            if det_score is not None:
+                args += ["--det-score", str(float(det_score))]
+            if det_nms is not None:
+                args += ["--det-nms", str(float(det_nms))]
+            if max_people is not None:
+                args += ["--max-people", str(int(max_people))]
 
         if hands:
             args += ["--hands"]
@@ -303,12 +315,14 @@ class WorkerHandle:
 
     def __init__(self, command_builder=None):
         self._command_builder = command_builder
+        self._lock = threading.RLock()
         self._proc: subprocess.Popen | None = None
         self._settings: WorkerSettings | None = None
         self._lines: queue.Queue | None = None
         self._stderr: deque | None = None
         self._stderr_thread: threading.Thread | None = None
         self._next_id = 0
+        self._in_flight = 0
         self._last_activity = 0.0
         self._cold_load_ms = 0.0
         self._unsupported = False
@@ -318,12 +332,14 @@ class WorkerHandle:
 
     @property
     def running(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None
 
     @property
     def cold_load_ms(self) -> float:
         """How long the models took to load when the worker started."""
-        return self._cold_load_ms
+        with self._lock:
+            return self._cold_load_ms
 
     def status(self) -> str:
         """``"Loaded"`` while the models are resident, ``"Unloaded"`` otherwise."""
@@ -331,9 +347,10 @@ class WorkerHandle:
 
     def idle_seconds(self):
         """Seconds since the last completed request, or None when stopped."""
-        if not self.running:
-            return None
-        return time.monotonic() - self._last_activity
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                return None
+            return time.monotonic() - self._last_activity
 
     def startup_args(self, settings: WorkerSettings) -> list:
         """The sam3d-cli arguments the worker is started with."""
@@ -368,7 +385,10 @@ class WorkerHandle:
             raise Sam3dError("Binary not found: " + settings.executable)
         cmd = [settings.executable, *args]
         if settings.extra_args:
-            cmd += shlex.split(settings.extra_args)
+            try:
+                cmd += shlex.split(settings.extra_args)
+            except ValueError as exc:
+                raise Sam3dError(f"Invalid extra CLI arguments: {exc}") from exc
         return cmd
 
     def _start(self, settings: WorkerSettings) -> None:
@@ -409,32 +429,41 @@ class WorkerHandle:
         stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
         stderr_thread.start()
 
-        self._proc = proc
-        self._settings = settings
-        self._lines = lines
-        self._stderr = stderr_lines
-        self._stderr_thread = stderr_thread
+        with self._lock:
+            self._proc = proc
+            self._settings = settings
+            self._lines = lines
+            self._stderr = stderr_lines
+            self._stderr_thread = stderr_thread
 
         try:
-            self._cold_load_ms = self._wait_ready(settings)
+            cold_ms = self._wait_ready(settings, lines, stderr_lines, stderr_thread)
         except BaseException:
             self._kill()
             raise
 
-        self._last_activity = time.monotonic()
+        with self._lock:
+            self._cold_load_ms = cold_ms
+            self._last_activity = time.monotonic()
 
-    def _wait_ready(self, settings: WorkerSettings) -> float:
+    def _wait_ready(
+        self,
+        settings: WorkerSettings,
+        lines: queue.Queue,
+        stderr_lines: deque,
+        stderr_thread: threading.Thread,
+    ) -> float:
         try:
-            line = self._next_line(float(settings.timeout), "the ready line")
+            line = self._next_line(lines, float(settings.timeout), "the ready line")
         except _WorkerFailure as exc:
             raise Sam3dError("the worker did not become ready: " + str(exc)) from exc
 
         if line is None:
-            # EOF before the ready line: a failed startup or an old binary.
-            self._stderr_thread.join(timeout=2.0)
-            diagnostics = " | ".join(list(self._stderr)[-5:])
+            stderr_thread.join(timeout=2.0)
+            diagnostics = " | ".join(list(stderr_lines)[-5:])
             if "Unknown command" in diagnostics:
-                self._unsupported = True
+                with self._lock:
+                    self._unsupported = True
                 raise WorkerUnsupported(
                     "the sam3d-cli binary does not support --worker; "
                     "rebuild it or fall back to the one-shot CLI"
@@ -451,7 +480,8 @@ class WorkerHandle:
 
     def stop(self) -> None:
         """Shuts the worker down gracefully and frees the model memory."""
-        proc = self._proc
+        with self._lock:
+            proc = self._proc
         if proc is None:
             return
         if proc.poll() is None:
@@ -467,34 +497,23 @@ class WorkerHandle:
                 proc.wait(timeout=5)
             except (OSError, subprocess.TimeoutExpired):
                 pass
-        self._forget()
+        with self._lock:
+            if self._proc is proc:
+                self._forget_locked()
 
     def cancel(self) -> None:
-        """Drops a running request.
-
-        The worker process is killed, so the pending request fails at once
-        instead of waiting for the timeout.  The next request starts a fresh
-        worker.
-
-        The cancellation is remembered in a generation counter: every request
-        captures the counter when it starts, so a request that is cancelled
-        before it even reaches the worker - or that is still winding down
-        while the next one starts - is never mistaken for a fresh run.
-        """
-        self._cancel_generation += 1
+        """Drops a running request."""
+        with self._lock:
+            self._cancel_generation += 1
         self._kill()
 
     def generation(self) -> int:
-        """The current cancellation generation.
-
-        A caller captures it before it starts a request and hands it to
-        :meth:`infer`, so that a cancel that arrives in between is not lost.
-        """
-        return self._cancel_generation
+        with self._lock:
+            return self._cancel_generation
 
     def _kill(self) -> None:
-        """Forces the worker down after a crash or hang."""
-        proc = self._proc
+        with self._lock:
+            proc = self._proc
         if proc is not None:
             if proc.poll() is None:
                 try:
@@ -505,9 +524,11 @@ class WorkerHandle:
                 proc.wait(timeout=5)
             except (OSError, subprocess.TimeoutExpired):
                 pass
-        self._forget()
+        with self._lock:
+            if self._proc is proc:
+                self._forget_locked()
 
-    def _forget(self) -> None:
+    def _forget_locked(self) -> None:
         proc = self._proc
         if proc is not None:
             for stream in (proc.stdin, proc.stdout, proc.stderr):
@@ -524,28 +545,33 @@ class WorkerHandle:
 
     def unload_if_idle(self, minutes: float) -> bool:
         """Stops the worker after `minutes` idle (0 or less = keep loaded)."""
-        if minutes <= 0 or not self.running:
-            return False
-        if time.monotonic() - self._last_activity >= minutes * 60.0:
-            self.stop()
-            return True
-        return False
+        with self._lock:
+            if minutes <= 0 or self._in_flight > 0:
+                return False
+            if self._proc is None or self._proc.poll() is not None:
+                return False
+            if time.monotonic() - self._last_activity < minutes * 60.0:
+                return False
+        self.stop()
+        return True
 
     def _ensure_running(self, settings: WorkerSettings) -> None:
-        if self._proc is not None:
-            if self._proc.poll() is None:
-                if self._settings == settings:
+        with self._lock:
+            proc = self._proc
+            same_settings = self._settings == settings
+        if proc is not None:
+            if proc.poll() is None:
+                if same_settings:
                     return
-                self.stop()  # settings changed: restart with the new config
+                self.stop()
             else:
-                self._kill()  # leftovers of a process that died on its own
+                self._kill()
         self._start(settings)
 
-    # -- protocol ----------------------------------------------------------
-
-    def _next_line(self, timeout: float, what: str):
+    @staticmethod
+    def _next_line(lines: queue.Queue, timeout: float, what: str):
         try:
-            line = self._lines.get(timeout=timeout)
+            line = lines.get(timeout=timeout)
         except queue.Empty:
             raise _WorkerFailure(f"timed out after {timeout:.0f}s waiting for {what}")
         return None if line is None else line
@@ -568,13 +594,15 @@ class WorkerHandle:
         return fallback
 
     def _request(self, payload: dict, timeout: int) -> dict:
-        proc = self._proc
-        if proc is None:
-            raise _WorkerFailure("the worker is not running")
+        with self._lock:
+            proc = self._proc
+            lines = self._lines
+            if proc is None or lines is None:
+                raise _WorkerFailure("the worker is not running")
 
-        self._next_id += 1
-        request_id = self._next_id
-        payload = dict(payload, id=request_id)
+            self._next_id += 1
+            request_id = self._next_id
+            payload = dict(payload, id=request_id)
 
         try:
             proc.stdin.write(json.dumps(payload) + "\n")
@@ -582,7 +610,7 @@ class WorkerHandle:
         except (OSError, ValueError) as exc:
             raise _WorkerFailure(f"cannot write to the worker: {exc}") from exc
 
-        line = self._next_line(float(timeout), "a response")
+        line = self._next_line(lines, float(timeout), "a response")
         if line is None:
             raise _WorkerFailure("the worker closed its output")
 
@@ -609,42 +637,48 @@ class WorkerHandle:
         it started the request; a cancel that arrives in the meantime ends
         the request instead of letting it restart the worker.
         """
-        if self._unsupported:
-            raise WorkerUnsupported("the sam3d-cli binary does not support --worker")
+        with self._lock:
+            if self._unsupported:
+                raise WorkerUnsupported("the sam3d-cli binary does not support --worker")
+            if generation is None:
+                generation = self._cancel_generation
+            self._in_flight += 1
 
-        if generation is None:
-            generation = self._cancel_generation
-        options = {"makehuman": bool(makehuman), "mask_offscreen": bool(mask_offscreen)}
-        if bbox is not None:
-            options["bbox"] = [float(v) for v in bbox]
-        payload = {"op": "infer", "image_path": image, "options": options}
+        try:
+            options = {"makehuman": bool(makehuman), "mask_offscreen": bool(mask_offscreen)}
+            if bbox is not None:
+                options["bbox"] = [float(v) for v in bbox]
+            payload = {"op": "infer", "image_path": image, "options": options}
 
-        failure: _WorkerFailure | None = None
-        for _attempt in range(2):
-            if self._cancel_generation != generation:
-                raise WorkerCancelled("the request was cancelled")
+            failure: _WorkerFailure | None = None
+            for _attempt in range(2):
+                if self.generation() != generation:
+                    raise WorkerCancelled("the request was cancelled")
 
-            try:
-                self._ensure_running(settings)
-                response = self._request(payload, settings.timeout)
-            except _WorkerFailure as exc:
-                failure = exc
-                self._kill()
-                if self._cancel_generation != generation:
-                    raise WorkerCancelled("the request was cancelled") from exc
-                continue
+                try:
+                    self._ensure_running(settings)
+                    response = self._request(payload, settings.timeout)
+                except _WorkerFailure as exc:
+                    failure = exc
+                    self._kill()
+                    if self.generation() != generation:
+                        raise WorkerCancelled("the request was cancelled") from exc
+                    continue
 
-            if self._cancel_generation != generation:
-                raise WorkerCancelled("the request was cancelled")
+                if self.generation() != generation:
+                    raise WorkerCancelled("the request was cancelled")
 
-            if response.get("ok") is not True:
-                # The worker answered: a bad request is not retried.
-                raise Sam3dError(self._error_text(response, "inference failed"))
+                if response.get("ok") is not True:
+                    raise Sam3dError(self._error_text(response, "inference failed"))
 
-            self._last_activity = time.monotonic()
-            return response
+                with self._lock:
+                    self._last_activity = time.monotonic()
+                return response
 
-        raise Sam3dError(f"inference failed twice: {failure}")
+            raise Sam3dError(f"inference failed twice: {failure}")
+        finally:
+            with self._lock:
+                self._in_flight -= 1
 
 
 # The one worker per Blender session; stopped at exit so the model memory

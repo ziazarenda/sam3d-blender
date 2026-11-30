@@ -83,10 +83,6 @@ _MODULES = (
 
 _IDLE_CHECK_INTERVAL = 10.0
 
-# The temporary files of a converted reference image belong to the cached
-# estimation: they go when the cache is cleared.
-estimation.on_clear(image_conversion.cleanup)
-
 
 def _worker_idle_tick():
     """Blender timer: unloads the worker once it has been idle long enough."""
@@ -146,6 +142,7 @@ if bpy is not None:
         operators.cancel_active_estimate()
         operators.cancel_active_face_estimate()
         cli.WORKER.stop()
+        estimation.off_clear(image_conversion.cleanup)
         estimation.clear()
         image_conversion.remove_managed_directory()
         previews.unregister()

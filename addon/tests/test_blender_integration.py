@@ -1481,12 +1481,12 @@ def test_preview_overlay() -> None:
             all(abs(float(value)) < 1e-6 for value in pixels[0, 0]),
             f"the padding is not transparent: {pixels[0, 0]}",
         )
-        blue = (
-            (pixels[:, :, 2] > 0.6)
-            & (pixels[:, :, 0] < 0.6)
-            & (pixels[:, :, 1] < 0.9)
+        green = (
+            (pixels[:, :, 1] > 0.6)
+            & (pixels[:, :, 0] < 0.4)
+            & (pixels[:, :, 2] < 0.4)
         )
-        check(int(blue.sum()) > 10, f"the spine was not drawn: {int(blue.sum())}")
+        check(int(green.sum()) > 10, f"the spine was not drawn: {int(green.sum())}")
 
     estimation.clear()
 
