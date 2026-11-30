@@ -112,7 +112,11 @@ def _side_variants(name: str) -> set:
 
 
 def load_custom_mapping(text: str) -> dict:
-    """Parses a user supplied ``{"ARKitName": "ShapeKeyName"}`` mapping."""
+    """Parses a user supplied ``{"ARKitName": "ShapeKeyName"}`` mapping.
+
+    The value of a blendshape is either the name of a shape key or a list of
+    names, when one blendshape drives several shape keys.
+    """
     if not text or not text.strip():
         return {}
     try:
@@ -121,7 +125,16 @@ def load_custom_mapping(text: str) -> dict:
         raise ValueError(f"Custom face map is not valid JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError("Custom face map must be a JSON object")
-    return {str(key): str(value) for key, value in data.items()}
+
+    mapping: dict = {}
+    for key, value in data.items():
+        if isinstance(value, str):
+            mapping[str(key)] = [value]
+        elif isinstance(value, (list, tuple)):
+            names = [str(name) for name in value if isinstance(name, str)]
+            if names:
+                mapping[str(key)] = names
+    return mapping
 
 
 def build_key_lookup(mesh, custom_mapping: dict = "") -> dict:
@@ -136,11 +149,13 @@ def build_key_lookup(mesh, custom_mapping: dict = "") -> dict:
     used = set()
 
     # 1. explicit user mapping
-    for source, target in load_custom_mapping(custom_mapping).items():
-        block = blocks.get(target)
-        if block is not None:
-            lookup[source] = block
-            used.add(block.name)
+    for source, targets in load_custom_mapping(custom_mapping).items():
+        for target in targets:
+            block = blocks.get(target)
+            if block is not None:
+                lookup.setdefault(source, block)
+                used.add(block.name)
+                break
 
     # 2. exact and alias name matching
     alias_table = _alias_table()
@@ -239,6 +254,50 @@ def apply_blendshapes(mesh, scores: dict, custom_mapping: str = "", keyframe: bo
         pass
 
     return {"matched": matched, "unmatched": unmatched, "keys": applied}
+
+
+def suggest_shape_key_map(mesh) -> dict:
+    """A starting point for a custom shape key map.
+
+    The result maps every ARKit blendshape onto the shape key of `mesh` that
+    matches it by name or through the alias table.  A blendshape without a
+    match keeps its own name as a placeholder, so the template shows every
+    coefficient that has to be looked at.
+
+    A shape key name that does not exist in the mesh is ignored by the
+    applier, so the template is safe to use as it is.
+    """
+    lookup = build_key_lookup(mesh)
+    template: dict = {}
+    for name in BLENDSHAPE_NAMES:
+        block = lookup.get(name)
+        template[name] = getattr(block, "name", name)
+    return template
+
+
+def reset_blendshapes(mesh) -> int:
+    """Sets every shape key that a previous run drove back to zero.
+
+    Returns the number of shape keys that were cleared.
+    """
+    shape_keys = getattr(getattr(mesh, "data", None), "shape_keys", None)
+    if shape_keys is None:
+        return 0
+
+    blocks = {block.name: block for block in shape_keys.key_blocks}
+    cleared = 0
+    for name in _previously_driven(mesh):
+        block = blocks.get(name)
+        if block is not None:
+            block.value = 0.0
+            cleared += 1
+
+    try:
+        mesh[_DRIVEN_KEYS_PROPERTY] = []
+    except (AttributeError, TypeError):  # pragma: no cover - not a bpy object
+        pass
+
+    return cleared
 
 
 def scores_from_result(face_result: dict) -> dict:

@@ -4,11 +4,96 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
+import threading
 
 import bpy
 
-from . import cli, face_applier, pose_applier, preferences as preferences_module, rigs
+from . import (
+    cli,
+    estimation,
+    face_applier,
+    image_conversion,
+    pose_applier,
+    preferences as preferences_module,
+    previews,
+    rigs,
+)
+from .image_formats import IMAGE_FILTER_GLOB
+
+
+# The operator that currently runs an estimation; it keeps the interface
+# responsive and offers the cancel button.
+_ACTIVE_ESTIMATE = None
+
+# The face estimation runs independently of the pose estimation, so both
+# can be in flight at the same time.
+_ACTIVE_FACE_ESTIMATE = None
+
+
+def _active_estimate():
+    """The running estimation, or None when there is none.
+
+    The reference is kept until the worker thread really stopped: a
+    cancelled inference may still be winding down, and a second one must
+    not start while it does.  A thread that is done releases the reference.
+    """
+    global _ACTIVE_ESTIMATE
+
+    active = _ACTIVE_ESTIMATE
+    if active is None:
+        return None
+
+    try:
+        state = getattr(active, "_state", None)
+    except ReferenceError:
+        return None
+    if state is None or state.get("done"):
+        _ACTIVE_ESTIMATE = None
+        active = None
+    return active
+
+
+def cancel_active_estimate() -> None:
+    """Stops a running estimation, for example when the extension is disabled."""
+    global _ACTIVE_ESTIMATE
+
+    active = _active_estimate()
+    if active is not None:
+        try:
+            active.request_cancel()
+        except Exception:  # noqa: BLE001 - never block the unregister
+            pass
+    _ACTIVE_ESTIMATE = None
+
+
+def _active_face_estimate():
+    """The running face estimation, or None when there is none."""
+    global _ACTIVE_FACE_ESTIMATE
+
+    active = _ACTIVE_FACE_ESTIMATE
+    if active is None:
+        return None
+
+    state = getattr(active, "_state", None)
+    if state is None or state.get("done"):
+        _ACTIVE_FACE_ESTIMATE = None
+        active = None
+    return active
+
+
+def cancel_active_face_estimate() -> None:
+    """Stops a running face estimation, for example when the extension is disabled."""
+    global _ACTIVE_FACE_ESTIMATE
+
+    active = _active_face_estimate()
+    if active is not None:
+        try:
+            active.request_cancel()
+        except Exception:  # noqa: BLE001 - never block the unregister
+            pass
+    _ACTIVE_FACE_ESTIMATE = None
 
 
 def _preferences(context):
@@ -81,6 +166,225 @@ class SAM3D_OT_detect_repo(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _body_manifest_total() -> int:
+    """Bytes a complete model download adds up to (body exact, rest estimated)."""
+    try:
+        from . import model_download
+
+        data = json.loads(model_download.BODY_MANIFEST.read_text(encoding="utf-8"))
+        body = sum(int(entry["bytes"]) for entry in data["graphs"])
+        body += sum(int(entry["bytes"]) for entry in data["artifacts"])
+    except Exception:  # noqa: BLE001 - fall back to the known size of the bundle
+        body = 1_800_000_000
+    return body + 45 * 1024 * 1024  # detector (~35 MB) + face models (~7 MB)
+
+
+def _folder_bytes(path: str) -> int:
+    total = 0
+    for _root, _dirs, files in os.walk(path, followlinks=True):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(_root, name))
+            except OSError:
+                pass
+    return total
+
+
+def _download_models_job(dest: str, state: dict) -> None:
+    """Downloads every model bundle; `state` is polled by the modal operator."""
+    from . import model_download
+
+    try:
+        model_download.download_all(
+            dest, progress=lambda phase: state.__setitem__("phase", phase)
+        )
+    except Exception as exc:  # noqa: BLE001 - reported through the operator
+        state["error"] = str(exc)
+    finally:
+        state["done"] = True
+
+
+def _redraw(context) -> None:
+    window_manager = getattr(context, "window_manager", None)
+    for window in getattr(window_manager, "windows", ()) or ():
+        screen = getattr(window, "screen", None)
+        for area in getattr(screen, "areas", ()) or ():
+            area.tag_redraw()
+
+
+class SAM3D_OT_detect_models(bpy.types.Operator):
+    bl_idname = "sam3d.detect_models"
+    bl_label = "Find models"
+    bl_description = (
+        "Search the usual places for an existing models folder and select it"
+    )
+    bl_options = {"REGISTER"}
+
+    def execute(self, context):
+        prefs = _preferences(context)
+        if prefs is None:
+            self.report({"ERROR"}, "The extension preferences are not available")
+            return {"CANCELLED"}
+
+        found = cli.detect_models_root()
+        if not found:
+            self.report(
+                {"ERROR"},
+                "No models folder found; press Download Models instead",
+            )
+            return {"CANCELLED"}
+
+        prefs.models_root = found
+        self.report({"INFO"}, "Models folder set to " + found)
+        return {"FINISHED"}
+
+
+class SAM3D_OT_open_models_folder(bpy.types.Operator):
+    bl_idname = "sam3d.open_models_folder"
+    bl_label = "Open models folder"
+    bl_description = "Open the models folder in the system file browser"
+    bl_options = {"REGISTER"}
+
+    def execute(self, context):
+        prefs = _preferences(context)
+        path = cli.models_dir(prefs) if prefs is not None else ""
+        if not path or not os.path.isdir(path):
+            self.report({"ERROR"}, "The models folder does not exist yet")
+            return {"CANCELLED"}
+        try:
+            bpy.ops.wm.path_open(filepath=path)
+        except (RuntimeError, TypeError) as exc:
+            self.report({"ERROR"}, "Cannot open the folder: " + str(exc))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class SAM3D_OT_download_models(bpy.types.Operator):
+    """Downloads the model bundles without blocking the interface.
+
+    The download runs on a worker thread (the downloaders are standard
+    library only) while this operator polls it from a timer, so the artist
+    keeps a progress bar and can watch Blender.  Already verified files are
+    skipped, so an interrupted download resumes where it stopped.
+    """
+
+    bl_idname = "sam3d.download_models"
+    bl_label = "Download models"
+    bl_description = (
+        "Download the SAM 3D Body, person detector and face models "
+        "(about 1.8 GB in total) into the models folder"
+    )
+    bl_options = {"REGISTER"}
+
+    _timer = None
+    _state = None
+
+    def invoke(self, context, event):
+        prefs = _preferences(context)
+        if prefs is None:
+            self.report({"ERROR"}, "The extension preferences are not available")
+            return {"CANCELLED"}
+
+        dest = cli.models_dir(prefs) or os.path.join(
+            os.path.dirname(os.path.realpath(__file__)), "models"
+        )
+        try:
+            os.makedirs(dest, exist_ok=True)
+        except OSError as exc:
+            self.report(
+                {"ERROR"},
+                f"Cannot create {dest} ({exc}); set the Models folder to a "
+                "writable location first",
+            )
+            return {"CANCELLED"}
+        if not os.access(dest, os.W_OK):
+            self.report(
+                {"ERROR"},
+                f"The models folder is not writable: {dest}; set the Models "
+                "folder to a writable location first",
+            )
+            return {"CANCELLED"}
+
+        prefs.models_root = dest
+        prefs.models_status = "Starting the download..."
+
+        self._state = {
+            "dest": dest,
+            "total": _body_manifest_total(),
+            "phase": "body",
+            "error": "",
+            "done": False,
+        }
+        threading.Thread(
+            target=_download_models_job, args=(dest, self._state), daemon=True
+        ).start()
+
+        window_manager = context.window_manager
+        window_manager.progress_begin(0, 100)
+        self._timer = window_manager.event_timer_add(0.5, window=context.window)
+        window_manager.modal_handler_add(self)
+        self.report({"INFO"}, "Downloading models into " + dest)
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        state = self._state or {}
+        window_manager = context.window_manager
+
+        if event.type == "ESC":
+            # The worker thread cannot be interrupted safely; it keeps going
+            # and the operator can simply be started again to finish.
+            self._finish(context)
+            self.report(
+                {"WARNING"},
+                "The download keeps running in the background; press Download "
+                "Models again to check on it",
+            )
+            return {"CANCELLED"}
+
+        if event.type != "TIMER":
+            return {"PASS_THROUGH"}
+
+        if state.get("error"):
+            prefs = _preferences(context)
+            if prefs is not None:
+                prefs.models_status = ""
+            self._finish(context)
+            self.report({"ERROR"}, state["error"])
+            return {"CANCELLED"}
+
+        if state.get("done"):
+            prefs = _preferences(context)
+            if prefs is not None:
+                prefs.models_status = ""
+            self._finish(context)
+            self.report({"INFO"}, "Models are ready in " + state.get("dest", ""))
+            _redraw(context)
+            return {"FINISHED"}
+
+        percent = 0
+        total = int(state.get("total") or 0)
+        if total > 0:
+            percent = min(99, _folder_bytes(state["dest"]) * 100 // total)
+        window_manager.progress_update(percent)
+
+        prefs = _preferences(context)
+        if prefs is not None:
+            phase = state.get("phase") or "body"
+            prefs.models_status = f"Downloading {phase} models... {percent}%"
+        return {"PASS_THROUGH"}
+
+    def _finish(self, context) -> None:
+        window_manager = context.window_manager
+        try:
+            window_manager.progress_end()
+        except RuntimeError:  # already ended
+            pass
+        if self._timer is not None:
+            window_manager.event_timer_remove(self._timer)
+            self._timer = None
+        self._state = None
+
+
 class SAM3D_OT_open_preferences(bpy.types.Operator):
     bl_idname = "sam3d.open_preferences"
     bl_label = "Setup"
@@ -109,19 +413,436 @@ class SAM3D_OT_worker_stop(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class SAM3D_OT_estimate_pose(bpy.types.Operator):
-    bl_idname = "sam3d.estimate_pose"
-    bl_label = "Estimate pose from image"
+class SAM3D_OT_select_image(bpy.types.Operator):
+    """Picks the reference image with a filtered file browser."""
+
+    bl_idname = "sam3d.select_image"
+    bl_label = "Browse"
     bl_description = (
-        "Run SAM 3D Body on the reference image and apply the result to the chosen armature"
+        "Pick a reference image (JPEG, PNG, BMP, Targa or Netpbm - the "
+        "formats sam3d-cli can decode)"
     )
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options = {"REGISTER"}
+
+    filepath: bpy.props.StringProperty(subtype="FILE_PATH")
+    filter_glob: bpy.props.StringProperty(
+        default=IMAGE_FILTER_GLOB,
+        options={"HIDDEN"},
+    )
+    filter_image: bpy.props.BoolProperty(default=True, options={"HIDDEN"})
+    filter_folder: bpy.props.BoolProperty(default=True, options={"HIDDEN"})
+
+    def invoke(self, context, event):
+        current = getattr(context.scene.sam3d_pose, "image_path", "") or ""
+        if current and not self.filepath:
+            self.filepath = current
+
+        params = context.window_manager.fileselect_add(self)
+        # The browser keeps its own filter state; set it so that only the
+        # formats the engine can decode are shown.
+        for name, value in (
+            ("use_filter", True),
+            ("use_filter_image", True),
+            ("use_filter_folder", True),
+            ("filter_glob", IMAGE_FILTER_GLOB),
+        ):
+            try:
+                setattr(params, name, value)
+            except (AttributeError, TypeError):
+                pass
+        return {"RUNNING_MODAL"}
+
+    def draw_file_selector(self, context):
+        """The extra panel of the file browser."""
+        layout = self.layout
+        layout.label(text="Reference image")
+        layout.prop(self, "filepath", text="")
+
+    def execute(self, context):
+        path = bpy.path.abspath(self.filepath or "")
+        if not path or not os.path.isfile(path):
+            self.report({"ERROR"}, "Choose an existing image")
+            return {"CANCELLED"}
+        context.scene.sam3d_pose.image_path = path
+        return {"FINISHED"}
+
+
+MAP_FILE_FILTER = "*.json"
+
+
+class SAM3D_OT_select_map_file(bpy.types.Operator):
+    """Picks a JSON file with a bone map or a shape key map."""
+
+    bl_idname = "sam3d.select_map_file"
+    bl_label = "Browse"
+    bl_description = (
+        "Pick a JSON file with the map; the file browser only shows JSON files"
+    )
+    bl_options = {"REGISTER"}
+
+    target: bpy.props.EnumProperty(
+        name="Map",
+        description="Which map the file is loaded into",
+        items=(
+            ("bone", "Bone map", "The bone map of the target rig"),
+            ("shape", "Shape key map", "The shape key map of the face mesh"),
+        ),
+        default="bone",
+    )
+
+    filepath: bpy.props.StringProperty(subtype="FILE_PATH")
+    filter_glob: bpy.props.StringProperty(default=MAP_FILE_FILTER, options={"HIDDEN"})
+    filter_folder: bpy.props.BoolProperty(default=True, options={"HIDDEN"})
+
+    def invoke(self, context, event):
+        current = ""
+        if self.target == "bone":
+            current = getattr(context.scene.sam3d_pose, "custom_bone_map", "") or ""
+        else:
+            current = getattr(context.scene.sam3d_pose, "custom_face_map", "") or ""
+        if current and not self.filepath:
+            self.filepath = ""
+
+        params = context.window_manager.fileselect_add(self)
+        for name, value in (
+            ("use_filter", True),
+            ("use_filter_image", False),
+            ("use_filter_folder", True),
+            ("filter_glob", MAP_FILE_FILTER),
+        ):
+            try:
+                setattr(params, name, value)
+            except (AttributeError, TypeError):
+                pass
+        return {"RUNNING_MODAL"}
+
+    def draw_file_selector(self, context):
+        """The extra panel of the file browser."""
+        layout = self.layout
+        layout.label(
+            text="Bone map" if self.target == "bone" else "Shape key map"
+        )
+        layout.prop(self, "filepath", text="")
+
+    def execute(self, context):
+        path = bpy.path.abspath(self.filepath or "")
+        if not path or not os.path.isfile(path):
+            self.report({"ERROR"}, "Choose an existing JSON file")
+            return {"CANCELLED"}
+
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                text = handle.read()
+            data = json.loads(text)
+        except (OSError, ValueError) as exc:
+            self.report({"ERROR"}, f"Cannot read the map file: {exc}")
+            return {"CANCELLED"}
+
+        if not isinstance(data, dict):
+            self.report({"ERROR"}, "The map file must hold a JSON object")
+            return {"CANCELLED"}
+
+        settings = context.scene.sam3d_pose
+        if self.target == "bone":
+            settings.custom_bone_map = text
+        else:
+            settings.custom_face_map = text
+        self.report({"INFO"}, "Map loaded from " + path)
+        return {"FINISHED"}
+
+
+def _show_text_block(context, text) -> bool:
+    """Shows a text block in the text editor of the current window."""
+    window = getattr(context, "window", None)
+    screen = getattr(window, "screen", None)
+    for area in getattr(screen, "areas", ()) or ():
+        if area.type != "TEXT_EDITOR":
+            continue
+        space = getattr(area, "spaces", None)
+        active = getattr(space, "active", None)
+        if active is None:
+            continue
+        active.text = text
+        area.tag_redraw()
+        return True
+    return False
+
+
+def _write_text_block(name: str, content: str):
+    """Creates or replaces a text datablock and returns it."""
+    text = bpy.data.texts.get(name)
+    if text is None:
+        text = bpy.data.texts.new(name)
+    text.clear()
+    text.write(content)
+    return text
+
+
+def _target_armature(context):
+    """The armature the pose is applied to, or None."""
+    settings = getattr(context.scene, "sam3d_pose", None)
+    armature = getattr(settings, "armature", None) if settings is not None else None
+    if armature is not None and getattr(armature, "type", "") == "ARMATURE":
+        return armature
+    active = getattr(context, "active_object", None)
+    if active is not None and getattr(active, "type", "") == "ARMATURE":
+        return active
+    return None
+
+
+def _target_mesh(context):
+    """The mesh that carries the face shape keys, or None."""
+    settings = getattr(context.scene, "sam3d_pose", None)
+    if settings is None:
+        return None
+    mesh = settings.face_mesh
+    if mesh is not None and getattr(mesh, "type", "") == "MESH":
+        return mesh
+    mesh = face_applier.find_mesh(settings.armature)
+    if mesh is not None and getattr(mesh, "type", "") == "MESH":
+        return mesh
+    active = getattr(context, "active_object", None)
+    if active is not None and getattr(active, "type", "") == "MESH":
+        return active
+    return None
+
+
+class SAM3D_OT_new_bone_map(bpy.types.Operator):
+    """Creates a bone map template from the bones of the target rig.
+
+    The template lists every source bone the retargeter emits and the target
+    bone that most likely belongs to it.  It is written into a text block, so
+    it can be edited in the text editor, and assigned to the Bone map field
+    at the same time.
+    """
+
+    bl_idname = "sam3d.new_bone_map"
+    bl_label = "New Template"
+    bl_description = (
+        "Create a bone map template from the bones of the target rig and open "
+        "it in the text editor"
+    )
+    bl_options = {"REGISTER"}
 
     @classmethod
     def poll(cls, context):
-        return context.mode in {"OBJECT", "POSE"}
+        return _target_armature(context) is not None
 
     def execute(self, context):
+        armature = _target_armature(context)
+        if armature is None:
+            self.report({"ERROR"}, "Choose an armature")
+            return {"CANCELLED"}
+
+        settings = context.scene.sam3d_pose
+        preset = settings.rig_preset
+        if preset == "custom":
+            preset = "auto"
+
+        target_bones = [bone.name for bone in armature.pose.bones]
+        template = rigs.suggest_bone_map(target_bones, preset)
+        content = json.dumps(template, indent=2, sort_keys=False) + "\n"
+
+        settings.custom_bone_map = content
+        text = _write_text_block("sam3d_bone_map.json", content)
+        if _show_text_block(context, text):
+            self.report({"INFO"}, "Bone map template created; edit it in the text editor")
+        else:
+            self.report(
+                {"INFO"},
+                "Bone map template created as the text block 'sam3d_bone_map.json'",
+            )
+        return {"FINISHED"}
+
+
+class SAM3D_OT_new_face_map(bpy.types.Operator):
+    """Creates a shape key map template from the shape keys of the mesh.
+
+    The template lists every ARKit blendshape and the shape key of the mesh
+    that matches it.  It is written into a text block, so it can be edited
+    in the text editor, and assigned to the Shape key map field at the same
+    time.
+    """
+
+    bl_idname = "sam3d.new_face_map"
+    bl_label = "New Template"
+    bl_description = (
+        "Create a shape key map template from the shape keys of the face mesh "
+        "and open it in the text editor"
+    )
+    bl_options = {"REGISTER"}
+
+    @classmethod
+    def poll(cls, context):
+        return _target_mesh(context) is not None
+
+    def execute(self, context):
+        mesh = _target_mesh(context)
+        if mesh is None:
+            self.report({"ERROR"}, "Choose the mesh that carries the face shape keys")
+            return {"CANCELLED"}
+
+        settings = context.scene.sam3d_pose
+        template = face_applier.suggest_shape_key_map(mesh)
+        content = json.dumps(template, indent=2, sort_keys=False) + "\n"
+
+        settings.custom_face_map = content
+        text = _write_text_block("sam3d_shape_key_map.json", content)
+        if _show_text_block(context, text):
+            self.report(
+                {"INFO"},
+                "Shape key map template created; edit it in the text editor",
+            )
+        else:
+            self.report(
+                {"INFO"},
+                "Shape key map template created as the text block "
+                "'sam3d_shape_key_map.json'",
+            )
+        return {"FINISHED"}
+
+
+def _timing_text(timing: dict) -> str:
+    """The one line timing summary of an engine run."""
+    if not timing:
+        return ""
+    return (
+        f"{timing.get('total', 0.0):.0f} ms total "
+        f"(backbone {timing.get('backbone', 0.0):.0f} ms)"
+    )
+
+def _inference_job(
+    *,
+    worker_settings,
+    runner,
+    image,
+    bbox,
+    bundle,
+    manifest,
+    detector,
+    face_models,
+    hands,
+    face,
+    mask_offscreen,
+    generation=None,
+):
+    """Builds the callable that runs the inference off the main thread.
+
+    The persistent worker is preferred; a binary without ``--worker`` falls
+    back to the one-shot command, which writes its JSON into a temporary
+    folder that is removed again as soon as the documents were read.
+
+    `image` is the file the engine reads.  It is usually the reference
+    image, but a format the engine cannot decode was converted to a PNG on
+    the main thread before the thread was started; that temporary file is
+    removed as soon as the engine is done with it.
+    """
+
+    def job():
+        try:
+            try:
+                response = cli.WORKER.infer(
+                    worker_settings,
+                    image=image,
+                    bbox=bbox,
+                    mask_offscreen=mask_offscreen,
+                    generation=generation,
+                )
+            except cli.WorkerUnsupported:
+                pass
+            else:
+                return {
+                    "output": response.get("result") or {},
+                    "pose": response.get("pose") or {},
+                    "timing": response.get("timing_ms") or {},
+                }, "worker"
+
+            work_dir = tempfile.mkdtemp(prefix="sam3d_pose_")
+            try:
+                result = runner.infer(
+                    image=image,
+                    output_path=os.path.join(work_dir, "output.json"),
+                    pose_path=os.path.join(work_dir, "pose.json"),
+                    bundle=bundle,
+                    manifest=manifest,
+                    detector_manifest=detector if bbox is None else "",
+                    bbox=bbox,
+                    hands=hands,
+                    face=face,
+                    face_models=face_models,
+                    mask_offscreen=mask_offscreen,
+                )
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)
+            return result, "cli"
+        finally:
+            # The converted PNG is not needed anymore.
+            image_conversion.release(image)
+
+    return job
+
+
+def _run_inference_job(job, state: dict) -> None:
+    """Runs the inference and stores the outcome in `state`."""
+    try:
+        result, source = job()
+        state["result"] = result
+        state["source"] = source
+    except cli.WorkerCancelled:
+        state["cancelled"] = True
+    except Exception as exc:  # noqa: BLE001 - reported through the operator
+        state["error"] = str(exc)
+    finally:
+        state["done"] = True
+
+
+class SAM3D_OT_estimate_pose(bpy.types.Operator):
+    """Estimates the pose in the reference image without touching the rig.
+
+    The inference runs on a worker thread, so Blender stays responsive while
+    the models work; a timer polls the result and the panel offers a cancel
+    button.  The outcome is cached - the armature is only touched when the
+    artist presses Apply Pose.
+    """
+
+    bl_idname = "sam3d.estimate_pose"
+    bl_label = "Estimate Pose"
+    bl_description = (
+        "Run SAM 3D Body on the reference image and cache the result; "
+        "the armature is not touched until Apply Pose"
+    )
+    bl_options = {"REGISTER"}
+
+    _timer = None
+    _state = None
+    _cancel_requested = False
+
+    @classmethod
+    def poll(cls, context):
+        if _active_estimate() is not None:
+            return False
+        settings = getattr(context.scene, "sam3d_pose", None)
+        if settings is None:
+            return False
+        return bool((settings.image_path or "").strip())
+
+    def invoke(self, context, event):
+        return self._start(context)
+
+    def execute(self, context):
+        return self._start(context)
+
+    def _start(self, context):
+        global _ACTIVE_ESTIMATE
+
+        if getattr(context, "window", None) is None:
+            self.report(
+                {"ERROR"},
+                "The estimation needs a Blender window; it cannot run in the "
+                "background",
+            )
+            return {"CANCELLED"}
+
         settings = context.scene.sam3d_pose
         prefs = _preferences(context)
         if prefs is None:
@@ -137,20 +858,226 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
             self.report({"ERROR"}, "Choose an existing reference image")
             return {"CANCELLED"}
 
-        armature = settings.armature
-        if armature is None or armature.type != "ARMATURE":
-            self.report({"ERROR"}, "Choose an armature object")
-            return {"CANCELLED"}
-
         runner = cli.Sam3dCli.from_preferences(prefs)
         if not os.path.isfile(runner.executable):
             self.report({"ERROR"}, "Binary not found: " + runner.executable)
             return {"CANCELLED"}
 
-        root = runner.repo_root
-        bundle, manifest, detector, face_models = cli.model_paths(root)
+        bundle, manifest, detector, face_models = cli.model_paths(cli.models_dir(prefs))
         if not os.path.isdir(bundle):
             self.report({"ERROR"}, "Model bundle missing: " + bundle)
+            return {"CANCELLED"}
+
+        bbox = None
+        if settings.use_manual_bbox:
+            box = settings.bbox
+            if box[2] <= box[0] or box[3] <= box[1]:
+                self.report({"ERROR"}, "Manual box needs x2 > x1 and y2 > y1")
+                return {"CANCELLED"}
+            bbox = tuple(float(v) for v in box)
+
+        try:
+            worker_settings = cli.worker_settings(prefs, scene_settings=settings)
+        except Exception as exc:  # noqa: BLE001 - report anything the user can fix
+            self.report({"ERROR"}, "Cannot start the engine: " + str(exc))
+            return {"CANCELLED"}
+
+        # A format the engine cannot decode is converted here, on the main
+        # thread: the conversion needs Blender and the worker thread must
+        # not touch bpy.  The scene keeps the original file.
+        try:
+            inference_image = image_conversion.convert_if_needed(image)
+        except image_conversion.ConversionError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+        state = {
+            "done": False,
+            "error": "",
+            "cancelled": False,
+            "result": None,
+            "source": "",
+            "image": image,
+            "inference_image": inference_image,
+        }
+        self._state = state
+        self._cancel_requested = False
+        _ACTIVE_ESTIMATE = self
+
+        # The generation is captured before the thread starts, so a cancel
+        # that arrives before the worker even sees the request is not lost.
+        generation = cli.WORKER.generation()
+
+        job = _inference_job(
+            worker_settings=worker_settings,
+            runner=runner,
+            image=inference_image,
+            bbox=bbox,
+            bundle=bundle,
+            manifest=manifest,
+            detector=detector,
+            face_models=face_models,
+            hands=bool(settings.hands),
+            face=bool(settings.face),
+            mask_offscreen=bool(settings.mask_offscreen),
+            generation=generation,
+        )
+        threading.Thread(
+            target=_run_inference_job, args=(job, state), daemon=True
+        ).start()
+
+        settings.estimate_running = True
+        settings.estimate_status = "Estimating..."
+        window_manager = context.window_manager
+        self._timer = window_manager.event_timer_add(0.2, window=context.window)
+        window_manager.modal_handler_add(self)
+        _redraw(context)
+        return {"RUNNING_MODAL"}
+
+    def request_cancel(self) -> None:
+        """Stops the running inference and releases the worker."""
+        state = self._state or {}
+        state["cancelled"] = True
+        self._cancel_requested = True
+        cli.WORKER.cancel()
+
+    def modal(self, context, event):
+        state = self._state or {}
+        settings = context.scene.sam3d_pose
+
+        if event.type == "ESC":
+            if self._cancel_requested:
+                # A second ESC leaves the modal; the thread finishes in the
+                # background and its result is discarded.
+                self._finish(context)
+                settings.estimate_running = False
+                settings.estimate_status = "Cancelled"
+                self.report({"WARNING"}, "The estimation was cancelled")
+                return {"CANCELLED"}
+            self.request_cancel()
+            settings.estimate_status = "Cancelling..."
+            self.report({"INFO"}, "Cancelling the estimation...")
+            return {"RUNNING_MODAL"}
+
+        if event.type != "TIMER":
+            return {"PASS_THROUGH"}
+
+        if not state.get("done"):
+            if not self._cancel_requested and settings.estimate_status != "Estimating...":
+                settings.estimate_status = "Estimating..."
+            return {"PASS_THROUGH"}
+
+        # The worker thread has finished; its outcome is now final.
+        self._finish(context)
+        settings.estimate_running = False
+
+        if state.get("cancelled"):
+            settings.estimate_status = "Cancelled"
+            self.report({"WARNING"}, "The estimation was cancelled")
+            return {"CANCELLED"}
+
+        if state.get("error"):
+            settings.estimate_status = "Failed"
+            self.report({"ERROR"}, state["error"])
+            return {"CANCELLED"}
+
+        result = state.get("result") or {}
+        image = state.get("image") or ""
+
+        # The artist may have picked another image while the models worked;
+        # the result belongs to the old one and must not be cached.
+        if bpy.path.abspath(settings.image_path or "") != image:
+            settings.estimate_status = "The reference image changed"
+            self.report(
+                {"WARNING"},
+                "The reference image changed while estimating; the result "
+                "was discarded",
+            )
+            return {"CANCELLED"}
+
+        pose = result.get("pose") or {}
+        people = pose.get("people") or ([pose] if pose else [])
+        if not people:
+            settings.estimate_status = "No person found"
+            self.report({"ERROR"}, "The engine did not find a person in the image")
+            return {"CANCELLED"}
+
+        cache = estimation.store(result, image)
+        settings.estimate_source = image
+        settings.last_timing = _timing_text(result.get("timing") or {})
+        previews.set_estimation(cache, settings.show_overlay)
+        settings.estimate_status = "Estimated - press Apply Pose"
+        self.report({"INFO"}, "The pose was estimated; press Apply Pose")
+        return {"FINISHED"}
+
+    def _finish(self, context) -> None:
+        """Leaves the modal state; the timer is the only thing to release."""
+        window_manager = context.window_manager
+        if self._timer is not None:
+            try:
+                window_manager.event_timer_remove(self._timer)
+            except (RuntimeError, ValueError):
+                pass
+            self._timer = None
+
+
+class SAM3D_OT_cancel_estimate(bpy.types.Operator):
+    """Stops an estimation that is still running."""
+
+    bl_idname = "sam3d.cancel_estimate"
+    bl_label = "Cancel"
+    bl_description = "Stop the running estimation and release the worker"
+    bl_options = {"REGISTER"}
+
+    @classmethod
+    def poll(cls, context):
+        return _active_estimate() is not None
+
+    def execute(self, context):
+        active = _active_estimate()
+        if active is None:
+            self.report({"INFO"}, "Nothing is running")
+            return {"CANCELLED"}
+        active.request_cancel()
+        settings = getattr(context.scene, "sam3d_pose", None)
+        if settings is not None:
+            settings.estimate_status = "Cancelling..."
+        self.report({"INFO"}, "Cancelling the estimation...")
+        return {"FINISHED"}
+
+
+class SAM3D_OT_apply_pose(bpy.types.Operator):
+    """Puts the cached estimation on the selected armature.
+
+    The pose is not recomputed: the cached result of the last Estimate Pose
+    run is applied, so the artist can try another rig without running the
+    model again.
+    """
+
+    bl_idname = "sam3d.apply_pose"
+    bl_label = "Apply Pose"
+    bl_description = "Apply the cached estimation to the selected armature"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return estimation.get() is not None
+
+    def execute(self, context):
+        settings = context.scene.sam3d_pose
+        cache = estimation.get()
+        if cache is None:
+            self.report({"ERROR"}, "Estimate the pose first")
+            return {"CANCELLED"}
+
+        armature = settings.armature
+        if armature is None or armature.type != "ARMATURE":
+            self.report({"ERROR"}, "Choose an armature object")
+            return {"CANCELLED"}
+
+        person = cache.person()
+        if person is None:
+            self.report({"ERROR"}, "The cached estimation holds no person")
             return {"CANCELLED"}
 
         target_bones = [bone.name for bone in armature.pose.bones]
@@ -177,80 +1104,21 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
             rigs.enable_fk(armature)
 
         # The deltas of the retargeter are relative to the rest orientation
-        # of the MakeHuman bones.  Rigify and Mixamo rigs do not necessarily
-        # rest in the same pose, so the source rig supplies the bone
-        # directions while the target rig keeps its own roll convention.
+        # of the MakeHuman bones.  A target rig that does not rest in the
+        # same pose as MakeHuman - a Rigify human in the T-pose or a Mixamo
+        # rig - uses the source rig's bone directions, while the target rig
+        # keeps its own roll convention.  The MakeHuman rig itself uses the
+        # source rig as well, so that the bones of an anatomical segment aim
+        # at the chord of that segment exactly like the single control of a
+        # Rigify or Mixamo rig does.
         if preset == "rigify":
             source_rig = rigs.source_rig_data()
         elif preset == "mixamo":
             source_rig = rigs.mixamo_source_rig_data()
+        elif preset in {"makehuman", "auto"}:
+            source_rig = rigs.makehuman_source_rig_data()
         else:
             source_rig = None
-
-        bbox = None
-        if settings.use_manual_bbox:
-            box = settings.bbox
-            if box[2] <= box[0] or box[3] <= box[1]:
-                self.report({"ERROR"}, "Manual box needs x2 > x1 and y2 > y1")
-                return {"CANCELLED"}
-            bbox = tuple(float(v) for v in box)
-
-        try:
-            # The persistent worker keeps the models loaded between runs;
-            # binaries built without --worker fall back to the one-shot command.
-            result = cli.worker_infer(
-                prefs, scene_settings=settings, image=image, bbox=bbox
-            )
-        except cli.WorkerUnsupported:
-            work_dir = tempfile.mkdtemp(prefix="sam3d_pose_")
-            out_json = os.path.join(work_dir, "output.json")
-            pose_json = os.path.join(work_dir, "pose.json")
-
-            try:
-                result = runner.infer(
-                    image=image,
-                    output_path=out_json,
-                    pose_path=pose_json,
-                    bundle=bundle,
-                    manifest=manifest,
-                    detector_manifest=detector if bbox is None else "",
-                    bbox=bbox,
-                    hands=settings.hands,
-                    face=settings.face,
-                    face_models=face_models,
-                    mask_offscreen=settings.mask_offscreen,
-                )
-            except cli.Sam3dError as exc:
-                self.report({"ERROR"}, str(exc))
-                return {"CANCELLED"}
-
-            settings.last_command = " ".join(
-                runner.command(["--infer", bundle, manifest, image])
-            )
-        except cli.Sam3dError as exc:
-            self.report({"ERROR"}, str(exc))
-            return {"CANCELLED"}
-        else:
-            settings.last_command = " ".join(runner.command(["--worker"]))
-
-        timing = result.get("timing") or {}
-        settings.last_timing = (
-            f"{timing.get('total', 0.0):.0f} ms total "
-            f"(backbone {timing.get('backbone', 0.0):.0f} ms)"
-            if timing
-            else ""
-        )
-
-        data = result.get("output") or {}
-        pose = result.get("pose") or {}
-
-        # The retargeted document holds one entry per detected person; the
-        # first one is the person the panel works on.
-        people = pose.get("people") or ([pose] if pose else [])
-        if not people:
-            self.report({"ERROR"}, "The engine did not find a person in the image")
-            return {"CANCELLED"}
-        person = people[0]
 
         _select_only(context, armature)
 
@@ -280,8 +1148,8 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
                 if pose_bone.name in driven:
                     pose_bone.keyframe_insert("rotation_quaternion", frame=frame)
 
-        if settings.face and data.get("face"):
-            face_result = data["face"][0] if data.get("face") else {}
+        if settings.face and cache.faces:
+            face_result = cache.faces[0]
             scores = face_applier.scores_from_result(face_result)
             mesh = face_applier.find_mesh(armature, settings.face_mesh)
             if mesh is not None and scores:
@@ -296,23 +1164,80 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
                     f"{report['matched']}/{len(face_applier.BLENDSHAPE_NAMES)} shape keys"
                 )
 
-        provider = data.get("active_provider", "?")
+        provider = cache.output.get("active_provider", "?")
         settings.last_result = f"applied {applied} bones via {provider}"
         self.report({"INFO"}, settings.last_result)
         return {"FINISHED"}
 
 
+def _face_job(runner, image: str, face_models: str):
+    """Builds the callable that runs the face pipeline off the main thread.
+
+    The result is the face document of the engine; the temporary folder it
+    was written to is removed again as soon as it was read, and a converted
+    copy of the reference image is released with it.
+    """
+
+    def job():
+        work_dir = tempfile.mkdtemp(prefix="sam3d_face_")
+        try:
+            data = runner.face(image, os.path.join(work_dir, "face.json"), face_models)
+            return {"faces": data.get("faces") or []}, "cli"
+        finally:
+            image_conversion.release(image)
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    return job
+
+
 class SAM3D_OT_estimate_face(bpy.types.Operator):
+    """Estimates the face expression in the reference image.
+
+    The pipeline runs on a worker thread, so Blender stays responsive while
+    the models work; a timer polls the result and the panel offers a cancel
+    button.  The outcome is cached - the mesh is only touched when the
+    artist presses Apply Face.
+    """
+
     bl_idname = "sam3d.estimate_face"
-    bl_label = "Estimate face expression"
-    bl_description = "Run the MediaPipe face pipeline and apply the 52 ARKit blendshapes"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_label = "Estimate Face"
+    bl_description = (
+        "Run the MediaPipe face pipeline on the reference image and cache the "
+        "result; the mesh is not touched until Apply Face"
+    )
+    bl_options = {"REGISTER"}
+
+    _timer = None
+    _state = None
+    _cancel_requested = False
+    _runner = None
 
     @classmethod
     def poll(cls, context):
-        return True
+        if _active_face_estimate() is not None:
+            return False
+        settings = getattr(context.scene, "sam3d_pose", None)
+        if settings is None:
+            return False
+        return bool((settings.image_path or "").strip())
+
+    def invoke(self, context, event):
+        return self._start(context)
 
     def execute(self, context):
+        return self._start(context)
+
+    def _start(self, context):
+        global _ACTIVE_FACE_ESTIMATE
+
+        if getattr(context, "window", None) is None:
+            self.report(
+                {"ERROR"},
+                "The estimation needs a Blender window; it cannot run in the "
+                "background",
+            )
+            return {"CANCELLED"}
+
         settings = context.scene.sam3d_pose
         prefs = _preferences(context)
         if prefs is None:
@@ -328,47 +1253,205 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
             self.report({"ERROR"}, "Choose an existing reference image")
             return {"CANCELLED"}
 
-        mesh = settings.face_mesh
-        if mesh is None and settings.armature is not None:
-            mesh = face_applier.find_mesh(settings.armature)
-        if mesh is None or getattr(mesh, "type", "") != "MESH":
-            self.report({"ERROR"}, "Choose the mesh that carries the face shape keys")
-            return {"CANCELLED"}
-
         runner = cli.Sam3dCli.from_preferences(prefs)
         if not os.path.isfile(runner.executable):
             self.report({"ERROR"}, "Binary not found: " + runner.executable)
             return {"CANCELLED"}
 
-        root = runner.repo_root
-        _bundle, _manifest, _detector, face_models = cli.model_paths(root)
+        _bundle, _manifest, _detector, face_models = cli.model_paths(
+            cli.models_dir(prefs)
+        )
         if not os.path.isdir(face_models):
             self.report({"ERROR"}, "Face models missing: " + face_models)
             return {"CANCELLED"}
 
-        work_dir = tempfile.mkdtemp(prefix="sam3d_face_")
-        out_json = os.path.join(work_dir, "face.json")
-
+        # A format the engine cannot decode is converted here, on the main
+        # thread: the conversion needs Blender and the worker thread must
+        # not touch bpy.  The scene keeps the original file.
         try:
-            data = runner.face(image, out_json, face_models)
-        except cli.Sam3dError as exc:
+            inference_image = image_conversion.convert_if_needed(image)
+        except image_conversion.ConversionError as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
 
-        faces = data.get("faces") or []
-        if not faces:
-            self.report({"WARNING"}, "No face was detected in the reference image")
-            settings.last_face_result = "no face detected"
+        state = {
+            "done": False,
+            "error": "",
+            "cancelled": False,
+            "result": None,
+            "source": "",
+            "image": image,
+            "inference_image": inference_image,
+        }
+        self._state = state
+        self._cancel_requested = False
+        self._runner = runner
+        _ACTIVE_FACE_ESTIMATE = self
+
+        job = _face_job(runner, inference_image, face_models)
+        threading.Thread(
+            target=_run_inference_job, args=(job, state), daemon=True
+        ).start()
+
+        settings.face_estimate_running = True
+        settings.face_estimate_status = "Estimating..."
+        window_manager = context.window_manager
+        self._timer = window_manager.event_timer_add(0.2, window=context.window)
+        window_manager.modal_handler_add(self)
+        _redraw(context)
+        return {"RUNNING_MODAL"}
+
+    def request_cancel(self) -> None:
+        """Stops the running face pipeline."""
+        state = self._state or {}
+        state["cancelled"] = True
+        self._cancel_requested = True
+        if self._runner is not None:
+            self._runner.cancel()
+
+    def modal(self, context, event):
+        state = self._state or {}
+        settings = context.scene.sam3d_pose
+
+        if event.type == "ESC":
+            if self._cancel_requested:
+                self._finish(context)
+                settings.face_estimate_running = False
+                settings.face_estimate_status = "Cancelled"
+                self.report({"WARNING"}, "The face estimation was cancelled")
+                return {"CANCELLED"}
+            self.request_cancel()
+            settings.face_estimate_status = "Cancelling..."
+            self.report({"INFO"}, "Cancelling the face estimation...")
+            return {"RUNNING_MODAL"}
+
+        if event.type != "TIMER":
+            return {"PASS_THROUGH"}
+
+        if not state.get("done"):
+            return {"PASS_THROUGH"}
+
+        self._finish(context)
+        settings.face_estimate_running = False
+
+        if state.get("cancelled"):
+            settings.face_estimate_status = "Cancelled"
+            self.report({"WARNING"}, "The face estimation was cancelled")
             return {"CANCELLED"}
 
-        scores = face_applier.scores_from_result(faces[0])
-        report = face_applier.apply_blendshapes(
-            mesh,
-            scores,
-            settings.custom_face_map,
-            keyframe=settings.insert_keyframe,
-            frame=context.scene.frame_current,
-        )
+        if state.get("error"):
+            settings.face_estimate_status = "Failed"
+            self.report({"ERROR"}, state["error"])
+            return {"CANCELLED"}
+
+        result = state.get("result") or {}
+        image = state.get("image") or ""
+
+        # The artist may have picked another image while the models worked;
+        # the result belongs to the old one and must not be cached.
+        if bpy.path.abspath(settings.image_path or "") != image:
+            settings.face_estimate_status = "The reference image changed"
+            self.report(
+                {"WARNING"},
+                "The reference image changed while estimating; the result "
+                "was discarded",
+            )
+            return {"CANCELLED"}
+
+        faces = result.get("faces") or []
+        if not faces:
+            settings.face_estimate_status = "No face found"
+            self.report({"WARNING"}, "No face was detected in the reference image")
+            return {"CANCELLED"}
+
+        cache = estimation.store_face(result, image)
+        settings.face_estimate_source = image
+        previews.set_face(cache, settings.show_face_overlay)
+        settings.face_estimate_status = "Estimated - press Apply Face"
+        self.report({"INFO"}, "The face was estimated; press Apply Face")
+        return {"FINISHED"}
+
+    def _finish(self, context) -> None:
+        """Leaves the modal state; the timer is the only thing to release."""
+        window_manager = context.window_manager
+        if self._timer is not None:
+            try:
+                window_manager.event_timer_remove(self._timer)
+            except (RuntimeError, ValueError):
+                pass
+            self._timer = None
+
+
+class SAM3D_OT_cancel_face_estimate(bpy.types.Operator):
+    """Stops a face estimation that is still running."""
+
+    bl_idname = "sam3d.cancel_face_estimate"
+    bl_label = "Cancel"
+    bl_description = "Stop the running face estimation"
+    bl_options = {"REGISTER"}
+
+    @classmethod
+    def poll(cls, context):
+        return _active_face_estimate() is not None
+
+    def execute(self, context):
+        active = _active_face_estimate()
+        if active is None:
+            self.report({"INFO"}, "Nothing is running")
+            return {"CANCELLED"}
+        active.request_cancel()
+        settings = getattr(context.scene, "sam3d_pose", None)
+        if settings is not None:
+            settings.face_estimate_status = "Cancelling..."
+        self.report({"INFO"}, "Cancelling the face estimation...")
+        return {"FINISHED"}
+
+
+class SAM3D_OT_apply_face(bpy.types.Operator):
+    """Puts the cached face estimation on the face mesh.
+
+    The pipeline is not run again: the cached result of the last Estimate
+    Face run is applied, so another mesh or another mapping can be tried
+    without repeating the inference.
+    """
+
+    bl_idname = "sam3d.apply_face"
+    bl_label = "Apply Face"
+    bl_description = "Apply the cached face estimation to the selected mesh"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return estimation.get_face() is not None
+
+    def execute(self, context):
+        settings = context.scene.sam3d_pose
+        cache = estimation.get_face()
+        if cache is None:
+            self.report({"ERROR"}, "Estimate the face first")
+            return {"CANCELLED"}
+
+        mesh = face_applier.find_mesh(settings.armature, settings.face_mesh)
+        if mesh is None or getattr(mesh, "type", "") != "MESH":
+            self.report({"ERROR"}, "Choose the mesh that carries the face shape keys")
+            return {"CANCELLED"}
+
+        scores = face_applier.scores_from_result(cache.face)
+        if not scores:
+            self.report({"ERROR"}, "The cached estimation holds no blendshape scores")
+            return {"CANCELLED"}
+
+        try:
+            report = face_applier.apply_blendshapes(
+                mesh,
+                scores,
+                settings.custom_face_map,
+                keyframe=settings.insert_keyframe,
+                frame=context.scene.frame_current,
+            )
+        except ValueError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
 
         settings.last_face_result = (
             f"{report['matched']}/{len(face_applier.BLENDSHAPE_NAMES)} shape keys applied"
@@ -377,10 +1460,45 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class SAM3D_OT_reset_face(bpy.types.Operator):
+    """Clears the face expression of the mesh again."""
+
+    bl_idname = "sam3d.reset_face"
+    bl_label = "Reset Face"
+    bl_description = (
+        "Set every shape key that a previous run drove back to zero; the "
+        "cached estimation is kept, so Apply Face can put it back"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        settings = getattr(context.scene, "sam3d_pose", None)
+        if settings is None:
+            return False
+        mesh = face_applier.find_mesh(settings.armature, settings.face_mesh)
+        return mesh is not None and getattr(mesh, "type", "") == "MESH"
+
+    def execute(self, context):
+        settings = context.scene.sam3d_pose
+        mesh = face_applier.find_mesh(settings.armature, settings.face_mesh)
+        if mesh is None:
+            self.report({"ERROR"}, "Choose the mesh that carries the face shape keys")
+            return {"CANCELLED"}
+
+        cleared = face_applier.reset_blendshapes(mesh)
+        settings.last_face_result = f"{cleared} shape keys cleared"
+        self.report({"INFO"}, settings.last_face_result)
+        return {"FINISHED"}
+
+
 class SAM3D_OT_reset_pose(bpy.types.Operator):
     bl_idname = "sam3d.reset_pose"
     bl_label = "Reset pose"
-    bl_description = "Clear every pose bone back to the rest position"
+    bl_description = (
+        "Clear every pose bone back to the rest position; the cached "
+        "estimation is kept, so Apply Pose can put it back"
+    )
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod

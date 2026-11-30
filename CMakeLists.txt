@@ -6,6 +6,18 @@ project(sam3d_blender
     LANGUAGES CXX
 )
 
+# The packaged Blender extension ships sam3d-cli next to its shared libraries
+# in sam3d_blender/bin/, so that binary has to find them through $ORIGIN
+# instead of through the absolute Pixi environment path CMake would bake in.
+# A separate build tree (build-portable) is used for packaging; the regular
+# build/ and build-cuda/ trees keep the absolute RPATH so they keep running
+# straight from the checkout.
+option(SAM3D_PORTABLE "Emit a $ORIGIN RPATH (packaging build only)" OFF)
+if(SAM3D_PORTABLE)
+    set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
+    set(CMAKE_INSTALL_RPATH "$ORIGIN")
+endif()
+
 # Keep CMake strictly inside the Pixi environment (never touch host system libs)
 if(DEFINED ENV{CONDA_PREFIX})
     if(WIN32)
@@ -76,6 +88,10 @@ target_compile_features(sam3d-cli PRIVATE cxx_std_20)
 set_target_properties(sam3d-cli PROPERTIES CXX_EXTENSIONS OFF)
 target_link_libraries(sam3d-cli PRIVATE sam3d_core)
 
+# `cmake --install` puts the engine into <prefix>/bin; tools/package_extension.py
+# copies the binary (and its libraries) into the extension instead.
+install(TARGETS sam3d-cli RUNTIME DESTINATION bin)
+
 include(CTest)
 if(BUILD_TESTING)
     add_test(NAME cli_baseline COMMAND sam3d-cli)
@@ -128,6 +144,10 @@ if(BUILD_TESTING)
     add_executable(mhr_fast_keypoints_test engine/tests/sam3d/mhr_fast_keypoints_test.cpp)
     target_link_libraries(mhr_fast_keypoints_test PRIVATE sam3d_core)
     add_test(NAME mhr_fast_keypoints COMMAND mhr_fast_keypoints_test)
+
+    add_executable(mhr70_skeleton_test engine/tests/sam3d/mhr70_skeleton_test.cpp)
+    target_link_libraries(mhr70_skeleton_test PRIVATE sam3d_core)
+    add_test(NAME mhr70_skeleton COMMAND mhr70_skeleton_test)
 
     add_executable(body_runner_test engine/tests/sam3d/body_runner_test.cpp)
     target_link_libraries(body_runner_test PRIVATE sam3d_core)
@@ -225,6 +245,18 @@ if(BUILD_TESTING)
     add_test(
         NAME extension_logic
         COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/addon/tests/test_extension_logic.py
+    )
+
+    # The packaged zip (dist/) is checked end-to-end: the bundled engine must
+    # run in a pristine environment and answer a worker ping.  Skips (77)
+    # when no package has been built yet.
+    add_test(
+        NAME packaged_extension
+        COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/addon/tests/test_packaged_extension.py
+    )
+    set_tests_properties(packaged_extension PROPERTIES
+        SKIP_RETURN_CODE 77
+        TIMEOUT 600
     )
 
     # The Blender integration test needs a Blender binary; it is skipped when

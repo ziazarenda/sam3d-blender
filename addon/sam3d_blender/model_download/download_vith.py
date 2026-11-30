@@ -87,6 +87,58 @@ def download_file(url: str, dest: Path, expected_bytes: int, expected_sha256: st
     part.replace(dest)
 
 
+def run(
+    dest=Path("models/sam3d-body-vith/weights"),
+    scope: str = "body",
+    manifest=Path("models/sam3d-body-vith/metadata/manifest.json"),
+    repo: str = DEFAULT_REPO,
+    revision: str = "main",
+    subdir: str = DEFAULT_SUBDIR,
+    dry_run: bool = False,
+) -> int:
+    """Downloads the pinned bundle into `dest`.
+
+    Split out of :func:`main` so the Blender extension can call it from its
+    "Download models" operator without going through argparse.
+    """
+    manifest = Path(manifest)
+    dest = Path(dest)
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    graphs = data["graphs"]
+    if scope == "body":
+        graphs = [g for g in graphs if g["role"] in BODY_ROLES]
+
+    items = [
+        (g["path"], int(g["bytes"]), g["sha256"], g["role"]) for g in graphs
+    ] + [
+        (a["path"], int(a["bytes"]), a["sha256"], "artifact") for a in data["artifacts"]
+    ]
+
+    total_bytes = sum(b for _, b, _, _ in items)
+    print(
+        f"Bundle scope={scope}: {len(items)} files, "
+        f"{total_bytes / (1024 * 1024):.2f} MiB total -> {dest}"
+    )
+
+    for rel_path, expected_bytes, expected_sha256, label in items:
+        target = dest / rel_path
+        url = f"https://huggingface.co/{repo}/resolve/{revision}/{subdir}/{rel_path}"
+
+        if verify_existing(target, expected_bytes, expected_sha256):
+            print(f"[OK]   {rel_path} ({label})")
+            continue
+
+        if dry_run:
+            print(f"[PLAN] {rel_path} ({expected_bytes / (1024 * 1024):.2f} MiB) <- {url}")
+            continue
+
+        print(f"[GET]  {rel_path} ({label})")
+        download_file(url, target, expected_bytes, expected_sha256)
+
+    print("Done.")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Download pinned ViT-H ONNX & MHR files.")
     parser.add_argument(
@@ -111,40 +163,15 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
-    manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
-    graphs = manifest["graphs"]
-    if args.scope == "body":
-        graphs = [g for g in graphs if g["role"] in BODY_ROLES]
-
-    items = [
-        (g["path"], int(g["bytes"]), g["sha256"], g["role"]) for g in graphs
-    ] + [
-        (a["path"], int(a["bytes"]), a["sha256"], "artifact") for a in manifest["artifacts"]
-    ]
-
-    total_bytes = sum(b for _, b, _, _ in items)
-    print(
-        f"Bundle scope={args.scope}: {len(items)} files, "
-        f"{total_bytes / (1024 * 1024):.2f} MiB total -> {args.dest}"
+    return run(
+        dest=args.dest,
+        scope=args.scope,
+        manifest=args.manifest,
+        repo=args.repo,
+        revision=args.revision,
+        subdir=args.subdir,
+        dry_run=args.dry_run,
     )
-
-    for rel_path, expected_bytes, expected_sha256, label in items:
-        dest = args.dest / rel_path
-        url = f"https://huggingface.co/{args.repo}/resolve/{args.revision}/{args.subdir}/{rel_path}"
-
-        if verify_existing(dest, expected_bytes, expected_sha256):
-            print(f"[OK]   {rel_path} ({label})")
-            continue
-
-        if args.dry_run:
-            print(f"[PLAN] {rel_path} ({expected_bytes / (1024 * 1024):.2f} MiB) <- {url}")
-            continue
-
-        print(f"[GET]  {rel_path} ({label})")
-        download_file(url, dest, expected_bytes, expected_sha256)
-
-    print("Done.")
-    return 0
 
 
 if __name__ == "__main__":

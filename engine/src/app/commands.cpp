@@ -7,6 +7,7 @@
 #include "retargeting/makehuman/default_rig_retargeter.hpp"
 #include "sam3d/body_runner.hpp"
 #include "sam3d/file_integrity.hpp"
+#include "sam3d/mhr70_skeleton.hpp"
 #include "sam3d/model_manifest.hpp"
 
 #include <nlohmann/json.hpp>
@@ -400,6 +401,39 @@ namespace app
 
                 output["pred_keypoints_3d"] = vec_to_3d(result.pred_keypoints_3d, result.batch_size, 70, 3);
                 output["pred_keypoints_2d"] = vec_to_3d(result.pred_keypoints_2d, result.batch_size, 70, 2);
+
+                // Static MHR-70 metadata plus a derived per-joint confidence
+                // for the Blender skeleton overlay: the model itself has no
+                // confidence tensor, so the score comes from depth sign,
+                // image/bbox margins and the detector score.
+                nlohmann::json keypoint_names = nlohmann::json::array();
+                for (const char* name : sam3d::kMhr70KeypointNames)
+                    keypoint_names.push_back(name);
+                output["keypoint_names"] = std::move(keypoint_names);
+
+                nlohmann::json skeleton_pairs = nlohmann::json::array();
+                for (const auto& pair : sam3d::kMhr70SkeletonPairs)
+                    skeleton_pairs.push_back({pair[0], pair[1]});
+                output["skeleton_pairs"] = std::move(skeleton_pairs);
+
+                if (image.width > 0 && image.height > 0)
+                {
+                    sam3d::Mhr70ConfidenceInput confidence_input;
+                    confidence_input.keypoints_3d = result.pred_keypoints_3d;
+                    confidence_input.keypoints_2d = result.pred_keypoints_2d;
+                    confidence_input.cam_t = result.pred_cam_t;
+                    confidence_input.bboxes = bboxes;
+                    confidence_input.det_scores = det_scores;
+                    confidence_input.batch_size = result.batch_size;
+                    confidence_input.image_width = image.width;
+                    confidence_input.image_height = image.height;
+                    output["keypoint_confidence"] = vec_to_2d(
+                        sam3d::mhr70_keypoint_confidence(confidence_input),
+                        result.batch_size,
+                        70
+                    );
+                }
+
                 output["pred_cam_t"] = vec_to_2d(result.pred_cam_t, result.batch_size, 3);
                 output["focal_length"] = result.focal_length;
                 output["global_rot"] = vec_to_2d(result.global_rot, result.batch_size, 3);
