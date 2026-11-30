@@ -335,22 +335,35 @@ def _source_rest_matrices(
 def _source_chains(source_rig: dict) -> dict:
     """The source bones behind every target bone, shallowest first.
 
-    `source_rig` carries the bone mapping and the hierarchy of the source
-    rig; the chains are what the target bone stands for.
+    `source_rig` carries the bone mapping, the hierarchy of the source rig,
+    and optional anatomical segment chains (`segments`) so split bones on a
+    MakeHuman target aim along the same segment chord as single-control rigs.
     """
     mapping = source_rig.get("mapping") or {}
     depths = source_rig.get("depths") or {}
+    segments = source_rig.get("segments") or {}
 
-    chains: dict[str, list] = {}
+    by_member: dict[str, tuple[str, ...]] = {}
+    for members in segments.values():
+        group = tuple(members)
+        for member in group:
+            by_member[member] = group
+
+    chains: dict[str, dict[str, int]] = {}
     for source, targets in mapping.items():
         if isinstance(targets, str):
             targets = (targets,)
-        depth = depths.get(source, 0)
+        expanded = by_member.get(source, (source,))
         for target in targets:
-            chains.setdefault(target, []).append((depth, source))
+            bucket = chains.setdefault(target, {})
+            for member in expanded:
+                bucket[member] = depths.get(member, 0)
 
     return {
-        target: [source for _depth, source in sorted(entries)]
+        target: [
+            member
+            for member, _depth in sorted(entries.items(), key=lambda item: (item[1], item[0]))
+        ]
         for target, entries in chains.items()
     }
 
