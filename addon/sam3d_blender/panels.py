@@ -65,21 +65,81 @@ def _draw_reference_box(layout, context, settings) -> None:
         )
 
 
-def _draw_map_field(layout, settings, prop: str, target: str):
-    field = layout.row(align=True)
-    field.scale_y = INPUT_SCALE_Y
-    field.prop(settings, prop, text="")
+def _draw_map_field(layout, context, settings, target: str):
+    is_bone = target == "bone"
+    map_path = (
+        settings.custom_bone_map_path if is_bone else settings.custom_face_map_path
+    ) or ""
+    inline_text = (
+        settings.custom_bone_map if is_bone else settings.custom_face_map
+    ) or ""
 
-    row = layout.row(align=True)
-    row.scale_y = BUTTON_SCALE_Y
-    op = row.operator("sam3d.select_map_file", text="Browse", icon="FILE_FOLDER")
-    if op is not None:
+    if map_path.strip():
+        filename = os.path.basename(map_path.strip())
+        resolved = bpy.path.abspath(map_path.strip())
+        exists_on_disk = os.path.isfile(resolved)
+
+        row = layout.row(align=True)
+        row.scale_y = BUTTON_SCALE_Y
+        op = row.operator(
+            "sam3d.select_map_file",
+            text=filename or "Custom Map",
+            icon="TEXT",
+        )
         op.target = target
-    if target == "bone":
-        row.operator("sam3d.new_bone_map", text="New Template", icon="ADD")
+        clr = row.row(align=True)
+        clr.scale_x = 1.5
+        clr_op = clr.operator("sam3d.clear_map", text="", icon="X")
+        clr_op.target = target
+
+        file_row = layout.row(align=True)
+        file_row.scale_y = BUTTON_SCALE_Y
+        edit_col = file_row.row(align=True)
+        edit_col.enabled = exists_on_disk
+        edit_op = edit_col.operator("sam3d.open_map_file", text="Edit File", icon="GREASEPENCIL")
+        edit_op.target = target
+
+        del_col = file_row.row(align=True)
+        del_col.enabled = exists_on_disk
+        del_op = del_col.operator("sam3d.delete_map_file", text="Remove", icon="TRASH")
+        del_op.target = target
+
+        actions = layout.row(align=True)
+        actions.scale_y = BUTTON_SCALE_Y
+    elif inline_text.strip():
+        row = layout.row(align=True)
+        row.scale_y = BUTTON_SCALE_Y
+        op = row.operator(
+            "sam3d.select_map_file",
+            text="Inline JSON Map",
+            icon="TEXT",
+        )
+        op.target = target
+        clr = row.row(align=True)
+        clr.scale_x = 1.5
+        clr_op = clr.operator("sam3d.clear_map", text="", icon="X")
+        clr_op.target = target
+
+        actions = layout.row(align=True)
+        actions.scale_y = BUTTON_SCALE_Y
     else:
-        row.operator("sam3d.new_face_map", text="New Template", icon="ADD")
-    return row
+        actions = layout.row(align=True)
+        actions.scale_y = BUTTON_SCALE_Y
+        op = actions.operator("sam3d.select_map_file", text="Open Map", icon="FILE_FOLDER")
+        op.target = target
+
+    if is_bone:
+        actions.operator("sam3d.new_bone_map", text="New Template", icon="ADD")
+        if operators._target_armature(context) is None:
+            hint = layout.row()
+            hint.enabled = False
+            hint.label(text="Select an Armature to create a template", icon="INFO")
+    else:
+        actions.operator("sam3d.new_face_map", text="New Template", icon="ADD")
+        if operators._target_mesh(context) is None:
+            hint = layout.row()
+            hint.enabled = False
+            hint.label(text="Select a Mesh to create a template", icon="INFO")
 
 
 def _setup_box(layout, context):
@@ -238,7 +298,7 @@ class SAM3D_PT_rig(bpy.types.Panel):
         col.prop(settings, "rig_preset")
 
         if settings.rig_preset == "custom":
-            _draw_map_field(rig_box, settings, "custom_bone_map", "bone")
+            _draw_map_field(rig_box, context, settings, "bone")
         if settings.face:
             col.prop(settings, "face_mesh")
 
@@ -276,7 +336,7 @@ class SAM3D_PT_face(bpy.types.Panel):
             layout, settings, "face_mapping_open", "Shape Key Map"
         )
         if map_open:
-            _draw_map_field(map_box, settings, "custom_face_map", "shape")
+            _draw_map_field(map_box, context, settings, "shape")
             map_box.label(
                 text=f"{len(face_applier.BLENDSHAPE_NAMES)} ARKit coefficients",
                 icon="INFO",

@@ -558,11 +558,173 @@ class SAM3D_OT_select_image(bpy.types.Operator):
 MAP_FILE_FILTER = "*.json"
 
 
+def _maps_dir(create: bool = False) -> str:
+    folder = os.path.join(os.path.dirname(os.path.realpath(__file__)), "maps")
+    if create:
+        os.makedirs(folder, exist_ok=True)
+    return folder
+
+
+def _safe_map_filename(prefix: str, obj_name: str) -> str:
+    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in (obj_name or "").strip())
+    safe = safe.strip("_")
+    return f"{prefix}_{safe}.json" if safe else f"{prefix}.json"
+
+
+def _resolve_map_text(path: str, fallback: str) -> str:
+    resolved = bpy.path.abspath(path or "") if path else ""
+    if resolved and os.path.isfile(resolved):
+        try:
+            with open(resolved, "r", encoding="utf-8") as handle:
+                return handle.read()
+        except OSError as exc:
+            raise ValueError(f"Cannot read map file {resolved}: {exc}") from exc
+    return fallback
+
+
+class SAM3D_OT_clear_map(bpy.types.Operator):
+    """Clear the selected custom bone or shape key map."""
+
+    bl_idname = "sam3d.clear_map"
+    bl_label = "Clear Map"
+    bl_description = "Clear the current custom map"
+    bl_options = {"REGISTER", "UNDO"}
+
+    target: bpy.props.EnumProperty(
+        name="Map",
+        items=(
+            ("bone", "Bone map", "The bone map of the target rig"),
+            ("shape", "Shape key map", "The shape key map of the face mesh"),
+        ),
+        default="bone",
+    )
+
+    def execute(self, context):
+        settings = context.scene.sam3d_pose
+        if self.target == "bone":
+            settings.custom_bone_map_path = ""
+            settings.custom_bone_map = ""
+        else:
+            settings.custom_face_map_path = ""
+            settings.custom_face_map = ""
+        return {"FINISHED"}
+
+
+class SAM3D_OT_open_map_file(bpy.types.Operator):
+    """Open the active custom map JSON file in the system editor."""
+
+    bl_idname = "sam3d.open_map_file"
+    bl_label = "Edit File"
+    bl_description = "Open the JSON map file in your text editor"
+    bl_options = {"REGISTER"}
+
+    target: bpy.props.EnumProperty(
+        name="Map",
+        items=(
+            ("bone", "Bone map", "The bone map of the target rig"),
+            ("shape", "Shape key map", "The shape key map of the face mesh"),
+        ),
+        default="bone",
+    )
+
+    def execute(self, context):
+        settings = context.scene.sam3d_pose
+        raw = (
+            settings.custom_bone_map_path
+            if self.target == "bone"
+            else settings.custom_face_map_path
+        ) or ""
+        path = bpy.path.abspath(raw) if raw else ""
+        if not path or not os.path.isfile(path):
+            self.report({"ERROR"}, "No map file found on disk. Create a template or open a file first")
+            return {"CANCELLED"}
+        try:
+            bpy.ops.wm.path_open(filepath=path)
+        except (RuntimeError, TypeError) as exc:
+            self.report({"ERROR"}, "Cannot open the map file: " + str(exc))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class SAM3D_OT_delete_map_file(bpy.types.Operator):
+    """Permanently delete the active custom map JSON file after confirmation."""
+
+    bl_idname = "sam3d.delete_map_file"
+    bl_label = "Delete Map File?"
+    bl_description = "Delete the active JSON map file from disk"
+    bl_options = {"REGISTER"}
+
+    target: bpy.props.EnumProperty(
+        name="Map",
+        items=(
+            ("bone", "Bone map", "The bone map of the target rig"),
+            ("shape", "Shape key map", "The shape key map of the face mesh"),
+        ),
+        default="bone",
+    )
+
+    @classmethod
+    def poll(cls, context):
+        settings = getattr(context.scene, "sam3d_pose", None)
+        if settings is None:
+            return False
+        for raw in (settings.custom_bone_map_path, settings.custom_face_map_path):
+            path = bpy.path.abspath(raw) if raw else ""
+            if path and os.path.isfile(path):
+                return True
+        return False
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self)
+
+    def draw(self, context):
+        settings = context.scene.sam3d_pose
+        raw = (
+            settings.custom_bone_map_path
+            if self.target == "bone"
+            else settings.custom_face_map_path
+        ) or ""
+        path = bpy.path.abspath(raw) if raw else ""
+        name = os.path.basename(path)
+        col = self.layout.column()
+        col.alert = True
+        col.label(text=f"Are you sure you want to delete {name}?", icon="ERROR")
+        sub = self.layout.row()
+        sub.enabled = False
+        sub.label(text="This removes the file from disk.")
+
+    def execute(self, context):
+        settings = context.scene.sam3d_pose
+        raw = (
+            settings.custom_bone_map_path
+            if self.target == "bone"
+            else settings.custom_face_map_path
+        ) or ""
+        path = bpy.path.abspath(raw) if raw else ""
+        if not path or not os.path.isfile(path):
+            self.report({"WARNING"}, "Map file was not found on disk")
+            return {"CANCELLED"}
+        name = os.path.basename(path)
+        try:
+            os.unlink(path)
+        except OSError as exc:
+            self.report({"ERROR"}, f"Could not delete {name}: {exc}")
+            return {"CANCELLED"}
+        if self.target == "bone":
+            settings.custom_bone_map_path = ""
+            settings.custom_bone_map = ""
+        else:
+            settings.custom_face_map_path = ""
+            settings.custom_face_map = ""
+        self.report({"INFO"}, f"Deleted {name}")
+        return {"FINISHED"}
+
+
 class SAM3D_OT_select_map_file(bpy.types.Operator):
     """Picks a JSON file with a bone map or a shape key map."""
 
     bl_idname = "sam3d.select_map_file"
-    bl_label = "Browse"
+    bl_label = "Open Map"
     bl_description = (
         "Pick a JSON file with the map. The file browser only shows JSON files"
     )
@@ -583,13 +745,17 @@ class SAM3D_OT_select_map_file(bpy.types.Operator):
     filter_folder: bpy.props.BoolProperty(default=True, options={"HIDDEN"})
 
     def invoke(self, context, event):
-        current = ""
-        if self.target == "bone":
-            current = getattr(context.scene.sam3d_pose, "custom_bone_map", "") or ""
-        else:
-            current = getattr(context.scene.sam3d_pose, "custom_face_map", "") or ""
-        if current and not self.filepath:
-            self.filepath = ""
+        settings = context.scene.sam3d_pose
+        current_path = (
+            settings.custom_bone_map_path
+            if self.target == "bone"
+            else settings.custom_face_map_path
+        ) or ""
+        if not self.filepath:
+            if current_path and os.path.isfile(bpy.path.abspath(current_path)):
+                self.filepath = bpy.path.abspath(current_path)
+            else:
+                self.filepath = _maps_dir(create=True) + os.sep
 
         params = context.window_manager.fileselect_add(self)
         for name, value in (
@@ -635,8 +801,10 @@ class SAM3D_OT_select_map_file(bpy.types.Operator):
 
         settings = context.scene.sam3d_pose
         if self.target == "bone":
+            settings.custom_bone_map_path = path
             settings.custom_bone_map = text
         else:
+            settings.custom_face_map_path = path
             settings.custom_face_map = text
         self.report({"INFO"}, "Map loaded from " + path)
         return {"FINISHED"}
@@ -698,38 +866,79 @@ def _target_mesh(context):
     return None
 
 
+def _sanitize_map_filename(raw: str, fallback: str) -> str:
+    name = os.path.basename((raw or "").strip())
+    if name.lower().endswith(".json"):
+        name = name[:-5]
+    safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in name).strip("._")
+    if not safe:
+        return fallback
+    return f"{safe}.json"
+
+
 def _apply_map_template(
-    context, operator, *, prop_name: str, text_name: str, template: dict, label: str
+    context,
+    operator,
+    *,
+    prop_name: str,
+    path_prop_name: str,
+    text_name: str,
+    filename: str,
+    template: dict,
+    label: str,
 ) -> None:
-    content = json.dumps(template, indent=2, sort_keys=False) + "\n"
-    setattr(context.scene.sam3d_pose, prop_name, content)
+    content = json.dumps(template, indent=2, sort_keys=False) + chr(10)
+    filepath = os.path.join(_maps_dir(create=True), filename)
+    with open(filepath, "w", encoding="utf-8") as handle:
+        handle.write(content)
+
+    settings = context.scene.sam3d_pose
+    setattr(settings, path_prop_name, filepath)
+    setattr(settings, prop_name, content)
     text = _write_text_block(text_name, content)
     if _show_text_block(context, text):
-        operator.report({"INFO"}, f"{label} template created. Edit it in the text editor")
+        operator.report({"INFO"}, f"{label} template saved to {filename} and opened in text editor")
     else:
-        operator.report({"INFO"}, f"{label} template created as the text block '{text_name}'")
+        operator.report({"INFO"}, f"{label} template saved to {filepath}")
 
 
 class SAM3D_OT_new_bone_map(bpy.types.Operator):
-    """Creates a bone map template from the bones of the target rig.
-
-    The template lists every source bone the retargeter emits and the target
-    bone that most likely belongs to it.  It is written into a text block, so
-    it can be edited in the text editor, and assigned to the Bone map field
-    at the same time.
-    """
+    """Creates a bone map template file from the bones of the target rig."""
 
     bl_idname = "sam3d.new_bone_map"
-    bl_label = "New Template"
+    bl_label = "New Bone Map Template"
     bl_description = (
-        "Create a bone map template from the bones of the target rig and open "
-        "it in the text editor"
+        "Create a bone map template JSON file in the addon maps folder"
     )
     bl_options = {"REGISTER"}
+
+    filename: bpy.props.StringProperty(
+        name="File Name",
+        description="Name of the JSON file to create in the maps folder",
+        default="",
+    )
 
     @classmethod
     def poll(cls, context):
         return _target_armature(context) is not None
+
+    def invoke(self, context, event):
+        armature = _target_armature(context)
+        if armature is None:
+            self.report({"ERROR"}, "Choose an armature")
+            return {"CANCELLED"}
+        self.filename = _safe_map_filename("bone_map", armature.name)
+        return context.window_manager.invoke_props_dialog(self)
+
+    def draw(self, context):
+        col = self.layout.column()
+        col.scale_y = 1.3
+        col.prop(self, "filename", text="File Name")
+        candidate = _sanitize_map_filename(self.filename, "bone_map.json")
+        if os.path.isfile(os.path.join(_maps_dir(create=False), candidate)):
+            warn = self.layout.row()
+            warn.alert = True
+            warn.label(text=f"{candidate} exists and will be overwritten", icon="ERROR")
 
     def execute(self, context):
         armature = _target_armature(context)
@@ -742,13 +951,18 @@ class SAM3D_OT_new_bone_map(bpy.types.Operator):
         if preset == "custom":
             preset = "auto"
 
+        default_name = _safe_map_filename("bone_map", armature.name)
+        chosen = _sanitize_map_filename(self.filename, default_name)
+
         target_bones = [bone.name for bone in armature.pose.bones]
         template = rigs.suggest_bone_map(target_bones, preset)
         _apply_map_template(
             context,
             self,
             prop_name="custom_bone_map",
+            path_prop_name="custom_bone_map_path",
             text_name="sam3d_bone_map.json",
+            filename=chosen,
             template=template,
             label="Bone map",
         )
@@ -756,25 +970,42 @@ class SAM3D_OT_new_bone_map(bpy.types.Operator):
 
 
 class SAM3D_OT_new_face_map(bpy.types.Operator):
-    """Creates a shape key map template from the shape keys of the mesh.
-
-    The template lists every ARKit blendshape and the shape key of the mesh
-    that matches it.  It is written into a text block, so it can be edited
-    in the text editor, and assigned to the Shape key map field at the same
-    time.
-    """
+    """Creates a shape key map template file from the shape keys of the mesh."""
 
     bl_idname = "sam3d.new_face_map"
-    bl_label = "New Template"
+    bl_label = "New Shape Key Map Template"
     bl_description = (
-        "Create a shape key map template from the shape keys of the face mesh "
-        "and open it in the text editor"
+        "Create a shape key map template JSON file in the addon maps folder"
     )
     bl_options = {"REGISTER"}
+
+    filename: bpy.props.StringProperty(
+        name="File Name",
+        description="Name of the JSON file to create in the maps folder",
+        default="",
+    )
 
     @classmethod
     def poll(cls, context):
         return _target_mesh(context) is not None
+
+    def invoke(self, context, event):
+        mesh = _target_mesh(context)
+        if mesh is None:
+            self.report({"ERROR"}, "Choose the mesh that carries the face shape keys")
+            return {"CANCELLED"}
+        self.filename = _safe_map_filename("shape_key_map", mesh.name)
+        return context.window_manager.invoke_props_dialog(self)
+
+    def draw(self, context):
+        col = self.layout.column()
+        col.scale_y = 1.3
+        col.prop(self, "filename", text="File Name")
+        candidate = _sanitize_map_filename(self.filename, "shape_key_map.json")
+        if os.path.isfile(os.path.join(_maps_dir(create=False), candidate)):
+            warn = self.layout.row()
+            warn.alert = True
+            warn.label(text=f"{candidate} exists and will be overwritten", icon="ERROR")
 
     def execute(self, context):
         mesh = _target_mesh(context)
@@ -782,11 +1013,16 @@ class SAM3D_OT_new_face_map(bpy.types.Operator):
             self.report({"ERROR"}, "Choose the mesh that carries the face shape keys")
             return {"CANCELLED"}
 
+        default_name = _safe_map_filename("shape_key_map", mesh.name)
+        chosen = _sanitize_map_filename(self.filename, default_name)
+
         _apply_map_template(
             context,
             self,
             prop_name="custom_face_map",
+            path_prop_name="custom_face_map_path",
             text_name="sam3d_shape_key_map.json",
+            filename=chosen,
             template=face_applier.suggest_shape_key_map(mesh),
             label="Shape key map",
         )
@@ -1202,11 +1438,15 @@ class SAM3D_OT_apply_pose(bpy.types.Operator):
         preset = rigs.effective_preset(settings.rig_preset, target_bones)
 
         try:
+            bone_map_text = _resolve_map_text(
+                settings.custom_bone_map_path,
+                settings.custom_bone_map,
+            )
             mapping = rigs.resolve(
                 preset,
                 rigs.MAKEHUMAN_BONES,
                 target_bones,
-                settings.custom_bone_map,
+                bone_map_text,
             )
         except ValueError as exc:
             self.report({"ERROR"}, str(exc))
@@ -1271,13 +1511,21 @@ class SAM3D_OT_apply_pose(bpy.types.Operator):
             scores = face_applier.scores_from_result(face_result)
             mesh = face_applier.find_mesh(armature, settings.face_mesh)
             if mesh is not None and scores:
-                report = face_applier.apply_blendshapes(
-                    mesh,
-                    scores,
-                    settings.custom_face_map,
-                    keyframe=settings.insert_keyframe,
-                    frame=context.scene.frame_current,
-                )
+                try:
+                    face_map_text = _resolve_map_text(
+                        settings.custom_face_map_path,
+                        settings.custom_face_map,
+                    )
+                    report = face_applier.apply_blendshapes(
+                        mesh,
+                        scores,
+                        face_map_text,
+                        keyframe=settings.insert_keyframe,
+                        frame=context.scene.frame_current,
+                    )
+                except ValueError as exc:
+                    self.report({"ERROR"}, str(exc))
+                    return {"CANCELLED"}
                 settings.last_face_result = (
                     f"{report['matched']}/{len(face_applier.BLENDSHAPE_NAMES)} shape keys"
                 )
@@ -1575,10 +1823,14 @@ class SAM3D_OT_apply_face(bpy.types.Operator):
             return {"CANCELLED"}
 
         try:
+            face_map_text = _resolve_map_text(
+                settings.custom_face_map_path,
+                settings.custom_face_map,
+            )
             report = face_applier.apply_blendshapes(
                 mesh,
                 scores,
-                settings.custom_face_map,
+                face_map_text,
                 keyframe=settings.insert_keyframe,
                 frame=context.scene.frame_current,
             )
