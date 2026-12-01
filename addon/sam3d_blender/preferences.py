@@ -205,7 +205,7 @@ class SAM3D_AP_preferences(bpy.types.AddonPreferences):
         # Everything that is only needed for development hides behind a
         # disclosure triangle.
         header = layout.row(align=True)
-        icon = "DISCLOSURE_TRI_DOWN" if self.show_advanced else "DISCLOSURE_TRI_RIGHT"
+        icon = "TRIA_DOWN" if self.show_advanced else "TRIA_RIGHT"
         header.prop(
             self,
             "show_advanced",
