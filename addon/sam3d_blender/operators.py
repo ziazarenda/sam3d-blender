@@ -111,7 +111,7 @@ class SAM3D_OT_detect_repo(bpy.types.Operator):
         if not root:
             self.report(
                 {"ERROR"},
-                "No sam3d-blender checkout found; set the repository root by hand",
+                "No sam3d-blender checkout found. Set the repository root by hand",
             )
             return {"CANCELLED"}
 
@@ -184,7 +184,7 @@ class SAM3D_OT_detect_models(bpy.types.Operator):
         if not found:
             self.report(
                 {"ERROR"},
-                "No models folder found; press Download Models instead",
+                "No models folder found. Press Download Models instead",
             )
             return {"CANCELLED"}
 
@@ -279,14 +279,14 @@ class SAM3D_OT_download_models(bpy.types.Operator):
         except OSError as exc:
             self.report(
                 {"ERROR"},
-                f"Cannot create {dest} ({exc}); set the Models folder to a "
+                f"Cannot create {dest} ({exc}). Set the Models folder to a "
                 "writable location first",
             )
             return {"CANCELLED"}
         if not os.access(dest, os.W_OK):
             self.report(
                 {"ERROR"},
-                f"The models folder is not writable: {dest}; set the Models "
+                f"The models folder is not writable: {dest}. Set the Models "
                 "folder to a writable location first",
             )
             return {"CANCELLED"}
@@ -322,7 +322,7 @@ class SAM3D_OT_download_models(bpy.types.Operator):
             self._finish(context)
             self.report(
                 {"WARNING"},
-                "The download keeps running in the background; press Download "
+                "The download keeps running in the background. Press Download "
                 "Models again to check on it",
             )
             return {"CANCELLED"}
@@ -471,8 +471,8 @@ class SAM3D_OT_worker_stop(bpy.types.Operator):
     bl_idname = "sam3d.worker_stop"
     bl_label = "Unload model"
     bl_description = (
-        "Stop the persistent worker and release the model memory; "
-        "the next run loads the models again"
+        "Stop the persistent worker and release the model memory. "
+        "The next run loads the models again"
     )
     bl_options = {"REGISTER"}
 
@@ -482,7 +482,7 @@ class SAM3D_OT_worker_stop(bpy.types.Operator):
 
     def execute(self, context):
         cli.WORKER.stop()
-        self.report({"INFO"}, "Worker stopped; the models will reload on the next run")
+        self.report({"INFO"}, "Worker stopped. The models will reload on the next run")
         return {"FINISHED"}
 
 
@@ -564,7 +564,7 @@ class SAM3D_OT_select_map_file(bpy.types.Operator):
     bl_idname = "sam3d.select_map_file"
     bl_label = "Browse"
     bl_description = (
-        "Pick a JSON file with the map; the file browser only shows JSON files"
+        "Pick a JSON file with the map. The file browser only shows JSON files"
     )
     bl_options = {"REGISTER"}
 
@@ -705,7 +705,7 @@ def _apply_map_template(
     setattr(context.scene.sam3d_pose, prop_name, content)
     text = _write_text_block(text_name, content)
     if _show_text_block(context, text):
-        operator.report({"INFO"}, f"{label} template created; edit it in the text editor")
+        operator.report({"INFO"}, f"{label} template created. Edit it in the text editor")
     else:
         operator.report({"INFO"}, f"{label} template created as the text block '{text_name}'")
 
@@ -905,8 +905,8 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
     bl_idname = "sam3d.estimate_pose"
     bl_label = "Estimate Pose"
     bl_description = (
-        "Run SAM 3D Body on the reference image and cache the result; "
-        "the armature is not touched until Apply Pose"
+        "Run SAM 3D Body on the reference image and cache the result. "
+        "The armature is not touched until Apply Pose"
     )
     bl_options = {"REGISTER"}
 
@@ -934,7 +934,7 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
         if getattr(context, "window", None) is None:
             self.report(
                 {"ERROR"},
-                "The estimation needs a Blender window; it cannot run in the "
+                "The estimation needs a Blender window. It cannot run in the "
                 "background",
             )
             return {"CANCELLED"}
@@ -944,7 +944,7 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
         if prefs is None:
             self.report(
                 {"ERROR"},
-                "The extension preferences are not available; reopen the "
+                "The extension preferences are not available. Reopen the "
                 "extension in Preferences > Add-ons",
             )
             return {"CANCELLED"}
@@ -1106,7 +1106,7 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
             _redraw(context)
             self.report(
                 {"WARNING"},
-                "The reference image changed while estimating; the result "
+                "The reference image changed while estimating. The result "
                 "was discarded",
             )
             return {"CANCELLED"}
@@ -1123,9 +1123,9 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
         settings.estimate_source = image
         settings.last_timing = _timing_text(result.get("timing") or {})
         previews.set_estimation(cache, settings.show_overlay)
-        settings.estimate_status = "Estimated - press Apply Pose"
+        settings.estimate_status = "Estimated, now you can Apply Pose"
         _redraw(context)
-        self.report({"INFO"}, "The pose was estimated; press Apply Pose")
+        self.report({"INFO"}, "The pose was estimated, now you can Apply Pose")
         return {"FINISHED"}
 
     def _finish(self, context) -> None:
@@ -1213,7 +1213,7 @@ class SAM3D_OT_apply_pose(bpy.types.Operator):
             return {"CANCELLED"}
 
         if not mapping:
-            self.report({"ERROR"}, "No bones could be mapped; change the rig preset")
+            self.report({"ERROR"}, "No bones could be mapped. Change the rig preset")
             return {"CANCELLED"}
 
         if preset == "rigify":
@@ -1321,7 +1321,7 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
     bl_label = "Estimate Face"
     bl_description = (
         "Run the MediaPipe face pipeline on the reference image and cache the "
-        "result; the mesh is not touched until Apply Face"
+        "result. The mesh is not touched until Apply Face"
     )
     bl_options = {"REGISTER"}
 
@@ -1350,7 +1350,7 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
         if getattr(context, "window", None) is None:
             self.report(
                 {"ERROR"},
-                "The estimation needs a Blender window; it cannot run in the "
+                "The estimation needs a Blender window. It cannot run in the "
                 "background",
             )
             return {"CANCELLED"}
@@ -1360,7 +1360,7 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
         if prefs is None:
             self.report(
                 {"ERROR"},
-                "The extension preferences are not available; reopen the "
+                "The extension preferences are not available. Reopen the "
                 "extension in Preferences > Add-ons",
             )
             return {"CANCELLED"}
@@ -1484,7 +1484,7 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
             _redraw(context)
             self.report(
                 {"WARNING"},
-                "The reference image changed while estimating; the result "
+                "The reference image changed while estimating. The result "
                 "was discarded",
             )
             return {"CANCELLED"}
@@ -1501,7 +1501,7 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
         previews.set_face(cache, settings.show_face_overlay)
         settings.face_estimate_status = "Estimated - press Apply Face"
         _redraw(context)
-        self.report({"INFO"}, "The face was estimated; press Apply Face")
+        self.report({"INFO"}, "The face was estimated. Press Apply Face")
         return {"FINISHED"}
 
     def _finish(self, context) -> None:
@@ -1599,7 +1599,7 @@ class SAM3D_OT_reset_face(bpy.types.Operator):
     bl_idname = "sam3d.reset_face"
     bl_label = "Reset Face"
     bl_description = (
-        "Set every shape key that a previous run drove back to zero; the "
+        "Set every shape key that a previous run drove back to zero. The "
         "cached estimation is kept, so Apply Face can put it back"
     )
     bl_options = {"REGISTER", "UNDO"}
@@ -1629,7 +1629,7 @@ class SAM3D_OT_reset_pose(bpy.types.Operator):
     bl_idname = "sam3d.reset_pose"
     bl_label = "Reset pose"
     bl_description = (
-        "Clear every pose bone back to the rest position; the cached "
+        "Clear every pose bone back to the rest position. The cached "
         "estimation is kept, so Apply Pose can put it back"
     )
     bl_options = {"REGISTER", "UNDO"}
