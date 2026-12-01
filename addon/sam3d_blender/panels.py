@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import bpy
 
 from . import cli, estimation, face_applier, operators, previews
@@ -51,7 +52,9 @@ def _draw_reference_box(layout, context, settings) -> None:
             text=filename if filename else "Change Image",
             icon="IMAGE_DATA",
         )
-        row.operator("sam3d.clear_image", text="", icon="X")
+        clear_btn = row.row(align=True)
+        clear_btn.scale_x = 1.5
+        clear_btn.operator("sam3d.clear_image", text="", icon="X")
 
     prev_box, prev_open = draw_collapsible_box(
         layout, settings, "reference_preview_open", "Reference Preview"
@@ -97,14 +100,14 @@ def _setup_box(layout, context):
         draw_multiline_message(box, context, problem, width_offset=48)
     row = box.row(align=True)
     row.scale_y = BUTTON_SCALE_Y
-    row.operator("sam3d.open_preferences", text="Preferences", icon="PREFERENCES")
+    row.operator("sam3d.select_models_folder", text="Models Folder", icon="FILE_FOLDER")
     row.operator("sam3d.download_models", text="Download Models", icon="IMPORT")
-    draw_action_button(box, "sam3d.detect_models", "Find Models", icon="FILE_REFRESH")
+    draw_action_button(box, "sam3d.open_preferences", "Preferences", icon="PREFERENCES")
     return False
 
 
 class SAM3D_PT_source(bpy.types.Panel):
-    bl_label = "Reference & Detection"
+    bl_label = "Reference"
     bl_idname = "SAM3D_PT_source"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -182,32 +185,40 @@ class SAM3D_PT_pose(bpy.types.Panel):
                 previews.draw_legend(prev_box)
 
         cache = estimation.get()
-        if cache is not None or settings.estimate_status:
+        if settings.estimate_running:
             res_box, res_open = draw_collapsible_box(
                 layout, settings, "pose_results_open", "Last Estimation Result"
             )
             if res_open:
-                status_text = "READY" if cache is not None else (
-                    "RUNNING" if settings.estimate_running else "INFO"
-                )
-                title = "Person Detected" if cache is not None else "Estimation Status"
-                card = draw_result_card(res_box, title, status_text)
+                card = draw_result_card(res_box, "Pose Estimation", "RUNNING")
+                if settings.estimate_status:
+                    draw_multiline_message(card, context, settings.estimate_status)
+        elif cache is not None or settings.estimate_status:
+            res_box, res_open = draw_collapsible_box(
+                layout, settings, "pose_results_open", "Last Estimation Result"
+            )
+            if res_open:
                 if cache is not None:
+                    card = draw_result_card(res_box, "Person Detected", "READY")
                     timing = cache.timing
                     if timing:
-                        draw_value_row(card, "Total Time", f"{timing.get('total', 0.0):.0f} ms")
-                        draw_value_row(card, "Backbone", f"{timing.get('backbone', 0.0):.0f} ms")
+                        total_s = timing.get("total", 0.0) / 1000.0
+                        backbone_s = timing.get("backbone", 0.0) / 1000.0
+                        draw_value_row(card, "Total Time", f"{total_s:.2f} s")
+                        draw_value_row(card, "Backbone", f"{backbone_s:.2f} s")
                     provider = cache.output.get("active_provider")
                     if provider:
                         draw_value_row(card, "Provider", provider)
-                    people_cnt = len(cache.people())
-                    draw_value_row(card, "People Found", people_cnt)
-                if settings.estimate_status:
+                    draw_value_row(card, "People Found", len(cache.people()))
+                else:
+                    status_code = "CANCELLED" if settings.estimate_status == "Cancelled" else (
+                        "FAILED" if settings.estimate_status in {"Failed", "No person found"} else "INFO"
+                    )
+                    card = draw_result_card(res_box, "Pose Estimation", status_code)
                     draw_multiline_message(card, context, settings.estimate_status)
 
-
 class SAM3D_PT_rig(bpy.types.Panel):
-    bl_label = "Target Rig & Apply"
+    bl_label = "Target Rig"
     bl_idname = "SAM3D_PT_rig"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -253,13 +264,12 @@ class SAM3D_PT_face(bpy.types.Panel):
         layout = self.layout
         settings = context.scene.sam3d_pose
 
-        _draw_reference_box(layout, context, settings)
-
-        opt_box = layout.box()
-        opt_box.label(text="Face Options")
-        col = opt_box.column()
+        target_box = layout.box()
+        target_box.label(text="Target Mesh")
+        col = target_box.column()
         col.scale_y = INPUT_SCALE_Y
-        col.prop(settings, "face_mesh")
+        col.prop(settings, "face_mesh", text="Mesh")
+        col.separator(factor=0.3)
         col.prop(settings, "insert_keyframe")
 
         map_box, map_open = draw_collapsible_box(
@@ -307,24 +317,36 @@ class SAM3D_PT_face(bpy.types.Panel):
         draw_action_button(act_box, "sam3d.reset_face", "Reset Face", icon="LOOP_BACK")
 
         face_cache = estimation.get_face()
-        if face_cache is not None or settings.last_face_result or settings.face_estimate_status:
+        if settings.face_estimate_running:
             res_box, res_open = draw_collapsible_box(
                 layout, settings, "face_results_open", "Last Face Result"
             )
             if res_open:
-                status_text = "READY" if face_cache is not None else "INFO"
-                card = draw_result_card(res_box, "Face Result", status_text)
-                if face_cache is not None:
-                    faces_cnt = len(face_cache.faces)
-                    draw_value_row(card, "Faces Detected", faces_cnt)
-                if settings.last_face_result:
-                    draw_value_row(card, "Applied", settings.last_face_result)
+                card = draw_result_card(res_box, "Face Estimation", "RUNNING")
                 if settings.face_estimate_status:
                     draw_multiline_message(card, context, settings.face_estimate_status)
-
+        elif face_cache is not None or settings.last_face_result or settings.face_estimate_status:
+            res_box, res_open = draw_collapsible_box(
+                layout, settings, "face_results_open", "Last Face Result"
+            )
+            if res_open:
+                if face_cache is not None:
+                    card = draw_result_card(res_box, "Face Detected", "READY")
+                    draw_value_row(card, "Faces Found", len(face_cache.faces))
+                    if settings.last_face_result:
+                        draw_value_row(card, "Applied", settings.last_face_result)
+                else:
+                    status_code = "CANCELLED" if settings.face_estimate_status == "Cancelled" else (
+                        "FAILED" if settings.face_estimate_status in {"Failed", "No face found"} else "INFO"
+                    )
+                    card = draw_result_card(res_box, "Face Estimation", status_code)
+                    if settings.last_face_result:
+                        draw_value_row(card, "Applied", settings.last_face_result)
+                    if settings.face_estimate_status:
+                        draw_multiline_message(card, context, settings.face_estimate_status)
 
 class SAM3D_PT_engine(bpy.types.Panel):
-    bl_label = "Engine & Worker"
+    bl_label = "Engine"
     bl_idname = "SAM3D_PT_engine"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -342,12 +364,25 @@ class SAM3D_PT_engine(bpy.types.Panel):
         if idle is not None:
             draw_value_row(worker_box, "Idle Time", f"{idle:.0f}s")
 
-        draw_action_button(
-            worker_box,
-            "sam3d.worker_stop",
-            "Unload Worker",
-            icon="CANCEL",
-        )
+        if cli.WORKER.loading:
+            row = worker_box.row()
+            row.scale_y = BUTTON_SCALE_Y
+            row.enabled = False
+            row.operator("sam3d.worker_start", text="Loading Worker...", icon="TIME")
+        elif cli.WORKER.running:
+            draw_action_button(
+                worker_box,
+                "sam3d.worker_stop",
+                "Unload Worker",
+                icon="CANCEL",
+            )
+        else:
+            draw_action_button(
+                worker_box,
+                "sam3d.worker_start",
+                "Load Worker",
+                icon="PLAY",
+            )
 
         tools_box = layout.box()
         tools_box.label(text="Configuration")

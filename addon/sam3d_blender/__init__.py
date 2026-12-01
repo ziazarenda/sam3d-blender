@@ -46,9 +46,11 @@ _CLASSES = (
     props.SAM3D_PG_settings,
     operators.SAM3D_OT_detect_repo,
     operators.SAM3D_OT_detect_models,
+    operators.SAM3D_OT_select_models_folder,
     operators.SAM3D_OT_open_models_folder,
     operators.SAM3D_OT_download_models,
     operators.SAM3D_OT_open_preferences,
+    operators.SAM3D_OT_worker_start,
     operators.SAM3D_OT_worker_stop,
     operators.SAM3D_OT_select_image,
     operators.SAM3D_OT_clear_image,
@@ -123,6 +125,20 @@ def _on_load_post(*args) -> None:
     image_conversion.cleanup()
 
 
+def _init_default_models_root():
+    """Populate models_root once on startup if empty and a models folder is detected."""
+    try:
+        entry = bpy.context.preferences.addons.get(__package__)
+        prefs = entry.preferences if entry is not None else None
+        if prefs is not None and not (prefs.models_root or "").strip():
+            detected = cli.models_dir(prefs)
+            if detected:
+                prefs.models_root = detected
+    except Exception:
+        pass
+    return None
+
+
 if bpy is not None:
 
     def register():
@@ -137,10 +153,14 @@ if bpy is not None:
             bpy.app.handlers.load_post.append(_on_load_post)
         if not bpy.app.timers.is_registered(_worker_idle_tick):
             bpy.app.timers.register(_worker_idle_tick, first_interval=_IDLE_CHECK_INTERVAL)
+        if not bpy.app.timers.is_registered(_init_default_models_root):
+            bpy.app.timers.register(_init_default_models_root, first_interval=0.0)
 
     def unregister():
         if bpy.app.timers.is_registered(_worker_idle_tick):
             bpy.app.timers.unregister(_worker_idle_tick)
+        if bpy.app.timers.is_registered(_init_default_models_root):
+            bpy.app.timers.unregister(_init_default_models_root)
         if _on_load_post in bpy.app.handlers.load_post:
             bpy.app.handlers.load_post.remove(_on_load_post)
         operators.cancel_active_estimate()

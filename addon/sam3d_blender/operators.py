@@ -7,6 +7,7 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 
 import bpy
 
@@ -192,6 +193,38 @@ class SAM3D_OT_detect_models(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class SAM3D_OT_select_models_folder(bpy.types.Operator):
+    """Pick the folder that holds the downloaded SAM 3D models."""
+
+    bl_idname = "sam3d.select_models_folder"
+    bl_label = "Models Folder"
+    bl_description = "Choose the folder containing sam3d-body-vith, detectors, and face-landmarker"
+    bl_options = {"REGISTER"}
+
+    directory: bpy.props.StringProperty(subtype="DIR_PATH")
+    filter_folder: bpy.props.BoolProperty(default=True, options={"HIDDEN"})
+
+    def invoke(self, context, event):
+        prefs = _preferences(context)
+        if prefs is not None and not self.directory:
+            self.directory = cli.models_dir(prefs) or prefs.models_root or ""
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        prefs = _preferences(context)
+        if prefs is None:
+            self.report({"ERROR"}, "The extension preferences are not available")
+            return {"CANCELLED"}
+        path = bpy.path.abspath(self.directory or "")
+        if not path or not os.path.isdir(path):
+            self.report({"ERROR"}, "Choose an existing folder")
+            return {"CANCELLED"}
+        prefs.models_root = path
+        self.report({"INFO"}, "Models folder set to " + path)
+        return {"FINISHED"}
+
+
 class SAM3D_OT_open_models_folder(bpy.types.Operator):
     bl_idname = "sam3d.open_models_folder"
     bl_label = "Open models folder"
@@ -352,6 +385,88 @@ class SAM3D_OT_open_preferences(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class SAM3D_OT_worker_start(bpy.types.Operator):
+    bl_idname = "sam3d.worker_start"
+    bl_label = "Load model"
+    bl_description = (
+        "Start the persistent worker and preload the models into memory"
+    )
+    bl_options = {"REGISTER"}
+
+    _timer = None
+    _state = None
+
+    @classmethod
+    def poll(cls, context):
+        return not cli.WORKER.running and not cli.WORKER.loading
+
+    def execute(self, context):
+        prefs = _preferences(context)
+        if prefs is None:
+            self.report({"ERROR"}, "The extension preferences are not available")
+            return {"CANCELLED"}
+
+        problems = cli.setup_problems(prefs)
+        if problems:
+            self.report({"ERROR"}, problems[0])
+            return {"CANCELLED"}
+
+        scene_settings = getattr(context.scene, "sam3d_pose", None)
+        try:
+            settings = cli.worker_settings(prefs, scene_settings=scene_settings)
+        except Exception as exc:
+            self.report({"ERROR"}, "Cannot start the worker: " + str(exc))
+            return {"CANCELLED"}
+
+        if getattr(context, "window", None) is None:
+            try:
+                cli.WORKER.load(settings)
+            except Exception as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+            self.report({"INFO"}, "Models loaded into worker")
+            return {"FINISHED"}
+
+        state = {"done": False, "error": ""}
+        self._state = state
+
+        def job():
+            try:
+                cli.WORKER.load(settings)
+            except Exception as exc:
+                state["error"] = str(exc)
+            finally:
+                state["done"] = True
+
+        threading.Thread(target=job, daemon=True).start()
+        wm = context.window_manager
+        self._timer = wm.event_timer_add(0.2, window=context.window)
+        wm.modal_handler_add(self)
+        _redraw(context)
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        if event.type != "TIMER":
+            return {"PASS_THROUGH"}
+        state = self._state or {}
+        if not state.get("done"):
+            _redraw(context)
+            return {"PASS_THROUGH"}
+        if self._timer is not None:
+            try:
+                context.window_manager.event_timer_remove(self._timer)
+            except (RuntimeError, ValueError):
+                pass
+            self._timer = None
+        self._state = None
+        _redraw(context)
+        if state.get("error"):
+            self.report({"ERROR"}, state["error"])
+            return {"CANCELLED"}
+        self.report({"INFO"}, "Models loaded into worker")
+        return {"FINISHED"}
+
+
 class SAM3D_OT_worker_stop(bpy.types.Operator):
     bl_idname = "sam3d.worker_stop"
     bl_label = "Unload model"
@@ -363,7 +478,7 @@ class SAM3D_OT_worker_stop(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return cli.WORKER.running
+        return cli.WORKER.running and not cli.WORKER.loading
 
     def execute(self, context):
         cli.WORKER.stop()
@@ -798,6 +913,7 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
     _timer = None
     _state = None
     _cancel_requested = False
+    _start_time = 0.0
 
     @classmethod
     def poll(cls, context):
@@ -914,8 +1030,10 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
             target=_run_inference_job, args=(job, state), daemon=True
         ).start()
 
+        self._start_time = time.monotonic()
+        phase = "Loading models..." if not cli.WORKER.running else "Running inference..."
         settings.estimate_running = True
-        settings.estimate_status = "Estimating..."
+        settings.estimate_status = f"{phase} (0.0s)"
         window_manager = context.window_manager
         self._timer = window_manager.event_timer_add(0.2, window=context.window)
         window_manager.modal_handler_add(self)
@@ -955,8 +1073,11 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
             return {"PASS_THROUGH"}
 
         if not state.get("done"):
-            if not self._cancel_requested and settings.estimate_status != "Estimating...":
-                settings.estimate_status = "Estimating..."
+            if not self._cancel_requested:
+                elapsed = time.monotonic() - self._start_time
+                phase = "Loading models..." if not cli.WORKER.running else "Running inference..."
+                settings.estimate_status = f"{phase} ({elapsed:.1f}s)"
+                _redraw(context)
             return {"PASS_THROUGH"}
 
         # The worker thread has finished; its outcome is now final.
@@ -1207,6 +1328,7 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
     _timer = None
     _state = None
     _cancel_requested = False
+    _start_time = 0.0
     _runner = None
 
     @classmethod
@@ -1293,8 +1415,9 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
             target=_run_inference_job, args=(job, state), daemon=True
         ).start()
 
+        self._start_time = time.monotonic()
         settings.face_estimate_running = True
-        settings.face_estimate_status = "Estimating..."
+        settings.face_estimate_status = "Running face pipeline... (0.0s)"
         window_manager = context.window_manager
         self._timer = window_manager.event_timer_add(0.2, window=context.window)
         window_manager.modal_handler_add(self)
@@ -1330,6 +1453,10 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
             return {"PASS_THROUGH"}
 
         if not state.get("done"):
+            if not self._cancel_requested:
+                elapsed = time.monotonic() - self._start_time
+                settings.face_estimate_status = f"Running face pipeline... ({elapsed:.1f}s)"
+                _redraw(context)
             return {"PASS_THROUGH"}
 
         self._finish(context)

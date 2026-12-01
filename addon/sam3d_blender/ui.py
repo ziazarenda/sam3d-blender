@@ -23,14 +23,14 @@ RESULT_STATUS_ICONS = {
 }
 
 RESULT_STATUS_LABELS = {
-    "READY": "Estimated",
+    "READY": "Ready",
     "APPLIED": "Applied",
     "PASSED": "Success",
     "SUCCESS": "Success",
     "INFO": "Info",
     "SKIPPED": "Skipped",
     "INSPECT": "Inspect",
-    "RUNNING": "Estimating...",
+    "RUNNING": "Running",
     "CANCELLED": "Cancelled",
     "FAILED": "Failed",
     "ERROR": "Error",
@@ -109,7 +109,9 @@ def draw_result_card(
     status_row.alignment = "RIGHT"
     display_label = RESULT_STATUS_LABELS.get(status, status.capitalize())
     display_icon = icon if icon is not None else RESULT_STATUS_ICONS.get(status, "NONE")
-    status_row.label(text=display_label, icon=display_icon)
+    if display_icon != "NONE":
+        status_row.label(text="", icon=display_icon)
+    status_row.label(text=display_label)
 
     return item
 
