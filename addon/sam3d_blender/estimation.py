@@ -46,10 +46,40 @@ class Estimation:
         people = pose.get("people") or ([pose] if pose else [])
         return people
 
+    def _joint_coords(self, person) -> list | None:
+        """The engine's joint coordinates that belong to `person`.
+
+        The retargeted pose and the raw joints are two views of the same
+        detection.  ``person_index`` links them when the engine found more
+        than one person.  The coordinates stay raw here; the pose applier
+        turns them into the exact direction of every source bone.
+        """
+        joints = self.output.get("pred_joint_coords") or []
+        if not joints:
+            return None
+        if isinstance(joints[0], (int, float)):
+            return joints
+        try:
+            index = int(person.get("person_index", 0))
+        except (AttributeError, TypeError, ValueError):
+            index = 0
+        if index < 0 or index >= len(joints):
+            return None
+        return joints[index]
+
     def person(self):
         """The person the panel works on, or None when there is none."""
         people = self.people()
-        return people[0] if people else None
+        if not people:
+            return None
+        person = people[0]
+        joints = self._joint_coords(person)
+        if not joints:
+            return person
+        # A copy: the cached pose document stays as the engine wrote it.
+        person = dict(person)
+        person["source_joint_coords"] = joints
+        return person
 
 
 class FaceEstimation:
