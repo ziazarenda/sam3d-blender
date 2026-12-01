@@ -371,6 +371,21 @@ class SAM3D_OT_worker_stop(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class SAM3D_OT_clear_image(bpy.types.Operator):
+    """Clear the selected reference image."""
+
+    bl_idname = "sam3d.clear_image"
+    bl_label = "Clear Image"
+    bl_description = "Clear the current reference image and preview"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        settings = getattr(context.scene, "sam3d_pose", None)
+        if settings is not None:
+            settings.image_path = ""
+        return {"FINISHED"}
+
+
 class SAM3D_OT_select_image(bpy.types.Operator):
     """Picks the reference image with a filtered file browser."""
 

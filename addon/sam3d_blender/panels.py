@@ -33,11 +33,25 @@ def _preferences(context):
 
 def _draw_reference_box(layout, context, settings) -> None:
     picker = layout.box()
-    picker.label(text="Reference Image")
-    row = picker.row(align=True)
-    row.scale_y = INPUT_SCALE_Y
-    row.prop(settings, "image_path", text="")
-    row.operator("sam3d.select_image", text="", icon="FILE_FOLDER")
+    path = (settings.image_path or "").strip()
+
+    if not path:
+        draw_action_button(
+            picker,
+            "sam3d.select_image",
+            "Open Reference Image",
+            icon="FILE_FOLDER",
+        )
+    else:
+        filename = os.path.basename(path)
+        row = picker.row(align=True)
+        row.scale_y = BUTTON_SCALE_Y
+        row.operator(
+            "sam3d.select_image",
+            text=filename if filename else "Change Image",
+            icon="IMAGE_DATA",
+        )
+        row.operator("sam3d.clear_image", text="", icon="X")
 
     prev_box, prev_open = draw_collapsible_box(
         layout, settings, "reference_preview_open", "Reference Preview"

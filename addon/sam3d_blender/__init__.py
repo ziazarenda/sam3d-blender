@@ -51,6 +51,7 @@ _CLASSES = (
     operators.SAM3D_OT_open_preferences,
     operators.SAM3D_OT_worker_stop,
     operators.SAM3D_OT_select_image,
+    operators.SAM3D_OT_clear_image,
     operators.SAM3D_OT_estimate_pose,
     operators.SAM3D_OT_cancel_estimate,
     operators.SAM3D_OT_apply_pose,
