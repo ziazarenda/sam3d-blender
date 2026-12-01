@@ -213,6 +213,151 @@ def test_pose_application_with_source_rig(pose_path: str) -> None:
     bpy.data.objects.remove(armature, do_unlink=True)
 
 
+def _direction_joint_coords(chains) -> list:
+    """Builds a joint array whose chains point at the given directions.
+
+    `chains` is a sequence of ``(joint_indices, direction_vectors)``.  The
+    first joint of every chain sits at the origin and every following joint
+    is the sum of the preceding vectors, so the joint pairs of one chain
+    describe a consistent segment.  The vectors are in the MakeHuman frame
+    and the array is written in the engine's mirrored MHR frame.
+    """
+    joints = [0.0] * (127 * 3)
+
+    def to_mhr(vector):
+        x, y, z = vector
+        return (x, -z, y)
+
+    def place(index, point):
+        joints[index * 3:index * 3 + 3] = list(point)
+
+    for indices, vectors in chains:
+        point = (0.0, 0.0, 0.0)
+        place(indices[0], point)
+        for index, vector in zip(indices[1:], vectors):
+            step = to_mhr(vector)
+            point = tuple(a + b for a, b in zip(point, step))
+            place(index, point)
+    return joints
+
+
+def test_distal_directions(pose_path: str) -> None:
+    """The foot, toe and wrist follow the exact MHR segment directions.
+
+    A delta is relative to the neutral orientation of one MHR joint.  It
+    cannot describe the foot, whose chord runs over four joints, and it is
+    applied to a MakeHuman rest chord that is not the neutral direction of
+    its joint either.  The exact joint coordinates therefore have to drive
+    those bones, and all three rigs have to agree on the result.
+    """
+    with open(pose_path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+
+    base = (data.get("people") or [data])[0]
+    pose = _extreme_pose(base)
+
+    # A pose in which every distal segment points somewhere else than its
+    # rest chord, so the deltas alone would leave the bones behind.
+    joints = _direction_joint_coords((
+        ((2, 3, 4, 8),
+         ((0.2, 0.1, 0.97), (-0.3, 0.4, 0.86), (0.5, -0.5, 0.7))),
+        ((18, 19, 20, 24),
+         ((-0.2, 0.3, 0.93), (0.4, -0.2, 0.89), (-0.4, 0.6, 0.7))),
+        ((74, 75, 76, 78, 88),
+         ((0.1, 0.2, 0.97), (0.3, -0.1, 0.95),
+          (0.0, 0.4, 0.9), (0.6, 0.2, -0.77))),
+        ((38, 39, 40, 42, 52),
+         ((0.1, -0.2, 0.97), (-0.3, 0.1, 0.95),
+          (0.1, -0.4, 0.9), (-0.6, 0.2, -0.77))),
+    ))
+    pose["source_joint_coords"] = joints
+    expected = rigs.source_directions(joints)
+
+    positions = _reference_positions()
+    reference = _makehuman_rig(pose, positions)
+    rigify = _rigify_rig(positions)
+    mixamo = _mixamo_rig(positions)
+
+    try:
+        reference_names = [bone.name for bone in reference.pose.bones]
+        rigify_names = [bone.name for bone in rigify.pose.bones]
+        mixamo_names = [bone.name for bone in mixamo.pose.bones]
+
+        reference_mapping = rigs.resolve(
+            "makehuman", rigs.MAKEHUMAN_BONES, reference_names, ""
+        )
+        rigify_mapping = rigs.resolve("rigify", rigs.MAKEHUMAN_BONES, rigify_names, "")
+        mixamo_mapping = rigs.resolve("mixamo", rigs.MAKEHUMAN_BONES, mixamo_names, "")
+
+        pose_applier.apply_pose(
+            reference, pose, reference_mapping,
+            source_rig=rigs.makehuman_source_rig_data(),
+        )
+        pose_applier.apply_pose(
+            rigify, pose, rigify_mapping,
+            source_rig=rigs.source_rig_data(),
+        )
+        pose_applier.apply_pose(
+            mixamo, pose, mixamo_mapping,
+            source_rig=rigs.mixamo_source_rig_data(),
+        )
+        bpy.context.view_layer.update()
+
+        checks = (
+            (reference, "foot.L", "foot.L"),
+            (reference, "toe2-1.L", "toe2-1.L"),
+            (reference, "wrist.L", "wrist.L"),
+            (rigify, "foot_fk.L", "foot.L"),
+            (rigify, "toe_fk.L", "toe2-1.L"),
+            (rigify, "hand_fk.L", "wrist.L"),
+            (mixamo, "mixamorig:LeftFoot", "foot.L"),
+            (mixamo, "mixamorig:LeftToeBase", "toe2-1.L"),
+            (mixamo, "mixamorig:LeftHand", "wrist.L"),
+        )
+        worst = 0.0
+        for armature, target, source in checks:
+            pose_bone = armature.pose.bones.get(target)
+            check(pose_bone is not None, f"the rig has no {target} bone")
+            if pose_bone is None:
+                continue
+            vector = pose_bone.tail - pose_bone.head
+            error = _angle_degrees(vector, Vector(expected[source]))
+            worst = max(worst, error)
+            check(
+                error < 0.01,
+                f"{target} is {error:.3f} degrees away from the exact "
+                f"{source} direction",
+            )
+
+        # The three rigs have to land on the same distal directions.
+        for label, sources in (
+            ("foot", ("foot.L",)),
+            ("toe", ("toe2-1.L",)),
+            ("wrist", ("wrist.L",)),
+        ):
+            reference_vector = _chain_vector(reference, sources)
+            for target_name, armature, targets in (
+                ("rigify", rigify, ("foot_fk.L",) if label == "foot"
+                 else ("toe_fk.L",) if label == "toe" else ("hand_fk.L",)),
+                ("mixamo", mixamo, ("mixamorig:LeftFoot",) if label == "foot"
+                 else ("mixamorig:LeftToeBase",) if label == "toe"
+                 else ("mixamorig:LeftHand",)),
+            ):
+                target_vector = _chain_vector(armature, targets)
+                error = _angle_degrees(reference_vector, target_vector)
+                worst = max(worst, error)
+                check(
+                    error < CROSS_RIG_TOLERANCE,
+                    f"the {label} direction of {target_name} is {error:.3f} "
+                    f"degrees away from the reference",
+                )
+
+        print(f"distal directions: maximum error {worst:.4f} degrees")
+    finally:
+        for armature in (reference, rigify, mixamo):
+            bpy.data.objects.remove(armature, do_unlink=True)
+
+
 # -- the cross rig equivalence ---------------------------------------------
 
 # The anatomical segments the cross rig test compares.  Every entry names the
@@ -1924,7 +2069,7 @@ class _MockLayout:
 
 
 def test_panel_draw() -> None:
-    """Both panels must be able to draw without an invalid argument."""
+    """Every sidebar panel must draw without an invalid argument."""
     icons = _valid_icons()
 
     scene = bpy.context.scene
@@ -1933,61 +2078,64 @@ def test_panel_draw() -> None:
     settings.last_result = "ok"
     settings.last_face_result = "ok"
 
-    for panel_class in (sam3d_blender.panels.SAM3D_PT_panel, sam3d_blender.panels.SAM3D_PT_face_panel):
-        layout = _MockLayout(icons)
-        # Blender panel types cannot be instantiated, but draw_into() is a
-        # plain method that does not touch self.
-        panel_class.draw_into(None, layout, bpy.context)
-        check(len(layout.operators) > 0, f"{panel_class.__name__} draws no operator")
-        for operator in layout.operators:
-            check(
-                operator.startswith("sam3d."),
-                f"{panel_class.__name__} calls the foreign operator {operator!r}",
-            )
+    # Background Blender has no UI, so its ui_scale and region are zero.
+    # The panels need the values a real sidebar has; everything else comes
+    # from the real context.
+    class _System:
+        ui_scale = 1.0
 
-    # The pose panel must offer the whole workflow in the documented order.
+    class _Preferences:
+        def __init__(self, real):
+            self._real = real
+            self.system = _System()
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    class _Region:
+        width = 300
+        height = 300
+
+    class _Context:
+        def __init__(self, real):
+            self._real = real
+            self.preferences = _Preferences(real.preferences)
+            self.region = _Region()
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    panel_context = _Context(bpy.context)
+
+    # The sidebar is split into one panel per workflow step; draw them in
+    # their registered order against the mock so an invalid UI call fails
+    # here instead of only inside Blender.
+    panels = (
+        sam3d_blender.panels.SAM3D_PT_source,
+        sam3d_blender.panels.SAM3D_PT_pose,
+        sam3d_blender.panels.SAM3D_PT_rig,
+        sam3d_blender.panels.SAM3D_PT_face,
+    )
     layout = _MockLayout(icons)
-    sam3d_blender.panels.SAM3D_PT_panel.draw_into(None, layout, bpy.context)
+    for panel_class in panels:
+        # Blender panel types cannot be instantiated; draw() only needs the
+        # layout it would have received from Blender.
+        panel = type("_MockPanel", (), {"layout": layout})()
+        panel_class.draw(panel, panel_context)
+
+    check(bool(layout.operators), "the panels draw no operator")
+    for operator in layout.operators:
+        check(
+            operator.startswith("sam3d."),
+            f"a panel calls the foreign operator {operator!r}",
+        )
+
+    # The pose panels must offer the whole workflow in the documented order.
     expected_order = (
         "sam3d.select_image",
         "sam3d.estimate_pose",
         "sam3d.apply_pose",
         "sam3d.reset_pose",
-    )
-    positions = [layout.operators.index(name) for name in expected_order
-                 if name in layout.operators]
-    check(len(positions) == len(expected_order),
-          f"the panel misses an operator: {layout.operators}")
-    check(positions == sorted(positions),
-          f"the panel draws the operators out of order: {layout.operators}")
-
-    # The sections must follow the documented order as well: the image
-    # picker, the reference preview, the options, the detection, the
-    # estimation preview, the rig and finally apply and reset.
-    expected_sections = (
-        "Reference Image",
-        "Reference Preview",
-        "Options",
-        "Detection",
-        "Estimation Preview",
-        "Target Rig & Mapping",
-    )
-    section_positions = []
-    for name in expected_sections:
-        if name not in layout.sections:
-            check(False, f"the panel misses the section {name!r}: {layout.sections}")
-            continue
-        section_positions.append(layout.sections.index(name))
-    check(
-        section_positions == sorted(section_positions),
-        f"the panel draws the sections out of order: {layout.sections}",
-    )
-
-    # The face panel must offer the same two step workflow.
-    layout = _MockLayout(icons)
-    sam3d_blender.panels.SAM3D_PT_face_panel.draw_into(None, layout, bpy.context)
-    expected_order = (
-        "sam3d.select_image",
         "sam3d.estimate_face",
         "sam3d.apply_face",
         "sam3d.reset_face",
@@ -1995,26 +2143,26 @@ def test_panel_draw() -> None:
     positions = [layout.operators.index(name) for name in expected_order
                  if name in layout.operators]
     check(len(positions) == len(expected_order),
-          f"the face panel misses an operator: {layout.operators}")
+          f"the panels miss an operator: {layout.operators}")
     check(positions == sorted(positions),
-          f"the face panel draws the operators out of order: {layout.operators}")
+          f"the panels draw the operators out of order: {layout.operators}")
 
     expected_sections = (
-        "Reference Image",
         "Reference Preview",
         "Options",
-        "Shape Key Map",
         "Estimation Preview",
+        "Rig Settings",
+        "Shape Key Map",
     )
     section_positions = []
     for name in expected_sections:
         if name not in layout.sections:
-            check(False, f"the face panel misses the section {name!r}: {layout.sections}")
+            check(False, f"the panels miss the section {name!r}: {layout.sections}")
             continue
         section_positions.append(layout.sections.index(name))
     check(
         section_positions == sorted(section_positions),
-        f"the face panel draws the sections out of order: {layout.sections}",
+        f"the panels draw the sections out of order: {layout.sections}",
     )
 
     # The preferences page must draw as well.
@@ -2203,6 +2351,7 @@ def main() -> int:
     test_pose_application(args[0])
     test_pose_application_with_rest_orientations(args[0])
     test_pose_application_with_source_rig(args[0])
+    test_distal_directions(args[0])
     test_cross_rig_equivalence(args[0])
     test_offscreen_mask(args[0])
     test_root_height(args[0])

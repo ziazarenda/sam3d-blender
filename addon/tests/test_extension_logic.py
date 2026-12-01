@@ -161,6 +161,72 @@ def test_estimation_cache() -> None:
     check(estimation.get() is None, "clear() did not empty the cache")
 
 
+def test_source_directions() -> None:
+    """The exact segment directions come from the MHR joint coordinates."""
+    joints = [0.0] * (127 * 3)
+
+    def place(joint: int, values) -> None:
+        joints[joint * 3:joint * 3 + 3] = values
+
+    # MHR is mirrored against the MakeHuman frame: (x, y, z) -> (x, z, -y).
+    place(4, (0.0, 0.0, 0.0))
+    place(8, (0.0, -2.0, 0.0))       # +Z in the MakeHuman frame
+    place(78, (1.0, 0.0, 0.0))
+    place(88, (1.0, 0.0, 3.0))       # +Y in the MakeHuman frame
+
+    directions = rigs.source_directions(joints)
+    check(
+        directions.get("foot.L") == (0.0, 0.0, 1.0),
+        f"the foot direction is wrong: {directions.get('foot.L')}",
+    )
+    check(
+        directions.get("toe2-1.L") == directions.get("foot.L"),
+        "the toe has to share the foot's MHR chord",
+    )
+    check(
+        directions.get("wrist.L") == (0.0, 1.0, 0.0),
+        f"the wrist direction is wrong: {directions.get('wrist.L')}",
+    )
+
+    nested = [joints[index * 3:index * 3 + 3] for index in range(127)]
+    check(
+        rigs.source_directions(nested) == directions,
+        "the nested pred_joint_coords shape is not accepted",
+    )
+    check(rigs.source_directions([]) == {}, "empty joint data must yield no directions")
+    check(
+        "foot.L" not in rigs.source_directions([0.0] * 12),
+        "a missing joint must not produce a direction",
+    )
+
+
+def test_estimation_joint_coords() -> None:
+    """The cache hands out the joints that belong to the cached person."""
+    estimation.clear()
+    joints = [[float(index)] * 3 for index in range(127)]
+    other = [[float(index) + 0.5] * 3 for index in range(127)]
+    payload = {
+        "output": {"pred_joint_coords": [joints, other]},
+        "pose": {"people": [{"bone_parents": {}, "person_index": 1}]},
+    }
+    cache = estimation.store(payload, "")
+
+    person = cache.person()
+    check(
+        person.get("source_joint_coords") == other,
+        "the person is not linked to its own joint coordinates",
+    )
+    check(
+        "source_joint_coords" not in payload["pose"]["people"][0],
+        "the cached pose document must not be mutated",
+    )
+    check(
+        cache.person() == person,
+        "reading the person twice must give the same data",
+    )
+    estimation.clear()
+
+
 def test_makehuman_identity() -> None:
     bones = list(rigs.MAKEHUMAN_BONES)
     mapping = rigs.resolve("makehuman", bones, bones, "")

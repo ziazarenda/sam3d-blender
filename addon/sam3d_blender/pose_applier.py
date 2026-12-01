@@ -23,6 +23,13 @@ roll of the target bone, because the roll of a bone is a convention of its
 rig and the mesh is bound to the target rig.  Mixing the two conventions
 twists the mesh around the joint it belongs to.
 
+A delta alone cannot describe every source segment.  The foot is a chain of
+several MHR joints, and the MakeHuman rest chord of a bone is not the neutral
+direction of the MHR joint it stands for either.  An estimation therefore
+carries the predicted joint coordinates as well (see
+:func:`rigs.source_directions`), and the distal bones are aimed at the exact
+posed segment while keeping the roll the delta produced.
+
 Blender composes the pose of a bone as
 
     world_pose = parent_pose * parent_rest^-1 * bone_rest * basis
@@ -271,6 +278,34 @@ def _predict_chord(base: Matrix, chain: list, positions: dict, deltas: dict) -> 
     return delta.inverted() @ swing @ delta @ base
 
 
+def _aim_along(base: Matrix, delta: Matrix | None, direction: Vector) -> Matrix:
+    """Swings ``delta @ base`` until the bone's Y axis points at `direction`.
+
+    `direction` is the exact posed direction of the source segment.  The
+    swing is conjugated by the delta, exactly like :func:`_predict_chord`, so
+    it changes only the direction of the bone: the roll that ``delta @ base``
+    already has stays untouched.  A missing delta - a target that is not
+    driven - needs no correction and comes back unchanged.
+    """
+    if delta is None:
+        return base
+
+    current = delta @ (base @ Vector((0.0, 1.0, 0.0)))
+    if current.length < 1.0e-9:
+        return base
+    current.normalize()
+
+    target = Vector(direction)
+    if target.length < 1.0e-9:
+        return base
+    target.normalize()
+
+    swing = _swing_between(current, target, current)
+    if swing is None:
+        return base
+    return delta.inverted() @ swing @ delta @ base
+
+
 def _source_rest_matrices(
     source_rig: dict | None,
     target_rest: dict,
@@ -293,6 +328,11 @@ def _source_rest_matrices(
     89 degrees against the shoulder of MakeHuman - and taking the roll of
     the source would wind the mesh around the shoulder joint, which pinches
     it as soon as the arm is raised.
+
+    When ``source_rig["directions"]`` carries the exact posed direction of a
+    segment, that direction wins over both chords.  It is the only way to
+    follow a source segment that spans several joints - the foot - or a bone
+    whose rest chord is not the neutral direction of its MHR joint.
     """
     if not source_rig:
         return {}
@@ -303,6 +343,7 @@ def _source_rest_matrices(
 
     matrices: dict[str, Matrix] = {}
     predicted_chord = bool(source_rig.get("predicted_chord"))
+    directions = source_rig.get("directions") or {}
     deltas = deltas or {}
 
     for name, chain in _source_chains(source_rig).items():
@@ -326,6 +367,19 @@ def _source_rest_matrices(
 
         if predicted_chord:
             base = _predict_chord(base, chain, positions, deltas)
+
+        # The exact pose of the source segment beats both the rest chord and
+        # the predicted chord: the MakeHuman chord is not the neutral
+        # direction of the MHR joint, and the foot is a chain of joints that
+        # one delta cannot bend.  A segment that carries no exact direction -
+        # the torso, the neck and the head - keeps the behaviour above.
+        exact = None
+        for member in reversed(chain):
+            if member in directions:
+                exact = (directions[member], deltas.get(member))
+                break
+        if exact is not None:
+            base = _aim_along(base, exact[1], exact[0])
 
         matrices[name] = base
 
@@ -502,6 +556,18 @@ def apply_pose(
         source_rig = dict(source_rig)
         source_rig["mapping"] = mapping
         source_rig["depths"] = _source_depths(pose_data)
+
+        # The pose document may carry the exact joint coordinates of the
+        # person, either directly (an add-on estimation) or already converted
+        # to unit directions.  They pin the distal segments - the foot chain
+        # and the wrist in particular - to the pose the overlay shows instead
+        # of to the neutral direction of a single MHR joint.
+        directions = pose_data.get("source_directions") or {}
+        if not directions:
+            joints = pose_data.get("source_joint_coords")
+            if joints:
+                directions = rigs.source_directions(joints)
+        source_rig["directions"] = directions
 
     target_rest = {
         pb.name: pb.bone.matrix_local.to_3x3() for pb in armature.pose.bones

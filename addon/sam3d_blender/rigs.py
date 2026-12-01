@@ -25,6 +25,7 @@ different rig needs a translation table, which this module provides:
 from __future__ import annotations
 
 import json
+import math
 import pathlib
 import re
 from typing import Iterable, Mapping
@@ -239,6 +240,109 @@ SEGMENT_CHAINS = {
     "lowerleg.L": ("lowerleg01.L", "lowerleg02.L"),
     "lowerleg.R": ("lowerleg01.R", "lowerleg02.R"),
 }
+
+# The MHR joints that carry the direction of every source bone.
+#
+# A world delta is relative to the neutral orientation of one MHR joint, so
+# it only describes a direction exactly when the bone points at that joint's
+# own child.  Two things break that: the MakeHuman rest chord of a bone is
+# not the neutral direction of the MHR joint it stands for, and the foot is a
+# chain of four MHR joints whose bend a single joint rotation cannot hold.
+# The predicted joint coordinates are the exact pose, so the direction of
+# every source bone is read from these joint pairs instead.
+#
+# Values are the head and tail joint of the anatomical segment, in the MHR
+# numbering of ``default_rig_retargeter.cpp``.  Both bones of a two-bone
+# MakeHuman segment name the same pair, and foot and toe share the
+# ankle->ball chord because MHR has no separate toe-tip joint.  Torso, neck
+# and head are left out: their MakeHuman bones are interpolated between MHR
+# joints, so a single joint pair does not describe them.
+_DIRECTION_JOINTS = {
+    "clavicle.L": (74, 75),
+    "shoulder01.L": (74, 75),
+    "upperarm01.L": (75, 76),
+    "upperarm02.L": (75, 76),
+    "lowerarm01.L": (76, 78),
+    "lowerarm02.L": (76, 78),
+    "wrist.L": (78, 88),
+    "clavicle.R": (38, 39),
+    "shoulder01.R": (38, 39),
+    "upperarm01.R": (39, 40),
+    "upperarm02.R": (39, 40),
+    "lowerarm01.R": (40, 42),
+    "lowerarm02.R": (40, 42),
+    "wrist.R": (42, 52),
+    "upperleg01.L": (2, 3),
+    "upperleg02.L": (2, 3),
+    "lowerleg01.L": (3, 4),
+    "lowerleg02.L": (3, 4),
+    "foot.L": (4, 8),
+    "toe2-1.L": (4, 8),
+    "upperleg01.R": (18, 19),
+    "upperleg02.R": (18, 19),
+    "lowerleg01.R": (19, 20),
+    "lowerleg02.R": (19, 20),
+    "foot.R": (20, 24),
+    "toe2-1.R": (20, 24),
+}
+
+
+def source_directions(joints) -> dict:
+    """The exact direction of every source bone, in the MakeHuman frame.
+
+    `joints` is the flat ``x, y, z`` sequence of the engine's
+    ``pred_joint_coords`` for one person.  The engine predicts those joints in
+    a mirrored frame, so the axis conversion is ``(x, y, z) -> (x, z, -y)``;
+    that is the same basis the retargeter applies to its deltas.  Bones whose
+    joints are missing or degenerate are left out, and the caller keeps the
+    direction it would use without this data.
+    """
+    if not joints:
+        return {}
+
+    # The engine writes ``pred_joint_coords`` as one ``[[x, y, z], ...]``
+    # list per person; accept that shape as well as the flat sequence so the
+    # caller can pass either the raw document entry or a copy of it.
+    if isinstance(joints[0], (list, tuple)):
+        flat = []
+        for entry in joints:
+            if not isinstance(entry, (list, tuple)) or len(entry) < 3:
+                return {}
+            flat.extend(entry[:3])
+        joints = flat
+
+    count = len(joints) // 3
+
+    def point(index: int):
+        if index < 0 or index >= count:
+            return None
+        offset = index * 3
+        try:
+            return (
+                float(joints[offset]),
+                float(joints[offset + 2]),
+                -float(joints[offset + 1]),
+            )
+        except (IndexError, TypeError, ValueError):
+            return None
+
+    directions = {}
+    for name, (head_index, tail_index) in _DIRECTION_JOINTS.items():
+        head = point(head_index)
+        tail = point(tail_index)
+        if head is None or tail is None:
+            continue
+        vector = (
+            tail[0] - head[0],
+            tail[1] - head[1],
+            tail[2] - head[2],
+        )
+        length = math.sqrt(sum(value * value for value in vector))
+        if length < 1.0e-9:
+            continue
+        directions[name] = tuple(value / length for value in vector)
+    return directions
+
 
 # The bones whose rest orientation is a convention of the rig instead of an
 # anatomical direction.  The root bone of the MakeHuman rig lies flat at the
