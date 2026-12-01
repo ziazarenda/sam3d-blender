@@ -163,6 +163,26 @@ class SAM3D_PG_settings(bpy.types.PropertyGroup):
         name="Estimation Preview",
         default=True,
     )
+    detection_open: BoolProperty(
+        name="Detection Settings",
+        default=False,
+    )
+    pose_options_open: BoolProperty(
+        name="Options",
+        default=False,
+    )
+    pose_results_open: BoolProperty(
+        name="Estimation Result",
+        default=True,
+    )
+    face_results_open: BoolProperty(
+        name="Face Result",
+        default=True,
+    )
+    face_mapping_open: BoolProperty(
+        name="Shape Key Map",
+        default=False,
+    )
 
     # The face panel mirrors the pose panel: Estimate Face caches the
     # result, Apply Face puts it on the mesh and Reset Face clears it again.

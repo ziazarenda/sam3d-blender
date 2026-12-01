@@ -62,8 +62,11 @@ _CLASSES = (
     operators.SAM3D_OT_new_bone_map,
     operators.SAM3D_OT_new_face_map,
     operators.SAM3D_OT_reset_pose,
-    panels.SAM3D_PT_panel,
-    panels.SAM3D_PT_face_panel,
+    panels.SAM3D_PT_source,
+    panels.SAM3D_PT_pose,
+    panels.SAM3D_PT_rig,
+    panels.SAM3D_PT_face,
+    panels.SAM3D_PT_engine,
 )
 
 _MODULES = (
