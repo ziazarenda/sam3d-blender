@@ -483,7 +483,7 @@ def apply_pose(
     driven.
     """
     if not mapping:
-        raise ValueError("The bone map is empty; check the rig preset")
+        raise ValueError("The bone map is empty. Check the rig preset")
 
     deltas = _world_rotations(pose_data)
     masked = _masked_sources(pose_data)

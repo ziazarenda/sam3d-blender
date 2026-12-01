@@ -75,7 +75,7 @@ class SAM3D_AP_preferences(bpy.types.AddonPreferences):
     )
     verify_hashes: BoolProperty(
         name="Verify model hashes on every run",
-        description="Hashes the whole model bundle each time. Costs about a second; disable while iterating.",
+        description="Hashes the whole model bundle each time. Costs about a second. Disable while iterating.",
         default=True,
     )
     timeout: IntProperty(
@@ -99,7 +99,7 @@ class SAM3D_AP_preferences(bpy.types.AddonPreferences):
         name="Unload worker when idle (minutes)",
         description=(
             "Stop the persistent worker after this many minutes without a "
-            "request, releasing the model memory; 0 keeps it loaded"
+            "request, releasing the model memory. 0 keeps it loaded"
         ),
         default=0,
         min=0,
