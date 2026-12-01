@@ -111,6 +111,15 @@ class SAM3D_PG_settings(bpy.types.PropertyGroup):
         default="",
     )
 
+    custom_bone_map_path: StringProperty(
+        name="Bone map file",
+        default="",
+    )
+    custom_face_map_path: StringProperty(
+        name="Shape key map file",
+        default="",
+    )
+
     use_manual_bbox: BoolProperty(name="Manual box", default=False)
     bbox: FloatVectorProperty(
         name="Box",
