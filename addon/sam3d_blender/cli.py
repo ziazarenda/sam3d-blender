@@ -327,6 +327,7 @@ class WorkerHandle:
         self._cold_load_ms = 0.0
         self._unsupported = False
         self._cancel_generation = 0
+        self._loading = False
 
     # -- state -------------------------------------------------------------
 
@@ -341,9 +342,29 @@ class WorkerHandle:
         with self._lock:
             return self._cold_load_ms
 
+    @property
+    def loading(self) -> bool:
+        with self._lock:
+            return self._loading
+
     def status(self) -> str:
-        """``"Loaded"`` while the models are resident, ``"Unloaded"`` otherwise."""
+        """``"Loaded"`` while the models are resident, ``"Loading..."`` or ``"Unloaded"`` otherwise."""
+        if self.loading:
+            return "Loading..."
         return "Loaded" if self.running else "Unloaded"
+
+    def load(self, settings: WorkerSettings) -> float:
+        """Start the worker and preload the models without running inference."""
+        with self._lock:
+            if self._loading:
+                return self._cold_load_ms
+            self._loading = True
+        try:
+            self._ensure_running(settings)
+            return self._cold_load_ms
+        finally:
+            with self._lock:
+                self._loading = False
 
     def idle_seconds(self):
         """Seconds since the last completed request, or None when stopped."""
@@ -792,28 +813,6 @@ def candidate_roots() -> list:
         if parent == probe:
             break
         probe = parent
-
-    home = os.path.expanduser("~")
-    candidates.append(os.path.join(home, "sam3d-blender"))
-    candidates.append(os.path.join(home, "Projects", "cpp", "sam3d-blender"))
-    candidates.append(os.path.join(home, "Projects", "sam3d-blender"))
-    candidates.append(os.path.join(home, "src", "sam3d-blender"))
-    candidates.append(os.path.join(home, "Games", "Projects", "cpp", "sam3d-blender"))
-
-    # Project trees: ~/Projects/<project>/sam3d-blender and the same layout
-    # below /run/media/<user>/<volume>/Games/Projects/<project>/.
-    patterns = (
-        os.path.join(home, "Projects", "*", "sam3d-blender"),
-        os.path.join(home, "Games", "Projects", "*", "sam3d-blender"),
-        "/run/media/*/*/Games/Projects/*/sam3d-blender",
-        "/media/*/*/Games/Projects/*/sam3d-blender",
-        "/mnt/*/Games/Projects/*/sam3d-blender",
-    )
-    for pattern in patterns:
-        try:
-            candidates.extend(sorted(glob.glob(pattern)))
-        except OSError:  # pragma: no cover - unreadable directory
-            pass
 
     return candidates
 

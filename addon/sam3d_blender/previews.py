@@ -861,7 +861,10 @@ def draw_face(layout, context, scale: float = 5.0) -> None:
 def draw_legend(layout) -> None:
     """Draws the colour legend of the confidence coding."""
     row = layout.row(align=True)
-    for name, _color, description in LEGEND:
+    row.alignment = "CENTER"
+    for index, (name, _color, description) in enumerate(LEGEND):
+        if index > 0:
+            row.separator(factor=2.0)
         icon = legend_icon_id(name)
         if icon:
             row.label(text=description.split(" ")[0], icon_value=icon)
