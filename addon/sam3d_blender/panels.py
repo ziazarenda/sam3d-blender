@@ -222,6 +222,7 @@ class SAM3D_PT_pose(bpy.types.Panel):
             col.prop(settings, "face")
             col.prop(settings, "mask_offscreen")
             col.prop(settings, "apply_root_height")
+            col.prop(settings, "flatten_to_floor")
             col.prop(settings, "insert_keyframe")
 
         if not _setup_box(layout, context):

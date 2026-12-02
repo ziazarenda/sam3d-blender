@@ -482,6 +482,291 @@ def test_finger_directions(pose_path: str) -> None:
             bpy.data.objects.remove(armature, do_unlink=True)
 
 
+def _pose_snapshot(armature, names) -> dict:
+    """The world direction and head of every named pose bone."""
+    bpy.context.view_layer.update()
+    snapshot = {}
+    for name in names:
+        pb = armature.pose.bones.get(name)
+        if pb is None:
+            continue
+        direction = pb.tail - pb.head
+        if direction.length > 1.0e-9:
+            direction.normalize()
+        snapshot[name] = (direction, pb.head.copy(), pb.tail.copy())
+    return snapshot
+
+
+def _flatten_threshold(source: str) -> float:
+    """The planting threshold of the source bone a target is driven by.
+
+    The threshold belongs to the source limb, not the target name: the
+    Mixamo foot controls are called ``mixamorig:LeftFoot``, so a target name
+    cannot be used to tell a foot from a hand.
+    """
+    return (
+        rigs.FOOT_FLOOR_THRESHOLD
+        if source.startswith("foot")
+        else rigs.HAND_FLOOR_THRESHOLD
+    )
+
+
+def _grounded(name, snapshot: dict, ground: float, threshold: float) -> bool:
+    """Whether a bone in the snapshot sits within its flattening threshold."""
+    return snapshot[name][1].z <= ground + threshold
+
+
+def test_flatten_to_floor(pose_path: str) -> None:
+    """Only planted hands and feet are leveled against the rest floor.
+
+    The flattening pass has to do two things at once: lay a planted foot or
+    hand down without changing its heading, and leave an airborne limb
+    exactly as the retargeter posed it.  The parents of a leveled bone - the
+    shin of a foot, the forearm and shoulder of a hand - must not move.
+    """
+    # -- a small rig with one planted and one airborne limb per pair ------
+    bones = {
+        "root": ((0.0, 0.0, 0.0), (0.0, 0.0, 0.1)),
+        "shin.L": ((0.2, 0.0, 0.6), (0.2, 0.0, 0.12)),
+        "foot_fk.L": ((0.2, 0.0, 0.12), (0.35, 0.0, 0.02)),
+        "toe_fk.L": ((0.35, 0.0, 0.02), (0.45, 0.0, 0.02)),
+        "shin.R": ((-0.2, 0.0, 0.6), (-0.2, 0.0, 0.5)),
+        "foot_fk.R": ((-0.2, 0.0, 0.5), (-0.35, 0.0, 0.4)),
+        "forearm.L": ((0.5, 0.0, 0.6), (0.5, 0.0, 0.1)),
+        "hand_fk.L": ((0.5, 0.0, 0.1), (0.62, 0.0, 0.03)),
+        "forearm.R": ((-0.5, 0.0, 0.6), (-0.5, 0.0, 0.5)),
+        "hand_fk.R": ((-0.5, 0.0, 0.5), (-0.62, 0.0, 0.42)),
+    }
+    parents = {
+        "root": "",
+        "shin.L": "root", "foot_fk.L": "shin.L", "toe_fk.L": "foot_fk.L",
+        "shin.R": "root", "foot_fk.R": "shin.R",
+        "forearm.L": "root", "hand_fk.L": "forearm.L",
+        "forearm.R": "root", "hand_fk.R": "forearm.R",
+    }
+    mapping = {
+        "foot.L": "foot_fk.L",
+        "foot.R": "foot_fk.R",
+        "wrist.L": "hand_fk.L",
+        "wrist.R": "hand_fk.R",
+    }
+    pose = {
+        "bone_world_rotations": {name: [1.0, 0.0, 0.0, 0.0] for name in mapping},
+        "bone_parents": {name: "" for name in mapping},
+    }
+
+    rig = build_rig("SAM3DFlatten", bones, parents)
+    names = (
+        "foot_fk.L", "foot_fk.R", "hand_fk.L", "hand_fk.R",
+        "shin.L", "shin.R", "forearm.L", "forearm.R",
+    )
+    try:
+        ground = rigs.rest_floor(rig.data.bones)
+
+        # The default (off) must be byte-for-byte repeatable: applying the
+        # pose twice without the toggle gives the same result.
+        pose_applier.apply_pose(rig, pose, mapping, flatten_to_floor=False)
+        default = _pose_snapshot(rig, names)
+        pose_applier.apply_pose(rig, pose, mapping, flatten_to_floor=False)
+        again = _pose_snapshot(rig, names)
+        for name in names:
+            check(
+                _angle_degrees(default[name][0], again[name][0]) < 1.0e-9,
+                f"the default pose of {name} is not repeatable",
+            )
+
+        # Turn the pass on.
+        pose_applier.apply_pose(rig, pose, mapping, flatten_to_floor=True)
+        flattened = _pose_snapshot(rig, names)
+
+        for name in ("foot_fk.L", "hand_fk.L"):
+            threshold = (
+                rigs.FOOT_FLOOR_THRESHOLD
+                if name.startswith("foot")
+                else rigs.HAND_FLOOR_THRESHOLD
+            )
+            check(
+                _grounded(name, default, ground, threshold),
+                f"the test rig's {name} is not planted",
+            )
+            check(
+                abs(default[name][0].z) > 1.0e-4,
+                f"the default pose of {name} is already level",
+            )
+            check(
+                abs(flattened[name][0].z) < 1.0e-6,
+                f"{name} was not leveled: {flattened[name][0]}",
+            )
+            before_heading = Vector((default[name][0].x, default[name][0].y, 0.0))
+            after_heading = Vector((flattened[name][0].x, flattened[name][0].y, 0.0))
+            check(
+                before_heading.length > 1.0e-6
+                and after_heading.length > 1.0e-6
+                and _angle_degrees(before_heading, after_heading) < 1.0e-6,
+                f"{name} changed its heading while flattening",
+            )
+            check(
+                (flattened[name][1] - default[name][1]).length < 1.0e-6,
+                f"{name} moved its joint while flattening",
+            )
+            check(
+                flattened[name][2].z >= ground - 1.0e-6,
+                f"{name} penetrates the floor: {flattened[name][2].z}",
+            )
+
+        for name in ("foot_fk.R", "hand_fk.R"):
+            threshold = (
+                rigs.FOOT_FLOOR_THRESHOLD
+                if name.startswith("foot")
+                else rigs.HAND_FLOOR_THRESHOLD
+            )
+            check(
+                not _grounded(name, default, ground, threshold),
+                f"the test rig's {name} is not airborne",
+            )
+            check(
+                _angle_degrees(default[name][0], flattened[name][0]) < 1.0e-6,
+                f"the airborne {name} was disturbed: "
+                f"{default[name][0]} -> {flattened[name][0]}",
+            )
+            check(
+                (flattened[name][1] - default[name][1]).length < 1.0e-6,
+                f"the airborne {name} moved",
+            )
+
+        for name in ("shin.L", "shin.R", "forearm.L", "forearm.R"):
+            check(
+                _angle_degrees(default[name][0], flattened[name][0]) < 1.0e-9,
+                f"the parent {name} was disturbed by flattening",
+            )
+    finally:
+        bpy.data.objects.remove(rig, do_unlink=True)
+
+    # -- the same pass on the three rigs with a real pose -----------------
+    with open(pose_path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+
+    base = (data.get("people") or [data])[0]
+    pose = _extreme_pose(base)
+    positions = _reference_positions()
+
+    reference = _makehuman_rig(pose, positions)
+    rigify = _rigify_rig(positions)
+    mixamo = _mixamo_rig(positions)
+
+    try:
+        rigs_to_check = (
+            (
+                "makehuman", reference,
+                rigs.makehuman_source_rig_data(),
+                ("foot.L", "foot.R", "wrist.L", "wrist.R"),
+            ),
+            (
+                "rigify", rigify,
+                rigs.source_rig_data(),
+                ("foot.L", "foot.R", "wrist.L", "wrist.R"),
+            ),
+            (
+                "mixamo", mixamo,
+                rigs.mixamo_source_rig_data(),
+                ("foot.L", "foot.R", "wrist.L", "wrist.R"),
+            ),
+        )
+        flattened_feet = []
+        for preset, armature, source_rig, sources in rigs_to_check:
+            names_here = [bone.name for bone in armature.pose.bones]
+            mapping = rigs.resolve(
+                preset, rigs.MAKEHUMAN_BONES, names_here, ""
+            )
+            targets = {}
+            for source in sources:
+                value = mapping.get(source)
+                if isinstance(value, str):
+                    targets[source] = (value,)
+                elif value:
+                    targets[source] = tuple(value)
+                else:
+                    targets[source] = ()
+
+            check(
+                all(targets[source] for source in sources),
+                f"the {preset} rig does not map every hand and foot",
+            )
+            if not all(targets[source] for source in sources):
+                continue
+
+            pose_applier.apply_pose(
+                armature, pose, mapping, source_rig=source_rig,
+                flatten_to_floor=False,
+            )
+            default = _pose_snapshot(
+                armature,
+                [name for group in targets.values() for name in group],
+            )
+            pose_applier.apply_pose(
+                armature, pose, mapping, source_rig=source_rig,
+                flatten_to_floor=True,
+            )
+            flattened = _pose_snapshot(armature, list(default))
+
+            ground = rigs.rest_floor(armature.data.bones)
+            for source, group in targets.items():
+                for target in group:
+                    planted = _grounded(
+                        target, default, ground, _flatten_threshold(source)
+                    )
+                    if planted:
+                        check(
+                            abs(flattened[target][0].z) < 1.0e-6,
+                            f"the {preset} {source} target {target} was not "
+                            f"leveled: {flattened[target][0]}",
+                        )
+                        check(
+                            flattened[target][2].z >= ground - 1.0e-6,
+                            f"the {preset} {source} target {target} "
+                            f"penetrates the floor",
+                        )
+                    else:
+                        check(
+                            _angle_degrees(
+                                default[target][0], flattened[target][0]
+                            ) < 1.0e-6,
+                            f"the airborne {preset} target {target} was "
+                            "disturbed",
+                        )
+
+            # The grounded foot of the fixture has to point the same way on
+            # every rig once it is flattened.
+            foot_source = "foot.L"
+            foot_target = targets[foot_source][0]
+            if _grounded(
+                foot_target, default, ground, _flatten_threshold(foot_source)
+            ):
+                flattened_feet.append((preset, flattened[foot_target][0].copy()))
+
+        check(
+            len(flattened_feet) >= 2,
+            "the fixture does not flatten a foot on the rigs",
+        )
+        if len(flattened_feet) >= 2:
+            first_preset, first_direction = flattened_feet[0]
+            for preset, direction in flattened_feet[1:]:
+                error = _angle_degrees(first_direction, direction)
+                check(
+                    error < CROSS_RIG_TOLERANCE,
+                    f"the flattened foot of {preset} is {error:.3f} degrees "
+                    f"away from {first_preset}",
+                )
+    finally:
+        for armature in (reference, rigify, mixamo):
+            bpy.data.objects.remove(armature, do_unlink=True)
+
+    print(
+        f"flatten to floor: {len(flattened_feet)} planted feet were leveled, "
+        "airborne hands and feet stayed put"
+    )
+
+
 # -- the cross rig equivalence ---------------------------------------------
 
 # The anatomical segments the cross rig test compares.  Every entry names the
@@ -2477,6 +2762,7 @@ def main() -> int:
     test_pose_application_with_source_rig(args[0])
     test_distal_directions(args[0])
     test_finger_directions(args[0])
+    test_flatten_to_floor(args[0])
     test_cross_rig_equivalence(args[0])
     test_offscreen_mask(args[0])
     test_root_height(args[0])
