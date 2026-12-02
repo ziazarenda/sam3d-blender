@@ -1487,6 +1487,7 @@ class SAM3D_OT_apply_pose(bpy.types.Operator):
                 mapping,
                 settings.apply_root_height,
                 source_rig=source_rig,
+                flatten_to_floor=settings.flatten_to_floor,
             )
         except Exception as exc:  # noqa: BLE001 - report anything the user can fix
             self.report({"ERROR"}, "Pose application failed: " + str(exc))

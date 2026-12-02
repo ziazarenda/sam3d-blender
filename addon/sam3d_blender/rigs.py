@@ -429,6 +429,43 @@ def rest_floor(bones) -> float:
     return 0.0 if lowest is None else lowest
 
 
+# How close a joint has to be to the rest floor before the flattening pass
+# treats the limb as planted.  An ankle sits higher above the sole than a
+# wrist sits above the palm, so the two thresholds differ.
+FOOT_FLOOR_THRESHOLD = 0.18
+HAND_FLOOR_THRESHOLD = 0.12
+
+# A joint this far below the floor is already penetrating it.  Leveling such
+# a bone could push its far end further down instead of fixing it.
+_FLOOR_EPSILON = 1.0e-4
+
+
+def floor_level_direction(vector, height: float, floor: float, threshold: float):
+    """The horizontal forward axis of a planted limb, or None.
+
+    `vector` is the bone's current forward axis in the rig's frame and
+    `height` the height of its head in that same frame.  A planted limb is
+    leveled so that its forward axis has no pitch while keeping its heading
+    (the x/y direction).  An airborne limb, or one whose head already sits
+    below the floor, returns None and is left alone.
+
+    The result is a unit ``(x, y, 0)`` tuple, so the caller can swing the
+    bone onto it without changing the roll around the bone.
+    """
+    if height > floor + threshold:
+        return None
+    if height < floor - _FLOOR_EPSILON:
+        return None
+    try:
+        x, y = float(vector[0]), float(vector[1])
+    except (IndexError, TypeError, ValueError):
+        return None
+    length = math.hypot(x, y)
+    if length < 1.0e-9:
+        return None
+    return (x / length, y / length, 0.0)
+
+
 def root_height_reference(bones) -> str | None:
     """The bone whose rest head marks the pelvis height, or None.
 

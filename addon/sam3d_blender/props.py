@@ -135,6 +135,14 @@ class SAM3D_PG_settings(bpy.types.PropertyGroup):
     face: BoolProperty(name="Face", default=False)
     mask_offscreen: BoolProperty(name="Mask offscreen bones", default=False)
     apply_root_height: BoolProperty(name="Apply root height", default=False)
+    flatten_to_floor: BoolProperty(
+        name="Flatten to floor",
+        description=(
+            "Level hands and feet that are planted on the rest floor, "
+            "keeping their heading; airborne limbs keep the predicted pitch"
+        ),
+        default=False,
+    )
     insert_keyframe: BoolProperty(name="Keyframe at current frame", default=False)
 
     last_result: StringProperty(default="")

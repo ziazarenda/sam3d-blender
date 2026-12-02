@@ -422,6 +422,84 @@ def _source_chains(source_rig: dict) -> dict:
     }
 
 
+# The source bones whose targets are leveled when they are planted on the
+# floor, and the height above the rest floor at which they still count as
+# planted.  The foot bone runs ankle->toe and the hand bone runs wrist->
+# knuckles, so leveling their forward axis lays the sole or the palm flat.
+_FLATTEN_SOURCES = {
+    "foot.L": rigs.FOOT_FLOOR_THRESHOLD,
+    "foot.R": rigs.FOOT_FLOOR_THRESHOLD,
+    "wrist.L": rigs.HAND_FLOOR_THRESHOLD,
+    "wrist.R": rigs.HAND_FLOOR_THRESHOLD,
+}
+
+
+def _flatten_bone(armature, pb, direction) -> bool:
+    """Swings one pose bone's forward axis onto a horizontal direction.
+
+    Only the bone itself is rotated.  Its parents - the shin of a foot, the
+    forearm and shoulder of a hand - keep the pose the retargeter gave them,
+    and the roll around the bone is preserved because the swing is applied
+    on top of the current world orientation.
+    """
+    current = pb.tail - pb.head
+    if current.length < 1.0e-6:
+        return False
+    current.normalize()
+
+    target = Vector(direction)
+    if target.length < 1.0e-6:
+        return False
+    target.normalize()
+
+    swing = _swing_between(current, target, current)
+    if swing is None:
+        return False
+
+    desired = swing @ pb.matrix.to_3x3()
+    rest = pb.bone.matrix_local.to_3x3()
+    parent = pb.parent
+    if parent is not None and pb.bone.use_inherit_rotation:
+        parent_rest = parent.bone.matrix_local.to_3x3()
+        parent_world = _parent_world(armature, pb)
+        basis = rest.inverted() @ parent_rest @ parent_world.inverted() @ desired
+    else:
+        basis = rest.inverted() @ desired
+
+    pb.rotation_quaternion = basis.to_quaternion()
+    _refresh()
+    return True
+
+
+def _flatten_to_floor(armature, primary: dict) -> int:
+    """Levels the hands and feet that are planted on the rest floor.
+
+    `primary` maps every driven target bone onto the source bone that drives
+    it.  Only the targets of ``foot.L/R`` and ``wrist.L/R`` are considered.
+    A limb whose joint is above its threshold is airborne and keeps the pose
+    the retargeter produced; a joint already below the floor is left alone
+    because leveling it could lower the far end further.  Returns the number
+    of bones that were leveled.
+    """
+    ground = rigs.rest_floor(armature.data.bones)
+    flattened = 0
+    for target in sorted(primary):
+        threshold = _FLATTEN_SOURCES.get(primary[target])
+        if threshold is None:
+            continue
+        pb = armature.pose.bones.get(target)
+        if pb is None:
+            continue
+        direction = rigs.floor_level_direction(
+            pb.tail - pb.head, pb.head.z, ground, threshold
+        )
+        if direction is None:
+            continue
+        if _flatten_bone(armature, pb, direction):
+            flattened += 1
+    return flattened
+
+
 def _lowest_z(armature) -> float | None:
     """Lowest world point of the geometry this armature deforms.
 
@@ -524,6 +602,7 @@ def apply_pose(
     mapping: dict,
     apply_root_height: bool = False,
     source_rig: dict | None = None,
+    flatten_to_floor: bool = False,
 ) -> int:
     """Applies `pose_data` to `armature` using the bone name `mapping`.
 
@@ -533,8 +612,10 @@ def apply_pose(
     them is driven by that source's rotation.  `source_rig` describes the
     rig the deltas are relative to; it holds the bone positions of that rig,
     so target bones follow the source chains' directions while preserving
-    their own roll convention.  Returns the number of bones that were
-    driven.
+    their own roll convention.  When `flatten_to_floor` is on, the hands and
+    feet that are planted on the rest floor are leveled after the pose is
+    applied; airborne limbs keep the predicted pitch.  Returns the number of
+    bones that were driven.
     """
     if not mapping:
         raise ValueError("The bone map is empty. Check the rig preset")
@@ -631,6 +712,9 @@ def apply_pose(
 
         if not changed:
             break
+
+    if flatten_to_floor:
+        _flatten_to_floor(armature, primary)
 
     if apply_root_height and root_translation is not None:
         _apply_root_height(armature, float(root_translation[2]))

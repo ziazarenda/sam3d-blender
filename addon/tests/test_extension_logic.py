@@ -201,6 +201,106 @@ def test_source_directions() -> None:
     )
 
 
+def test_floor_level_direction() -> None:
+    """Only a planted limb gets a level forward direction.
+
+    The function is the decision behind the ``flatten_to_floor`` toggle: it
+    returns None for an airborne limb, so the caller keeps the predicted
+    pitch unchanged, and it returns a horizontal direction for a planted
+    one without touching its heading.
+    """
+    floor = -0.87
+    forward = (0.6, -0.8, -0.5)
+
+    # Airborne, above the threshold: no flattening.
+    for height in (floor + 0.19, floor + 0.50):
+        check(
+            rigs.floor_level_direction(
+                forward, height, floor, rigs.FOOT_FLOOR_THRESHOLD
+            ) is None,
+            f"an airborne joint at {height} was treated as planted",
+        )
+
+    # Planted, within the threshold: z is zero and the heading is kept.
+    level = rigs.floor_level_direction(
+        forward, floor + 0.05, floor, rigs.FOOT_FLOOR_THRESHOLD
+    )
+    check(level is not None, "a planted joint got no level direction")
+    if level is not None:
+        check(abs(level[2]) < 1.0e-12, f"the level direction still pitches: {level}")
+        check(
+            abs(level[0] * forward[1] - level[1] * forward[0]) < 1.0e-9,
+            f"the level direction changed the heading: {level}",
+        )
+        check(
+            abs(math.hypot(level[0], level[1]) - 1.0) < 1.0e-9,
+            f"the level direction is not unit length: {level}",
+        )
+
+    # The threshold is inclusive; one millimetre above it is airborne.
+    check(
+        rigs.floor_level_direction(
+            forward, floor + rigs.FOOT_FLOOR_THRESHOLD, floor,
+            rigs.FOOT_FLOOR_THRESHOLD,
+        ) is not None,
+        "the threshold itself must still count as planted",
+    )
+    check(
+        rigs.floor_level_direction(
+            forward, floor + rigs.FOOT_FLOOR_THRESHOLD + 0.001, floor,
+            rigs.FOOT_FLOOR_THRESHOLD,
+        ) is None,
+        "a joint above the threshold must stay airborne",
+    )
+
+    # A joint already below the floor is left alone; leveling it could push
+    # its far end even further down.
+    check(
+        rigs.floor_level_direction(
+            forward, floor - 0.01, floor, rigs.FOOT_FLOOR_THRESHOLD
+        ) is None,
+        "a joint below the floor must not be leveled",
+    )
+
+    # A vertical bone has no heading to preserve.
+    check(
+        rigs.floor_level_direction(
+            (0.0, 0.0, -1.0), floor + 0.05, floor, rigs.FOOT_FLOOR_THRESHOLD
+        ) is None,
+        "a vertical bone got an arbitrary heading",
+    )
+
+    # The hand threshold is tighter than the foot threshold.
+    check(
+        rigs.floor_level_direction(
+            forward, floor + 0.15, floor, rigs.HAND_FLOOR_THRESHOLD
+        ) is None,
+        "a wrist above the hand threshold was treated as planted",
+    )
+
+
+def test_rest_floor() -> None:
+    """The ground plane is the lowest point of the rest skeleton."""
+    class _Point:
+        def __init__(self, z: float) -> None:
+            self.z = z
+
+    class _Bone:
+        def __init__(self, head: float, tail: float) -> None:
+            self.head_local = _Point(head)
+            self.tail_local = _Point(tail)
+
+    check(
+        abs(rigs.rest_floor([])) < 1.0e-12,
+        "an empty rig has no usable floor",
+    )
+    check(
+        abs(rigs.rest_floor([_Bone(0.8, 0.6), _Bone(0.4, -0.25)]) + 0.25)
+        < 1.0e-9,
+        "the floor is not the lowest rest bone point",
+    )
+
+
 # The MHR joints of every finger phalanx, head then tail.  They come from
 # ``default_rig_retargeter.cpp`` and ``body_model.lbs``: the third joint of
 # the green keypoint overlay is the metacarpophalangeal joint, the first is
