@@ -424,8 +424,7 @@ def _source_chains(source_rig: dict) -> dict:
 
 # The source bones whose targets are leveled when they rest on the floor, and
 # the height above the pose floor at which they still count as grounded.  The
-# foot bone runs ankle->toe and the hand bone runs wrist->knuckles, so
-# leveling their forward axis lays the sole or the palm flat.
+# foot bone runs ankle->toe and the hand bone runs wrist->knuckles.
 _FLATTEN_SOURCES = {
     "foot.L": rigs.FOOT_FLOOR_THRESHOLD,
     "foot.R": rigs.FOOT_FLOOR_THRESHOLD,
@@ -433,16 +432,48 @@ _FLATTEN_SOURCES = {
     "wrist.R": rigs.HAND_FLOOR_THRESHOLD,
 }
 
-# A grounded foot also levels the toe it owns, so the forefoot and the toes
-# rest flat on the floor instead of pitching down over its edge.
-_TOE_OF_FOOT = {
-    "foot.L": "toe2-1.L",
-    "foot.R": "toe2-1.R",
-}
+# A grounded foot levels the toes that hang off it and a grounded hand levels
+# its fingers, so the forefoot and the palm rest flat instead of pitching down
+# over the edge.  The feet keep the pitch of their rest pose - a Rigify foot
+# control points down at the ball while its sole is flat on the floor - while
+# the hands and fingers are laid horizontal, which is the palm-down contact of
+# a planted hand.
+_FOOT_SOURCES = ("foot.L", "foot.R")
+_TOE_SOURCE_PREFIX = "toe"
+_FINGER_SOURCE_PREFIX = "finger"
+
+
+def _source_side(source: str) -> str:
+    """The ``L``/``R`` side of a source bone name, or ``""``."""
+    if source.endswith(".L"):
+        return "L"
+    if source.endswith(".R"):
+        return "R"
+    return ""
+
+
+def _level_bone(armature, pb, floor, threshold, use_rest_pitch, force=False) -> bool:
+    """Levels one pose bone against the pose floor.
+
+    `use_rest_pitch` keeps the pitch the bone has in the rest pose; without it
+    the forward axis is laid horizontal.  `force` skips the height test: the
+    toes/fingers of a grounded limb hang off it and rest on the same floor even
+    when the parent's new pitch carries them below the contact that was judged.
+    """
+    rest_vector = None
+    if use_rest_pitch:
+        rest_vector = pb.bone.tail_local - pb.bone.head_local
+    if force:
+        direction = rigs.level_direction(pb.tail - pb.head, rest_vector)
+    else:
+        direction = rigs.floor_level_direction(
+            pb.tail - pb.head, pb.head.z, floor, threshold, rest_vector
+        )
+    return direction is not None and _flatten_bone(armature, pb, direction)
 
 
 def _flatten_bone(armature, pb, direction) -> bool:
-    """Swings one pose bone's forward axis onto a horizontal direction.
+    """Swings one pose bone's forward axis onto `direction`.
 
     Only the bone itself is rotated.  Its parents - the shin of a foot, the
     forearm and shoulder of a hand - keep the pose the retargeter gave them,
@@ -479,17 +510,18 @@ def _flatten_bone(armature, pb, direction) -> bool:
 
 
 def _flatten_to_floor(armature, primary: dict) -> int:
-    """Levels the hands, feet and toes that rest on the floor of the pose.
+    """Levels the hands, feet, fingers and toes that rest on the pose floor.
 
     `primary` maps every driven target bone onto the source bone that drives
     it.  The floor is not the rest floor of the rig: a wheel pose or a side
     plank rests on the mat while the pelvis stays near its standing height,
     so the floor of a pose is its own lowest hand or foot contact.  A limb no
     further than its threshold above that contact is grounded, and its
-    forward axis is laid horizontal without changing its heading.  A grounded
-    foot levels the toe it owns as well, so the forefoot rests flat.  An
-    airborne limb keeps the pose the retargeter produced.  Returns the number
-    of bones that were leveled.
+    forward axis is swung to the pitch it has in the rest pose (feet and toes)
+    or to horizontal (hands and fingers) while keeping its heading.  The toes
+    of a grounded foot and the fingers of a grounded hand are leveled as well.
+    An airborne limb keeps the pose the retargeter produced.  Returns the
+    number of bones that were leveled.
     """
     targets_of: dict = {}
     for target, source in primary.items():
@@ -518,28 +550,37 @@ def _flatten_to_floor(armature, primary: dict) -> int:
         if pb is None:
             continue
 
-        direction = rigs.floor_level_direction(
-            pb.tail - pb.head, pb.head.z, pose_floor, threshold
-        )
-        if direction is not None and _flatten_bone(armature, pb, direction):
+        foot = source in _FOOT_SOURCES
+        if _level_bone(armature, pb, pose_floor, threshold, foot):
             flattened += 1
 
-        # The grounded foot lays its toe flat too.  The toe head moved with
-        # the foot, so read its height after the foot was leveled.
-        toe_source = _TOE_OF_FOOT.get(source)
-        if toe_source is None:
-            continue
-        for toe_target in targets_of.get(toe_source, ()):
-            toe_pb = armature.pose.bones.get(toe_target)
-            if toe_pb is None:
+        # The toes/fingers of this limb are the sources with the same prefix
+        # and side.  A Rigify finger control is not a child of the hand bone
+        # and the hand may not even be in the pose document, so the source
+        # hierarchy cannot be used here.  The contact was leveled first, so
+        # read the child heights after it moved.
+        prefix = _TOE_SOURCE_PREFIX if foot else _FINGER_SOURCE_PREFIX
+        side = _source_side(source)
+        child_threshold = (
+            rigs.FOOT_FLOOR_THRESHOLD if foot else rigs.HAND_FLOOR_THRESHOLD
+        )
+        children = sorted(
+            (
+                (child_target, child_source)
+                for child_target, child_source in primary.items()
+                if child_source
+                and child_source.startswith(prefix)
+                and _source_side(child_source) == side
+            ),
+            key=lambda item: item[1],
+        )
+        for child_target, _child_source in children:
+            child = armature.pose.bones.get(child_target)
+            if child is None:
                 continue
-            toe_direction = rigs.floor_level_direction(
-                toe_pb.tail - toe_pb.head,
-                toe_pb.head.z,
-                pose_floor,
-                rigs.FOOT_FLOOR_THRESHOLD,
-            )
-            if toe_direction is not None and _flatten_bone(armature, toe_pb, toe_direction):
+            if _level_bone(
+                armature, child, pose_floor, child_threshold, foot, force=True
+            ):
                 flattened += 1
     return flattened
 

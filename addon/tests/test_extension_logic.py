@@ -206,8 +206,9 @@ def test_floor_level_direction() -> None:
 
     The function is the decision behind the ``flatten_to_floor`` toggle: it
     returns None for an airborne limb, so the caller keeps the predicted
-    pitch unchanged, and it returns a horizontal direction for a planted
-    one without touching its heading.
+    pitch unchanged.  A planted limb is leveled to horizontal by default, or
+    to the pitch of a rest vector, which is how a foot keeps the sole flat
+    without tilting up at the ankle.
     """
     floor = -0.87
     forward = (0.6, -0.8, -0.5)
@@ -235,6 +236,25 @@ def test_floor_level_direction() -> None:
         check(
             abs(math.hypot(level[0], level[1]) - 1.0) < 1.0e-9,
             f"the level direction is not unit length: {level}",
+        )
+
+    # A rest vector keeps the pitch of the rest pose, which is the flat sole
+    # of a foot, while the heading still comes from the posed bone.
+    rest = (0.0, 1.0, -0.6)
+    pitched = rigs.floor_level_direction(
+        forward, floor + 0.05, floor, rigs.FOOT_FLOOR_THRESHOLD, rest
+    )
+    check(pitched is not None, "a planted foot got no rest-pitch direction")
+    if pitched is not None:
+        expected = math.atan2(rest[2], math.hypot(rest[0], rest[1]))
+        got = math.atan2(pitched[2], math.hypot(pitched[0], pitched[1]))
+        check(
+            abs(got - expected) < 1.0e-9,
+            f"the rest pitch was not kept: {got} != {expected}",
+        )
+        check(
+            abs(pitched[0] * forward[1] - pitched[1] * forward[0]) < 1.0e-9,
+            f"the rest-pitch direction changed the heading: {pitched}",
         )
 
     # The threshold is inclusive; one millimetre above it is airborne.
