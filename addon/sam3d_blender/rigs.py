@@ -409,22 +409,15 @@ def grounded_contacts(
     return pose_floor, grounded
 
 
-def floor_level_direction(vector, height: float, floor: float, threshold: float):
-    """The horizontal forward axis of a planted limb, or None.
+def level_direction(vector, rest_vector=None):
+    """The leveled forward axis of a bone, ignoring its height.
 
-    `vector` is the bone's current forward axis in the rig's frame and
-    `height` the height of its head in that same frame.  A planted limb is
-    leveled so that its forward axis has no pitch while keeping its heading
-    (the x/y direction).  An airborne limb, or one whose head already sits
-    below the floor, returns None and is left alone.
-
-    The result is a unit ``(x, y, 0)`` tuple, so the caller can swing the
-    bone onto it without changing the roll around the bone.
+    The heading (the x/y direction) is kept.  The pitch is the pitch of
+    `rest_vector` when one is given - the bone's rest alignment, which is the
+    orientation a foot has when the character stands flat on the floor - and
+    horizontal when it is not.  Returns a unit ``(x, y, z)`` tuple, or None
+    for a bone without a horizontal heading.
     """
-    if height > floor + threshold:
-        return None
-    if height < floor - _FLOOR_EPSILON:
-        return None
     try:
         x, y = float(vector[0]), float(vector[1])
     except (IndexError, TypeError, ValueError):
@@ -432,7 +425,45 @@ def floor_level_direction(vector, height: float, floor: float, threshold: float)
     length = math.hypot(x, y)
     if length < 1.0e-9:
         return None
-    return (x / length, y / length, 0.0)
+
+    pitch = 0.0
+    if rest_vector is not None:
+        try:
+            rx, ry, rz = (
+                float(rest_vector[0]),
+                float(rest_vector[1]),
+                float(rest_vector[2]),
+            )
+        except (IndexError, TypeError, ValueError):
+            rx = ry = rz = None
+        if rx is not None:
+            rest_length = math.sqrt(rx * rx + ry * ry + rz * rz)
+            if rest_length > 1.0e-9:
+                pitch = math.atan2(rz, math.hypot(rx, ry))
+
+    cosine = math.cos(pitch)
+    return (x / length * cosine, y / length * cosine, math.sin(pitch))
+
+
+def floor_level_direction(
+    vector,
+    height: float,
+    floor: float,
+    threshold: float,
+    rest_vector=None,
+):
+    """The forward axis of a planted limb, or None.
+
+    `vector` is the bone's current forward axis in the rig's frame and
+    `height` the height of its head in that same frame.  A planted limb is
+    leveled by :func:`level_direction`.  An airborne limb, or one whose head
+    already sits below the floor, returns None and is left alone.
+    """
+    if height > floor + threshold:
+        return None
+    if height < floor - _FLOOR_EPSILON:
+        return None
+    return level_direction(vector, rest_vector)
 
 
 def root_height_reference(bones) -> str | None:
