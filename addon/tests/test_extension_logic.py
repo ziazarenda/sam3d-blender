@@ -508,6 +508,35 @@ def test_source_rig_data() -> None:
     check("pelvis.L" not in orientations, "the pelvis must keep the rest orientation of the target rig")
 
 
+def test_grounded_contacts() -> None:
+    """The floor of a pose is its own lowest contact, not the rest floor.
+
+    A wheel pose or a side plank rests on a mat while the pelvis stays near
+    its standing height, so the contact is around 0.4-0.55 m rather than 0.
+    """
+    heights = {
+        "foot_fk.L": 0.48, "foot_fk.R": 0.44,
+        "hand_fk.L": 0.46, "hand_fk.R": 1.90,
+    }
+    thresholds = {
+        "foot_fk.L": rigs.FOOT_FLOOR_THRESHOLD,
+        "foot_fk.R": rigs.FOOT_FLOOR_THRESHOLD,
+        "hand_fk.L": rigs.HAND_FLOOR_THRESHOLD,
+        "hand_fk.R": rigs.HAND_FLOOR_THRESHOLD,
+    }
+    floor, grounded = rigs.grounded_contacts(heights, thresholds)
+    check(abs(floor - 0.44) < 1.0e-9, f"the pose floor is wrong: {floor}")
+    check(
+        grounded == {"foot_fk.L", "foot_fk.R", "hand_fk.L"},
+        f"the raised hand must stay airborne: {sorted(grounded)}",
+    )
+
+    check(
+        rigs.grounded_contacts({}, {}) == (None, set()),
+        "an empty pose must have no floor",
+    )
+
+
 def test_preset_surface() -> None:
     """Only Rigify and the custom map are offered, and Rigify is the default."""
     values = [item[0] for item in rigs.PRESET_ITEMS]

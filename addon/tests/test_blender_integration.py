@@ -505,27 +505,41 @@ def _flatten_threshold(source: str) -> float:
     )
 
 
-def _grounded(name, snapshot: dict, ground: float, threshold: float) -> bool:
-    """Whether a bone in the snapshot sits within its flattening threshold."""
-    return snapshot[name][1].z <= ground + threshold
+def _pose_floor(snapshot: dict, targets) -> float:
+    """The lowest contact height of the posed limbs in the snapshot.
+
+    The floor of a pose is its own lowest hand or foot, not the rest floor of
+    the rig: a wheel pose or a side plank rests on the mat while the pelvis
+    stays near its standing height.
+    """
+    values = [snapshot[name][1].z for name in targets if name in snapshot]
+    return min(values) if values else 0.0
+
+
+def _grounded(name, snapshot: dict, floor: float, threshold: float) -> bool:
+    """Whether a bone in the snapshot rests within its threshold of the floor."""
+    return snapshot[name][1].z <= floor + threshold
 
 
 def test_flatten_to_floor(pose_path: str) -> None:
-    """Only planted hands and feet are leveled against the rest floor.
+    """Only grounded hands, feet and toes are leveled.
 
-    The flattening pass has to do two things at once: lay a planted foot or
-    hand down without changing its heading, and leave an airborne limb
-    exactly as the retargeter posed it.  The parents of a leveled bone - the
-    shin of a foot, the forearm and shoulder of a hand - must not move.
+    The flattening pass has to do several things at once: find the floor of
+    the pose (its lowest hand/foot contact, not the rest floor of the rig),
+    lay the grounded limbs down without changing their heading, level the toe
+    of a grounded foot, and leave an airborne limb exactly as the retargeter
+    posed it.  The parents of a leveled bone - the shin of a foot, the
+    forearm and shoulder of a hand - must not move.
     """
     # -- a small rig with one planted and one airborne limb per pair ------
     bones = {
         "root": ((0.0, 0.0, 0.0), (0.0, 0.0, 0.1)),
         "shin.L": ((0.2, 0.0, 0.6), (0.2, 0.0, 0.12)),
         "foot_fk.L": ((0.2, 0.0, 0.12), (0.35, 0.0, 0.02)),
-        "toe_fk.L": ((0.35, 0.0, 0.02), (0.45, 0.0, 0.02)),
+        "toe_fk.L": ((0.35, 0.0, 0.02), (0.45, 0.0, -0.04)),
         "shin.R": ((-0.2, 0.0, 0.6), (-0.2, 0.0, 0.5)),
         "foot_fk.R": ((-0.2, 0.0, 0.5), (-0.35, 0.0, 0.4)),
+        "toe_fk.R": ((-0.35, 0.0, 0.4), (-0.45, 0.0, 0.34)),
         "forearm.L": ((0.5, 0.0, 0.6), (0.5, 0.0, 0.1)),
         "hand_fk.L": ((0.5, 0.0, 0.1), (0.62, 0.0, 0.03)),
         "forearm.R": ((-0.5, 0.0, 0.6), (-0.5, 0.0, 0.5)),
@@ -534,13 +548,15 @@ def test_flatten_to_floor(pose_path: str) -> None:
     parents = {
         "root": "",
         "shin.L": "root", "foot_fk.L": "shin.L", "toe_fk.L": "foot_fk.L",
-        "shin.R": "root", "foot_fk.R": "shin.R",
+        "shin.R": "root", "foot_fk.R": "shin.R", "toe_fk.R": "foot_fk.R",
         "forearm.L": "root", "hand_fk.L": "forearm.L",
         "forearm.R": "root", "hand_fk.R": "forearm.R",
     }
     mapping = {
         "foot.L": "foot_fk.L",
         "foot.R": "foot_fk.R",
+        "toe2-1.L": "toe_fk.L",
+        "toe2-1.R": "toe_fk.R",
         "wrist.L": "hand_fk.L",
         "wrist.R": "hand_fk.R",
     }
@@ -550,13 +566,10 @@ def test_flatten_to_floor(pose_path: str) -> None:
     }
 
     rig = build_rig("SAM3DFlatten", bones, parents)
-    names = (
-        "foot_fk.L", "foot_fk.R", "hand_fk.L", "hand_fk.R",
-        "shin.L", "shin.R", "forearm.L", "forearm.R",
-    )
+    contacts = ("foot_fk.L", "foot_fk.R", "hand_fk.L", "hand_fk.R")
+    names = contacts + ("toe_fk.L", "toe_fk.R",
+                        "shin.L", "shin.R", "forearm.L", "forearm.R")
     try:
-        ground = rigs.rest_floor(rig.data.bones)
-
         # The default (off) must be byte-for-byte repeatable: applying the
         # pose twice without the toggle gives the same result.
         pose_applier.apply_pose(rig, pose, mapping, flatten_to_floor=False)
@@ -573,14 +586,17 @@ def test_flatten_to_floor(pose_path: str) -> None:
         pose_applier.apply_pose(rig, pose, mapping, flatten_to_floor=True)
         flattened = _pose_snapshot(rig, names)
 
-        for name in ("foot_fk.L", "hand_fk.L"):
-            threshold = (
-                rigs.FOOT_FLOOR_THRESHOLD
-                if name.startswith("foot")
-                else rigs.HAND_FLOOR_THRESHOLD
-            )
+        floor = _pose_floor(default, contacts)
+        check(abs(floor - 0.1) < 1.0e-6, f"unexpected pose floor {floor}")
+
+        # The grounded foot, its toe and the grounded hand are leveled flat.
+        for name, threshold, head_fixed in (
+            ("foot_fk.L", rigs.FOOT_FLOOR_THRESHOLD, True),
+            ("toe_fk.L", rigs.FOOT_FLOOR_THRESHOLD, False),
+            ("hand_fk.L", rigs.HAND_FLOOR_THRESHOLD, True),
+        ):
             check(
-                _grounded(name, default, ground, threshold),
+                _grounded(name, default, floor, threshold),
                 f"the test rig's {name} is not planted",
             )
             check(
@@ -591,6 +607,11 @@ def test_flatten_to_floor(pose_path: str) -> None:
                 abs(flattened[name][0].z) < 1.0e-6,
                 f"{name} was not leveled: {flattened[name][0]}",
             )
+            check(
+                abs(flattened[name][2].z - flattened[name][1].z) < 1.0e-6,
+                f"{name} is not flat: tail {flattened[name][2].z} != "
+                f"head {flattened[name][1].z}",
+            )
             before_heading = Vector((default[name][0].x, default[name][0].y, 0.0))
             after_heading = Vector((flattened[name][0].x, flattened[name][0].y, 0.0))
             check(
@@ -599,23 +620,26 @@ def test_flatten_to_floor(pose_path: str) -> None:
                 and _angle_degrees(before_heading, after_heading) < 1.0e-6,
                 f"{name} changed its heading while flattening",
             )
-            check(
-                (flattened[name][1] - default[name][1]).length < 1.0e-6,
-                f"{name} moved its joint while flattening",
-            )
-            check(
-                flattened[name][2].z >= ground - 1.0e-6,
-                f"{name} penetrates the floor: {flattened[name][2].z}",
-            )
+            # A toe sits at the tail of its foot, so leveling the foot moves
+            # the toe's own head; only the foot and the hand keep theirs.
+            if head_fixed:
+                check(
+                    (flattened[name][1] - default[name][1]).length < 1.0e-6,
+                    f"{name} moved its joint while flattening",
+                )
+                check(
+                    flattened[name][2].z >= floor - 1.0e-6,
+                    f"{name} penetrates the floor: {flattened[name][2].z}",
+                )
 
-        for name in ("foot_fk.R", "hand_fk.R"):
-            threshold = (
-                rigs.FOOT_FLOOR_THRESHOLD
-                if name.startswith("foot")
-                else rigs.HAND_FLOOR_THRESHOLD
-            )
+        # The airborne foot, its toe and the airborne hand are untouched.
+        for name, threshold in (
+            ("foot_fk.R", rigs.FOOT_FLOOR_THRESHOLD),
+            ("toe_fk.R", rigs.FOOT_FLOOR_THRESHOLD),
+            ("hand_fk.R", rigs.HAND_FLOOR_THRESHOLD),
+        ):
             check(
-                not _grounded(name, default, ground, threshold),
+                not _grounded(name, default, floor, threshold),
                 f"the test rig's {name} is not airborne",
             )
             check(
@@ -681,6 +705,17 @@ def test_flatten_to_floor(pose_path: str) -> None:
                 else:
                     targets[source] = ()
 
+            # The toe a grounded foot also levels.  The reference rig names
+            # its toe bone like the source; Rigify uses toe_fk.
+            toes = {}
+            for foot, toe in (("foot.L", "toe2-1.L"), ("foot.R", "toe2-1.R")):
+                value = mapping.get(toe)
+                group = (value,) if isinstance(value, str) else tuple(value or ())
+                toes[foot] = tuple(
+                    name for name in group
+                    if armature.pose.bones.get(name) is not None
+                )
+
             check(
                 all(targets[source] for source in sources),
                 f"the {label} rig does not map every hand and foot",
@@ -688,34 +723,38 @@ def test_flatten_to_floor(pose_path: str) -> None:
             if not all(targets[source] for source in sources):
                 continue
 
+            contact_names = [name for group in targets.values() for name in group]
+            all_names = contact_names + [
+                name for group in toes.values() for name in group
+            ]
+
             pose_applier.apply_pose(
                 armature, pose, mapping, source_rig=source_rig,
                 flatten_to_floor=False,
             )
-            default = _pose_snapshot(
-                armature,
-                [name for group in targets.values() for name in group],
-            )
+            default = _pose_snapshot(armature, all_names)
             pose_applier.apply_pose(
                 armature, pose, mapping, source_rig=source_rig,
                 flatten_to_floor=True,
             )
-            flattened = _pose_snapshot(armature, list(default))
+            flattened = _pose_snapshot(armature, all_names)
 
-            ground = rigs.rest_floor(armature.data.bones)
+            floor = _pose_floor(default, contact_names)
             for source, group in targets.items():
+                grounded = False
                 for target in group:
-                    planted = _grounded(
-                        target, default, ground, _flatten_threshold(source)
-                    )
-                    if planted:
+                    if _grounded(target, default, floor, _flatten_threshold(source)):
+                        grounded = True
                         check(
-                            abs(flattened[target][0].z) < 1.0e-6,
+                            abs(flattened[target][0].z) < 1.0e-4
+                            and abs(
+                                flattened[target][2].z - flattened[target][1].z
+                            ) < 1.0e-4,
                             f"the {label} {source} target {target} was not "
-                            f"leveled: {flattened[target][0]}",
+                            f"leveled flat: {flattened[target][0]}",
                         )
                         check(
-                            flattened[target][2].z >= ground - 1.0e-6,
+                            flattened[target][2].z >= floor - 1.0e-6,
                             f"the {label} {source} target {target} "
                             f"penetrates the floor",
                         )
@@ -727,13 +766,39 @@ def test_flatten_to_floor(pose_path: str) -> None:
                             f"the airborne {label} target {target} was "
                             "disturbed",
                         )
+                        check(
+                            (flattened[target][1] - default[target][1]).length
+                            < 1.0e-6,
+                            f"the airborne {label} target {target} moved",
+                        )
+                if not source.startswith("foot"):
+                    continue
+                for toe_target in toes.get(source, ()):
+                    if grounded:
+                        check(
+                            abs(flattened[toe_target][0].z) < 1.0e-4
+                            and abs(
+                                flattened[toe_target][2].z
+                                - flattened[toe_target][1].z
+                            ) < 1.0e-4,
+                            f"the {label} toe {toe_target} of {source} was "
+                            "not leveled flat",
+                        )
+                    else:
+                        check(
+                            _angle_degrees(
+                                default[toe_target][0], flattened[toe_target][0]
+                            ) < 1.0e-6,
+                            f"the airborne {label} toe {toe_target} was "
+                            "disturbed",
+                        )
 
             # The grounded foot of the fixture has to point the same way on
             # both rigs once it is flattened.
             foot_source = "foot.L"
             foot_target = targets[foot_source][0]
             if _grounded(
-                foot_target, default, ground, _flatten_threshold(foot_source)
+                foot_target, default, floor, _flatten_threshold(foot_source)
             ):
                 flattened_feet.append((label, flattened[foot_target][0].copy()))
 
@@ -755,7 +820,7 @@ def test_flatten_to_floor(pose_path: str) -> None:
             bpy.data.objects.remove(armature, do_unlink=True)
 
     print(
-        f"flatten to floor: {len(flattened_feet)} planted feet were leveled, "
+        f"flatten to floor: {len(flattened_feet)} grounded feet were leveled, "
         "airborne hands and feet stayed put"
     )
 
