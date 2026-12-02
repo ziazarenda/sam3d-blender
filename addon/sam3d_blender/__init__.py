@@ -13,7 +13,7 @@ from __future__ import annotations
 
 bl_info = {
     "name": "SAM 3D Blender",
-    "author": "Daniel Adrian",
+    "author": "ziazarenda",
     "version": (0, 1, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > SAM3D",

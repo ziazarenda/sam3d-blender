@@ -2,7 +2,7 @@
 name = "sam3d-blender"
 version = "0.1.0"
 description = "Self-contained C++20/ONNX SAM 3D Body + Face pose engine and Blender Extension"
-authors = [{ name = "Daniel Adrian", email = "truedaniyyel@gmail.com" }]
+authors = [{ name = "ziazarenda" }]
 requires-python = ">=3.13,<3.14"
 dependencies = []
 
