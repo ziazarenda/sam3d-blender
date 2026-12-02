@@ -73,7 +73,7 @@ def _masked_sources(pose_data: dict) -> set:
     keeps the rest angle it has against its parent: the retargeter writes the
     parent's world rotation into it.  Feeding that rotation to the target
     bone would still swing it, because the target's own rest direction
-    differs from the source's - Mixamo's foot does not point where the
+    differs from the source's - a Rigify foot does not point where the
     MakeHuman foot points.  Such a bone is therefore left out of the pose
     altogether and the target keeps its rest angle, which is what "masked"
     has to mean for every rig.

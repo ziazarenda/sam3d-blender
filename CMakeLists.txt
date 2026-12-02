@@ -281,14 +281,5 @@ if(BUILD_TESTING)
         set_tests_properties(blender_integration PROPERTIES
             PASS_REGULAR_EXPRESSION "Blender integration test passed"
         )
-
-        add_test(
-            NAME mixamo_blender_integration
-            COMMAND ${BLENDER_EXECUTABLE} --background --factory-startup
-                --python ${CMAKE_CURRENT_SOURCE_DIR}/addon/tests/test_mixamo_blender_integration.py
-        )
-        set_tests_properties(mixamo_blender_integration PROPERTIES
-            PASS_REGULAR_EXPRESSION "Mixamo Blender integration test passed"
-        )
     endif()
 endif()

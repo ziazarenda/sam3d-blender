@@ -416,55 +416,6 @@ def test_estimation_joint_coords() -> None:
     estimation.clear()
 
 
-def test_makehuman_identity() -> None:
-    bones = list(rigs.MAKEHUMAN_BONES)
-    mapping = rigs.resolve("makehuman", bones, bones, "")
-    check(len(mapping) == len(bones), "makehuman preset must map every bone")
-    check(mapping["upperarm01.L"] == "upperarm01.L", "identity mapping broken")
-
-
-def test_makehuman_forefoot_mapping() -> None:
-    """The retargeter's single toe bone drives the whole forefoot.
-
-    The pose document only carries ``toe2-1.L``/``toe2-1.R``.  On a rig that
-    has the individual toe bones the other four would stay at rest while
-    this one bends, so it is mapped onto every proximal toe bone and the
-    forefoot moves as a unit - the way Rigify's ``toe_fk`` control and
-    Mixamo's ``ToeBase`` move theirs.
-    """
-    toes = [f"toe{number}-1.{side}" for side in ("L", "R") for number in range(1, 6)]
-    target = list(rigs.MAKEHUMAN_BONES) + [
-        name for name in toes if name not in rigs.MAKEHUMAN_BONES
-    ]
-
-    mapping = rigs.resolve("makehuman", rigs.MAKEHUMAN_BONES, target, "")
-    check(
-        mapping.get("toe2-1.L") == [f"toe{number}-1.L" for number in range(1, 6)],
-        "makehuman left forefoot mapping broken",
-    )
-    check(
-        mapping.get("toe2-1.R") == [f"toe{number}-1.R" for number in range(1, 6)],
-        "makehuman right forefoot mapping broken",
-    )
-    check(len(mapping) == len(rigs.MAKEHUMAN_BONES), "the forefoot must not add bones")
-
-    # Auto mode widens the mapping the same way.
-    auto = rigs.resolve("auto", rigs.MAKEHUMAN_BONES, target, "")
-    check(
-        auto.get("toe2-1.L") == [f"toe{number}-1.L" for number in range(1, 6)],
-        "auto forefoot mapping broken",
-    )
-
-    # A rig without individual toe bones keeps the plain name, and the
-    # Rigify preset keeps driving its single forefoot control.
-    plain = rigs.resolve("makehuman", rigs.MAKEHUMAN_BONES, list(rigs.MAKEHUMAN_BONES), "")
-    check(plain.get("toe2-1.L") == "toe2-1.L", "the toe mapping must stay a plain name")
-    rigify = rigs.resolve(
-        "rigify", rigs.MAKEHUMAN_BONES, ["foot.L", "toe_fk.L", "toe1-1.L"], ""
-    )
-    check(rigify.get("toe2-1.L") == "toe_fk.L", "rigify toe mapping broken")
-
-
 def test_rigify_preset() -> None:
     """The Rigify preset has to drive the controls, not the deform bones.
 
@@ -527,100 +478,6 @@ def test_rigify_preset_does_not_drive_deform_bones() -> None:
     check(not mapping, "the Rigify preset must not map onto mechanism bones")
 
 
-def test_mixamo_preset() -> None:
-    """Mixamo's one-bone limbs stand for MakeHuman's two-bone segments."""
-    target = list(rigs.MIXAMO_CORE_BONES)
-    mapping = rigs.resolve("mixamo", rigs.MAKEHUMAN_BONES, target, "")
-
-    check(len(rigs.MIXAMO_CORE_BONES) == 52, "expected 52 core Mixamo bones")
-    check(set(mapping.values()) == set(target), "mixamo mapping misses core bones")
-
-    check(mapping.get("upperarm01.L") == "mixamorig:LeftArm", "mixamo arm mapping broken")
-    check(mapping.get("upperarm02.L") == "mixamorig:LeftArm", "mixamo arm mapping broken")
-    check(mapping.get("lowerarm01.L") == "mixamorig:LeftForeArm", "mixamo forearm mapping broken")
-    check(mapping.get("lowerarm02.R") == "mixamorig:RightForeArm", "mixamo forearm mapping broken")
-    check(mapping.get("upperleg01.L") == "mixamorig:LeftUpLeg", "mixamo thigh mapping broken")
-    check(mapping.get("upperleg02.L") == "mixamorig:LeftUpLeg", "mixamo thigh mapping broken")
-    check(mapping.get("lowerleg01.L") == "mixamorig:LeftLeg", "mixamo shin mapping broken")
-    check(mapping.get("lowerleg02.R") == "mixamorig:RightLeg", "mixamo shin mapping broken")
-    check(mapping.get("wrist.L") == "mixamorig:LeftHand", "mixamo hand mapping broken")
-    check(mapping.get("foot.L") == "mixamorig:LeftFoot", "mixamo foot mapping broken")
-    check(mapping.get("toe2-1.L") == "mixamorig:LeftToeBase", "mixamo toe mapping broken")
-
-    for side, mixamo_side in (("L", "Left"), ("R", "Right")):
-        for finger, mixamo_finger in (
-            (1, "Thumb"),
-            (2, "Index"),
-            (3, "Middle"),
-            (4, "Ring"),
-            (5, "Pinky"),
-        ):
-            for segment in (1, 2, 3):
-                source = f"finger{finger}-{segment}.{side}"
-                target_name = f"mixamorig:{mixamo_side}Hand{mixamo_finger}{segment}"
-                check(
-                    mapping.get(source) == target_name,
-                    f"mixamo finger mapping broken for {source}",
-                )
-
-
-def test_mixamo_unity_extras() -> None:
-    """MPFB2's Unity extension bones have no MakeHuman counterpart."""
-    extras = [
-        "mixamorig:Root",
-        "mixamorig:LeftBreast",
-        "mixamorig:RightBreast",
-        "mixamorig:Jaw",
-        "mixamorig:LeftEye",
-        "mixamorig:RightEye",
-        "mixamorig:LeftButtock",
-        "mixamorig:RightButtock",
-    ]
-    target = list(rigs.MIXAMO_CORE_BONES) + extras
-    mapping = rigs.resolve("mixamo", rigs.MAKEHUMAN_BONES, target, "")
-
-    check(set(mapping.values()) == set(rigs.MIXAMO_CORE_BONES), "Unity extras must stay unmapped")
-    check("mixamorig:Root" not in mapping.values(), "Unity root must stay unmapped")
-
-
-def test_mixamo_auto_detection() -> None:
-    """The Mixamo namespace selects the Mixamo mapping in auto mode."""
-    target = list(rigs.MIXAMO_CORE_BONES)
-    check(rigs.detect_preset(target) == "mixamo", "mixamorig: bones were not detected")
-    check(rigs.detect_preset(["Head", "Hips"]) is None, "non-Mixamo rig was detected as Mixamo")
-    check(
-        rigs.effective_preset("auto", target) == "mixamo",
-        "auto mode did not select the Mixamo preset",
-    )
-    check(
-        rigs.resolve("auto", rigs.MAKEHUMAN_BONES, target, "")
-        == rigs.resolve("mixamo", rigs.MAKEHUMAN_BONES, target, ""),
-        "auto mode did not use the Mixamo mapping",
-    )
-    check(
-        any(item[0] == "mixamo" for item in rigs.PRESET_ITEMS),
-        "the Mixamo preset is missing from the UI",
-    )
-
-
-def test_mixamo_source_rig_data() -> None:
-    """Mixamo adds chord prediction on top of the shared source data."""
-    shared = rigs.source_rig_data()["positions"]
-    mixamo = rigs.mixamo_source_rig_data()
-
-    check("toe2-1.L" in shared, "the shared source data must carry the toe positions")
-    check("toe2-1.R" in shared, "the shared source data must carry the toe positions")
-    check(
-        mixamo["positions"]["toe2-1.L"] == shared["toe2-1.L"],
-        "Mixamo must use the shared toe positions",
-    )
-    check(
-        mixamo["positions"]["toe2-1.R"] == shared["toe2-1.R"],
-        "Mixamo must use the shared toe positions",
-    )
-    check(mixamo.get("predicted_chord") is True, "Mixamo must predict the chord")
-
-
 def test_source_rig_data() -> None:
     """The reference MakeHuman rig has to be complete enough to place bones.
 
@@ -651,14 +508,28 @@ def test_source_rig_data() -> None:
     check("pelvis.L" not in orientations, "the pelvis must keep the rest orientation of the target rig")
 
 
-def test_auto_preset() -> None:
-    target = ["UpperArm_L", "lowerarm.L", "Hand.L", "Head", "thigh.L"]
-    mapping = rigs.resolve("auto", rigs.MAKEHUMAN_BONES, target, "")
-    check(mapping.get("upperarm01.L") == "UpperArm_L", "auto arm mapping broken")
-    check(mapping.get("lowerarm01.L") == "lowerarm.L", "auto forearm mapping broken")
-    check(mapping.get("wrist.L") == "Hand.L", "auto wrist mapping broken")
-    check(mapping.get("head") == "Head", "auto head mapping broken")
-    check(mapping.get("upperleg01.L") == "thigh.L", "auto thigh mapping broken")
+def test_preset_surface() -> None:
+    """Only Rigify and the custom map are offered, and Rigify is the default."""
+    values = [item[0] for item in rigs.PRESET_ITEMS]
+    check(values == ["rigify", "custom"], f"unexpected rig presets: {values}")
+
+    unknown = rigs.resolve("does-not-exist", rigs.MAKEHUMAN_BONES, ["Head"], "")
+    check(unknown == {}, "an unknown preset must resolve to nothing")
+
+
+def test_suggest_bone_map() -> None:
+    """The template favours the preset, then falls back to name matching."""
+    target = ["upper_arm_fk.L", "forearm_fk.L", "head"]
+    template = rigs.suggest_bone_map(target, "rigify")
+    check(template.get("upperarm01.L") == "upper_arm_fk.L", "rigify suggestion broken")
+    check(template.get("head") == "head", "the template must keep the preset suggestion")
+
+    custom = rigs.suggest_bone_map(["UpperArm_L", "Head"], "custom")
+    check(custom.get("upperarm01.L") == "UpperArm_L", "name suggestion broken")
+    check(custom.get("head") == "Head", "name suggestion broken")
+
+    # Every source bone stays visible in the template.
+    check(set(template) == set(rigs.MAKEHUMAN_BONES), "the template must list every source bone")
 
 
 def test_custom_preset() -> None:

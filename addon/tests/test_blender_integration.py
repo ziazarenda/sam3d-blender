@@ -89,6 +89,26 @@ def _world_error(got: Matrix, expected: Matrix) -> float:
     )
 
 
+def _makehuman_mapping(names) -> dict:
+    """The identity map that drives a rig carrying the reference bone names.
+
+    The MakeHuman reference rig is not a preset of its own any more, but it
+    is still the rig the retargeter's deltas describe; the tests build it to
+    check the Rigify preset against it.
+    """
+    return {name: name for name in names}
+
+
+def _makehuman_source_rig() -> dict:
+    """The reference source rig with the segment chord prediction switched on.
+
+    A MakeHuman target keeps every bone of an anatomical segment, so its
+    bones are aimed at the chord of that segment - the same direction the
+    single control of a Rigify rig follows.
+    """
+    return dict(rigs.source_rig_data(), predicted_chord=True)
+
+
 def test_pose_application(pose_path: str) -> None:
     with open(pose_path, "r", encoding="utf-8") as handle:
         data = json.load(handle)
@@ -102,7 +122,7 @@ def test_pose_application(pose_path: str) -> None:
 
     armature = build_armature(parents, names)
 
-    mapping = rigs.resolve("makehuman", names, [b.name for b in armature.pose.bones], "")
+    mapping = _makehuman_mapping(names)
     check(len(mapping) == len(names), "every pose bone must map onto the rig")
 
     applied = pose_applier.apply_pose(armature, person, mapping)
@@ -146,7 +166,7 @@ def test_pose_application_with_rest_orientations(pose_path: str) -> None:
     names = [name for name in world_raw if name in rigs.MAKEHUMAN_BONES]
     armature = build_armature(parents, names, roll_step=0.25)
 
-    mapping = rigs.resolve("makehuman", names, [b.name for b in armature.pose.bones], "")
+    mapping = _makehuman_mapping(names)
     pose_applier.apply_pose(armature, person, mapping)
     bpy.context.view_layer.update()
 
@@ -195,7 +215,7 @@ def test_pose_application_with_source_rig(pose_path: str) -> None:
             tuple(bone.tail_local),
         )
 
-    mapping = rigs.resolve("makehuman", names, [b.name for b in armature.pose.bones], "")
+    mapping = _makehuman_mapping(names)
     source_rig = {"orientations": orientations, "positions": positions}
 
     pose_applier.apply_pose(armature, person, mapping, source_rig=source_rig)
@@ -248,7 +268,7 @@ def test_distal_directions(pose_path: str) -> None:
     cannot describe the foot, whose chord runs over four joints, and it is
     applied to a MakeHuman rest chord that is not the neutral direction of
     its joint either.  The exact joint coordinates therefore have to drive
-    those bones, and all three rigs have to agree on the result.
+    those bones, and both rigs have to agree on the result.
     """
     with open(pose_path, "r", encoding="utf-8") as handle:
         data = json.load(handle)
@@ -276,30 +296,21 @@ def test_distal_directions(pose_path: str) -> None:
     positions = _reference_positions()
     reference = _makehuman_rig(pose, positions)
     rigify = _rigify_rig(positions)
-    mixamo = _mixamo_rig(positions)
 
     try:
         reference_names = [bone.name for bone in reference.pose.bones]
         rigify_names = [bone.name for bone in rigify.pose.bones]
-        mixamo_names = [bone.name for bone in mixamo.pose.bones]
 
-        reference_mapping = rigs.resolve(
-            "makehuman", rigs.MAKEHUMAN_BONES, reference_names, ""
-        )
+        reference_mapping = _makehuman_mapping(reference_names)
         rigify_mapping = rigs.resolve("rigify", rigs.MAKEHUMAN_BONES, rigify_names, "")
-        mixamo_mapping = rigs.resolve("mixamo", rigs.MAKEHUMAN_BONES, mixamo_names, "")
 
         pose_applier.apply_pose(
             reference, pose, reference_mapping,
-            source_rig=rigs.makehuman_source_rig_data(),
+            source_rig=_makehuman_source_rig(),
         )
         pose_applier.apply_pose(
             rigify, pose, rigify_mapping,
             source_rig=rigs.source_rig_data(),
-        )
-        pose_applier.apply_pose(
-            mixamo, pose, mixamo_mapping,
-            source_rig=rigs.mixamo_source_rig_data(),
         )
         bpy.context.view_layer.update()
 
@@ -310,9 +321,6 @@ def test_distal_directions(pose_path: str) -> None:
             (rigify, "foot_fk.L", "foot.L"),
             (rigify, "toe_fk.L", "toe2-1.L"),
             (rigify, "hand_fk.L", "wrist.L"),
-            (mixamo, "mixamorig:LeftFoot", "foot.L"),
-            (mixamo, "mixamorig:LeftToeBase", "toe2-1.L"),
-            (mixamo, "mixamorig:LeftHand", "wrist.L"),
         )
         worst = 0.0
         for armature, target, source in checks:
@@ -329,7 +337,8 @@ def test_distal_directions(pose_path: str) -> None:
                 f"{source} direction",
             )
 
-        # The three rigs have to land on the same distal directions.
+        # The reference rig and Rigify have to land on the same distal
+        # directions.
         for label, sources in (
             ("foot", ("foot.L",)),
             ("toe", ("toe2-1.L",)),
@@ -339,9 +348,6 @@ def test_distal_directions(pose_path: str) -> None:
             for target_name, armature, targets in (
                 ("rigify", rigify, ("foot_fk.L",) if label == "foot"
                  else ("toe_fk.L",) if label == "toe" else ("hand_fk.L",)),
-                ("mixamo", mixamo, ("mixamorig:LeftFoot",) if label == "foot"
-                 else ("mixamorig:LeftToeBase",) if label == "toe"
-                 else ("mixamorig:LeftHand",)),
             ):
                 target_vector = _chain_vector(armature, targets)
                 error = _angle_degrees(reference_vector, target_vector)
@@ -354,7 +360,7 @@ def test_distal_directions(pose_path: str) -> None:
 
         print(f"distal directions: maximum error {worst:.4f} degrees")
     finally:
-        for armature in (reference, rigify, mixamo):
+        for armature in (reference, rigify):
             bpy.data.objects.remove(armature, do_unlink=True)
 
 
@@ -412,44 +418,33 @@ def test_finger_directions(pose_path: str) -> None:
     positions = _reference_positions()
     reference = _makehuman_rig(pose, positions)
     rigify = _rigify_rig(positions)
-    mixamo = _mixamo_rig(positions)
 
     try:
-        reference_mapping = rigs.resolve(
-            "makehuman", rigs.MAKEHUMAN_BONES,
-            [bone.name for bone in reference.pose.bones], "",
+        reference_mapping = _makehuman_mapping(
+            [bone.name for bone in reference.pose.bones]
         )
         rigify_mapping = rigs.resolve(
             "rigify", rigs.MAKEHUMAN_BONES,
             [bone.name for bone in rigify.pose.bones], "",
         )
-        mixamo_mapping = rigs.resolve(
-            "mixamo", rigs.MAKEHUMAN_BONES,
-            [bone.name for bone in mixamo.pose.bones], "",
-        )
 
         pose_applier.apply_pose(
             reference, pose, reference_mapping,
-            source_rig=rigs.makehuman_source_rig_data(),
+            source_rig=_makehuman_source_rig(),
         )
         pose_applier.apply_pose(
             rigify, pose, rigify_mapping,
             source_rig=rigs.source_rig_data(),
         )
-        pose_applier.apply_pose(
-            mixamo, pose, mixamo_mapping,
-            source_rig=rigs.mixamo_source_rig_data(),
-        )
         bpy.context.view_layer.update()
 
         worst = 0.0
-        for source, source_chain, rigify_chain, mixamo_chain in _finger_segments():
+        for source, source_chain, rigify_chain in _finger_segments():
             check(source in expected, f"the exact direction of {source} is missing")
             direction = Vector(expected.get(source, (0.0, 1.0, 0.0)))
             for label, armature, names in (
                 ("reference", reference, source_chain),
                 ("rigify", rigify, rigify_chain),
-                ("mixamo", mixamo, mixamo_chain),
             ):
                 error = _angle_degrees(_chain_vector(armature, names), direction)
                 worst = max(worst, error)
@@ -459,12 +454,11 @@ def test_finger_directions(pose_path: str) -> None:
                     f"the exact {source} direction",
                 )
 
-        # All three rigs have to agree on every finger.
-        for source, source_chain, rigify_chain, mixamo_chain in _finger_segments():
+        # Both rigs have to agree on every finger.
+        for source, source_chain, rigify_chain in _finger_segments():
             reference_vector = _chain_vector(reference, source_chain)
             for label, armature, names in (
                 ("rigify", rigify, rigify_chain),
-                ("mixamo", mixamo, mixamo_chain),
             ):
                 error = _angle_degrees(
                     reference_vector, _chain_vector(armature, names)
@@ -478,7 +472,7 @@ def test_finger_directions(pose_path: str) -> None:
 
         print(f"finger directions: maximum error {worst:.4f} degrees")
     finally:
-        for armature in (reference, rigify, mixamo):
+        for armature in (reference, rigify):
             bpy.data.objects.remove(armature, do_unlink=True)
 
 
@@ -500,9 +494,9 @@ def _pose_snapshot(armature, names) -> dict:
 def _flatten_threshold(source: str) -> float:
     """The planting threshold of the source bone a target is driven by.
 
-    The threshold belongs to the source limb, not the target name: the
-    Mixamo foot controls are called ``mixamorig:LeftFoot``, so a target name
-    cannot be used to tell a foot from a hand.
+    The threshold belongs to the source limb, not the target name: a target
+    name cannot be used to tell a foot from a hand, because the target rig
+    names its controls however it likes.
     """
     return (
         rigs.FOOT_FLOOR_THRESHOLD
@@ -642,7 +636,7 @@ def test_flatten_to_floor(pose_path: str) -> None:
     finally:
         bpy.data.objects.remove(rig, do_unlink=True)
 
-    # -- the same pass on the three rigs with a real pose -----------------
+    # -- the same pass on the reference rig and Rigify with a real pose ---
     with open(pose_path, "r", encoding="utf-8") as handle:
         data = json.load(handle)
 
@@ -652,32 +646,31 @@ def test_flatten_to_floor(pose_path: str) -> None:
 
     reference = _makehuman_rig(pose, positions)
     rigify = _rigify_rig(positions)
-    mixamo = _mixamo_rig(positions)
 
     try:
         rigs_to_check = (
             (
-                "makehuman", reference,
-                rigs.makehuman_source_rig_data(),
+                "reference", reference, "makehuman",
+                _makehuman_source_rig(),
                 ("foot.L", "foot.R", "wrist.L", "wrist.R"),
             ),
             (
-                "rigify", rigify,
+                "rigify", rigify, "rigify",
                 rigs.source_rig_data(),
-                ("foot.L", "foot.R", "wrist.L", "wrist.R"),
-            ),
-            (
-                "mixamo", mixamo,
-                rigs.mixamo_source_rig_data(),
                 ("foot.L", "foot.R", "wrist.L", "wrist.R"),
             ),
         )
         flattened_feet = []
-        for preset, armature, source_rig, sources in rigs_to_check:
+        for label, armature, preset, source_rig, sources in rigs_to_check:
             names_here = [bone.name for bone in armature.pose.bones]
-            mapping = rigs.resolve(
-                preset, rigs.MAKEHUMAN_BONES, names_here, ""
-            )
+            if preset == "makehuman":
+                mapping = _makehuman_mapping(
+                    [name for name in names_here if name in rigs.MAKEHUMAN_BONES]
+                )
+            else:
+                mapping = rigs.resolve(
+                    preset, rigs.MAKEHUMAN_BONES, names_here, ""
+                )
             targets = {}
             for source in sources:
                 value = mapping.get(source)
@@ -690,7 +683,7 @@ def test_flatten_to_floor(pose_path: str) -> None:
 
             check(
                 all(targets[source] for source in sources),
-                f"the {preset} rig does not map every hand and foot",
+                f"the {label} rig does not map every hand and foot",
             )
             if not all(targets[source] for source in sources):
                 continue
@@ -718,12 +711,12 @@ def test_flatten_to_floor(pose_path: str) -> None:
                     if planted:
                         check(
                             abs(flattened[target][0].z) < 1.0e-6,
-                            f"the {preset} {source} target {target} was not "
+                            f"the {label} {source} target {target} was not "
                             f"leveled: {flattened[target][0]}",
                         )
                         check(
                             flattened[target][2].z >= ground - 1.0e-6,
-                            f"the {preset} {source} target {target} "
+                            f"the {label} {source} target {target} "
                             f"penetrates the floor",
                         )
                     else:
@@ -731,34 +724,34 @@ def test_flatten_to_floor(pose_path: str) -> None:
                             _angle_degrees(
                                 default[target][0], flattened[target][0]
                             ) < 1.0e-6,
-                            f"the airborne {preset} target {target} was "
+                            f"the airborne {label} target {target} was "
                             "disturbed",
                         )
 
             # The grounded foot of the fixture has to point the same way on
-            # every rig once it is flattened.
+            # both rigs once it is flattened.
             foot_source = "foot.L"
             foot_target = targets[foot_source][0]
             if _grounded(
                 foot_target, default, ground, _flatten_threshold(foot_source)
             ):
-                flattened_feet.append((preset, flattened[foot_target][0].copy()))
+                flattened_feet.append((label, flattened[foot_target][0].copy()))
 
         check(
             len(flattened_feet) >= 2,
             "the fixture does not flatten a foot on the rigs",
         )
         if len(flattened_feet) >= 2:
-            first_preset, first_direction = flattened_feet[0]
-            for preset, direction in flattened_feet[1:]:
+            first_label, first_direction = flattened_feet[0]
+            for label, direction in flattened_feet[1:]:
                 error = _angle_degrees(first_direction, direction)
                 check(
                     error < CROSS_RIG_TOLERANCE,
-                    f"the flattened foot of {preset} is {error:.3f} degrees "
-                    f"away from {first_preset}",
+                    f"the flattened foot of {label} is {error:.3f} degrees "
+                    f"away from {first_label}",
                 )
     finally:
-        for armature in (reference, rigify, mixamo):
+        for armature in (reference, rigify):
             bpy.data.objects.remove(armature, do_unlink=True)
 
     print(
@@ -770,86 +763,74 @@ def test_flatten_to_floor(pose_path: str) -> None:
 # -- the cross rig equivalence ---------------------------------------------
 
 # The anatomical segments the cross rig test compares.  Every entry names the
-# MakeHuman bones of the segment, the Rigify control that stands for it and
-# the Mixamo bone that stands for it.  A rig that splits a segment over
-# several bones lists all of them: the comparison uses the direction of the
-# chain, so every rig may represent a segment the way it likes.
+# MakeHuman bones of the segment and the Rigify control that stands for it.
+# A rig that splits a segment over several bones lists all of them: the
+# comparison uses the direction of the chain, so every rig may represent a
+# segment the way it likes.
 CROSS_RIG_SEGMENTS = (
     (
         "clavicle.L",
         ("clavicle.L", "shoulder01.L"),
         ("shoulder.L",),
-        ("mixamorig:LeftShoulder",),
     ),
     (
         "clavicle.R",
         ("clavicle.R", "shoulder01.R"),
         ("shoulder.R",),
-        ("mixamorig:RightShoulder",),
     ),
     (
         "upperarm.L",
         ("upperarm01.L", "upperarm02.L"),
         ("upper_arm_fk.L",),
-        ("mixamorig:LeftArm",),
     ),
     (
         "upperarm.R",
         ("upperarm01.R", "upperarm02.R"),
         ("upper_arm_fk.R",),
-        ("mixamorig:RightArm",),
     ),
     (
         "lowerarm.L",
         ("lowerarm01.L", "lowerarm02.L"),
         ("forearm_fk.L",),
-        ("mixamorig:LeftForeArm",),
     ),
     (
         "lowerarm.R",
         ("lowerarm01.R", "lowerarm02.R"),
         ("forearm_fk.R",),
-        ("mixamorig:RightForeArm",),
     ),
     (
         "upperleg.L",
         ("upperleg01.L", "upperleg02.L"),
         ("thigh_fk.L",),
-        ("mixamorig:LeftUpLeg",),
     ),
     (
         "upperleg.R",
         ("upperleg01.R", "upperleg02.R"),
         ("thigh_fk.R",),
-        ("mixamorig:RightUpLeg",),
     ),
     (
         "lowerleg.L",
         ("lowerleg01.L", "lowerleg02.L"),
         ("shin_fk.L",),
-        ("mixamorig:LeftLeg",),
     ),
     (
         "lowerleg.R",
         ("lowerleg01.R", "lowerleg02.R"),
         ("shin_fk.R",),
-        ("mixamorig:RightLeg",),
     ),
     (
         "spine lower",
         ("spine05", "spine04", "spine03"),
         ("spine", "spine.001", "spine.002"),
-        ("mixamorig:Spine",),
     ),
     (
         "spine upper",
         ("spine02", "spine01"),
         ("spine.003", "spine.004"),
-        ("mixamorig:Spine1", "mixamorig:Spine2"),
     ),
 )
 
-# The tolerance of the comparison.  The three rigs are different subdivisions
+# The tolerance of the comparison.  The two rigs are different subdivisions
 # of the same skeleton, so their bones cannot be identical - the angle
 # between the bones of one segment is a property of the rig, not of the
 # pose.  The direction of the segment itself has to agree, though.
@@ -859,8 +840,8 @@ CROSS_RIG_TOLERANCE = 2.0
 # joint where the MakeHuman rig has two bones, so every bone of such a
 # segment has to point along the segment - otherwise the joint bends in the
 # middle of it, the mesh tears there and the bone no longer follows the
-# single control of the other rigs.  The spine is not one of them: every
-# spine bone is a joint of its own.
+# single control of Rigify.  The spine is not one of them: every spine bone
+# is a joint of its own.
 CROSS_RIG_ALIGNED = {
     "clavicle.L", "clavicle.R",
     "upperarm.L", "upperarm.R",
@@ -870,23 +851,14 @@ CROSS_RIG_ALIGNED = {
 }
 
 
-# The fingers of the three rigs.  Every finger is a chain of three bones.
-# The Rigify preset names its controls after the finger, the Mixamo preset
-# after the hand and the finger.
+# The fingers of the reference rig and of Rigify.  Every finger is a chain of
+# three bones.  The Rigify preset names its controls after the finger.
 _RIGIFY_FINGER_BONES = {
     1: ("thumb.01", "thumb.02", "thumb.03"),
     2: ("f_index.01", "f_index.02", "f_index.03"),
     3: ("f_middle.01", "f_middle.02", "f_middle.03"),
     4: ("f_ring.01", "f_ring.02", "f_ring.03"),
     5: ("f_pinky.01", "f_pinky.02", "f_pinky.03"),
-}
-
-_MIXAMO_FINGER_BONES = {
-    1: "Thumb",
-    2: "Index",
-    3: "Middle",
-    4: "Ring",
-    5: "Pinky",
 }
 
 
@@ -901,15 +873,10 @@ def _finger_segments() -> tuple:
     entries = []
     for finger in (1, 2, 3, 4, 5):
         for side in ("L", "R"):
-            mixamo_side = "Left" if side == "L" else "Right"
             for segment in (1, 2, 3):
                 source = f"finger{finger}-{segment}.{side}"
                 rigify = f"{_RIGIFY_FINGER_BONES[finger][segment - 1]}.{side}"
-                mixamo = (
-                    f"mixamorig:{mixamo_side}Hand"
-                    f"{_MIXAMO_FINGER_BONES[finger]}{segment}"
-                )
-                entries.append((source, (source,), (rigify,), (mixamo,)))
+                entries.append((source, (source,), (rigify,)))
     return tuple(entries)
 
 
@@ -1115,75 +1082,6 @@ def _rigify_rig(positions: dict):
     return build_rig("SAM3DRigify", bones, parents, roll=0.6)
 
 
-def _mixamo_rig(positions: dict, offset_z: float = 0.0):
-    """A rig that stands in for a Mixamo rig.
-
-    `offset_z` moves the whole rig up or down, which is how a rig that
-    stands around its hips instead of on the origin of the file is made.
-    """
-    if offset_z:
-        positions = {
-            name: (
-                (head[0], head[1], head[2] + offset_z),
-                (tail[0], tail[1], tail[2] + offset_z),
-            )
-            for name, (head, tail) in positions.items()
-        }
-
-    bones = {
-        "mixamorig:Hips": positions["root"],
-        "mixamorig:Spine": _chord(positions, ("spine05", "spine03")),
-        "mixamorig:Spine1": positions["spine02"],
-        "mixamorig:Spine2": positions["spine01"],
-        "mixamorig:Neck": _chord(positions, ("neck01", "neck02")),
-        "mixamorig:Head": _chord(positions, ("neck03", "head")),
-    }
-    parents = {
-        "mixamorig:Hips": "",
-        "mixamorig:Spine": "mixamorig:Hips",
-        "mixamorig:Spine1": "mixamorig:Spine",
-        "mixamorig:Spine2": "mixamorig:Spine1",
-        "mixamorig:Neck": "mixamorig:Spine2",
-        "mixamorig:Head": "mixamorig:Neck",
-    }
-
-    segments = (
-        ("Shoulder", ("clavicle", "shoulder01"), "mixamorig:Hips"),
-        ("Arm", ("upperarm01", "upperarm02"), "Shoulder"),
-        ("ForeArm", ("lowerarm01", "lowerarm02"), "Arm"),
-        ("Hand", ("wrist", "wrist"), "ForeArm"),
-        ("UpLeg", ("upperleg01", "upperleg02"), "mixamorig:Hips"),
-        ("Leg", ("lowerleg01", "lowerleg02"), "UpLeg"),
-        ("Foot", ("foot", "foot"), "Leg"),
-        ("ToeBase", ("toe2-1", "toe2-1"), "Foot"),
-    )
-    for side, mixamo_side in (("L", "Left"), ("R", "Right")):
-        for control, (first, last), parent in segments:
-            name = f"mixamorig:{mixamo_side}{control}"
-            bones[name] = _chord(
-                positions, (f"{first}.{side}", f"{last}.{side}")
-            )
-            parents[name] = (
-                parent
-                if parent.startswith("mixamorig:")
-                else f"mixamorig:{mixamo_side}{parent}"
-            )
-
-        # The fingers hang off the hand bone.
-        parent = f"mixamorig:{mixamo_side}Hand"
-        for finger in (1, 2, 3, 4, 5):
-            for segment in (1, 2, 3):
-                name = (
-                    f"mixamorig:{mixamo_side}Hand"
-                    f"{_MIXAMO_FINGER_BONES[finger]}{segment}"
-                )
-                bones[name] = positions[f"finger{finger}-{segment}.{side}"]
-                parents[name] = parent
-                parent = name
-
-    return build_rig("SAM3DMixamo", bones, parents, roll=-0.45)
-
-
 def _chain_vector(armature, names) -> Vector:
     """The summed vector of the bones of a chain, in world space."""
     total = Vector((0.0, 0.0, 0.0))
@@ -1200,14 +1098,13 @@ def _angle_degrees(first: Vector, second: Vector) -> float:
 
 
 def test_cross_rig_equivalence(pose_path: str) -> None:
-    """The three presets must put the body in the same world space pose.
+    """The reference rig and Rigify must put the body in the same pose.
 
-    A Rigify rig, a Mixamo rig and a MakeHuman rig subdivide the body
-    differently: Rigify drives a whole limb segment with one control, while
-    MakeHuman splits that segment over two bones.  The comparison therefore
-    uses the *chain* of the bones of a segment: the direction a segment
-    points at has to be the same in every rig, or the same photograph would
-    produce three different poses.
+    A Rigify rig drives a whole limb segment with one control, while the
+    MakeHuman reference rig splits that segment over two bones.  The
+    comparison therefore uses the *chain* of the bones of a segment: the
+    direction a segment points at has to be the same in both rigs, or the
+    same photograph would produce two different poses.
     """
     with open(pose_path, "r", encoding="utf-8") as handle:
         data = json.load(handle)
@@ -1218,26 +1115,17 @@ def test_cross_rig_equivalence(pose_path: str) -> None:
 
     reference = _makehuman_rig(pose, positions)
     rigify = _rigify_rig(positions)
-    mixamo = _mixamo_rig(positions)
 
     try:
         reference_names = [bone.name for bone in reference.pose.bones]
         rigify_names = [bone.name for bone in rigify.pose.bones]
-        mixamo_names = [bone.name for bone in mixamo.pose.bones]
 
-        reference_mapping = rigs.resolve(
-            "makehuman", rigs.MAKEHUMAN_BONES, reference_names, ""
-        )
+        reference_mapping = _makehuman_mapping(reference_names)
         rigify_mapping = rigs.resolve("rigify", rigs.MAKEHUMAN_BONES, rigify_names, "")
-        mixamo_mapping = rigs.resolve("mixamo", rigs.MAKEHUMAN_BONES, mixamo_names, "")
 
         check(
             len(rigify_mapping) >= 30,
             f"the Rigify preset only mapped {len(rigify_mapping)} bones",
-        )
-        check(
-            len(mixamo_mapping) >= 30,
-            f"the Mixamo preset only mapped {len(mixamo_mapping)} bones",
         )
 
         # The fingers have to be mapped on every rig, or the comparison
@@ -1248,15 +1136,11 @@ def test_cross_rig_equivalence(pose_path: str) -> None:
                     source = f"finger{finger}-{segment}.{side}"
                     check(
                         source in reference_mapping,
-                        f"the MakeHuman preset did not map {source}",
+                        f"the reference rig did not map {source}",
                     )
                     check(
                         source in rigify_mapping,
                         f"the Rigify preset did not map {source}",
-                    )
-                    check(
-                        source in mixamo_mapping,
-                        f"the Mixamo preset did not map {source}",
                     )
 
         pose_applier.apply_pose(
@@ -1264,7 +1148,7 @@ def test_cross_rig_equivalence(pose_path: str) -> None:
             pose,
             reference_mapping,
             apply_root_height=True,
-            source_rig=rigs.makehuman_source_rig_data(),
+            source_rig=_makehuman_source_rig(),
         )
         pose_applier.apply_pose(
             rigify,
@@ -1273,18 +1157,11 @@ def test_cross_rig_equivalence(pose_path: str) -> None:
             apply_root_height=True,
             source_rig=rigs.source_rig_data(),
         )
-        pose_applier.apply_pose(
-            mixamo,
-            pose,
-            mixamo_mapping,
-            apply_root_height=True,
-            source_rig=rigs.mixamo_source_rig_data(),
-        )
         bpy.context.view_layer.update()
 
         worst = 0.0
         segments = CROSS_RIG_SEGMENTS + _finger_segments()
-        for label, sources, rigify_targets, mixamo_targets in segments:
+        for label, sources, rigify_targets in segments:
             reference_vector = _chain_vector(reference, sources)
             check(
                 reference_vector.length > 1.0e-6,
@@ -1293,11 +1170,8 @@ def test_cross_rig_equivalence(pose_path: str) -> None:
             if reference_vector.length <= 1.0e-6:
                 continue
 
-            for target, armature in (
-                ("rigify", rigify),
-                ("mixamo", mixamo),
-            ):
-                names = rigify_targets if target == "rigify" else mixamo_targets
+            for target, armature in (("rigify", rigify),):
+                names = rigify_targets
                 target_vector = _chain_vector(armature, names)
                 check(
                     target_vector.length > 1.0e-6,
@@ -1317,7 +1191,7 @@ def test_cross_rig_equivalence(pose_path: str) -> None:
                 # itself.  A rig that splits a segment over two bones would
                 # otherwise bend the joint in the middle of it and the mesh
                 # would tear there - and the bone would no longer follow the
-                # single control of the other rigs.
+                # single control of Rigify.
                 if label not in CROSS_RIG_ALIGNED:
                     continue
                 for source in sources:
@@ -1336,11 +1210,10 @@ def test_cross_rig_equivalence(pose_path: str) -> None:
                         f"away from the {target} chain",
                     )
 
-        # The pelvis has to end up at the same height in every rig.
+        # The pelvis has to end up at the same height in both rigs.
         heights = {
-            "makehuman": reference.pose.bones["root"].head.z,
+            "reference": reference.pose.bones["root"].head.z,
             "rigify": rigify.pose.bones["torso"].head.z,
-            "mixamo": mixamo.pose.bones["mixamorig:Hips"].head.z,
         }
         expected = (pose.get("bone_translations") or {}).get("root")
         if expected is not None:
@@ -1362,7 +1235,7 @@ def test_cross_rig_equivalence(pose_path: str) -> None:
             f"pelvis spread {spread * 1000:.1f} mm"
         )
     finally:
-        for armature in (reference, rigify, mixamo):
+        for armature in (reference, rigify):
             bpy.data.objects.remove(armature, do_unlink=True)
 
 
@@ -1402,8 +1275,8 @@ def test_offscreen_mask(pose_path: str) -> None:
     against its parent instead of following a prediction nobody can see.
     The add-on has to reproduce that on every rig.
 
-    A rig that splits a segment over several bones - MakeHuman splits the
-    shin over two bones while Rigify and Mixamo drive it with one control -
+    A rig that splits a segment over several bones - the reference rig
+    splits the shin over two bones while Rigify drives it with one control -
     has to fall back to the bones of the segment that *were* seen.  When the
     whole segment is masked, every rig keeps the rest angle.
     """
@@ -1439,18 +1312,13 @@ def test_offscreen_mask(pose_path: str) -> None:
     positions = _reference_positions()
     reference = _makehuman_rig(pose, positions)
     rigify = _rigify_rig(positions)
-    mixamo = _mixamo_rig(positions)
 
     try:
         reference_names = [bone.name for bone in reference.pose.bones]
         rigify_names = [bone.name for bone in rigify.pose.bones]
-        mixamo_names = [bone.name for bone in mixamo.pose.bones]
 
-        reference_mapping = rigs.resolve(
-            "makehuman", rigs.MAKEHUMAN_BONES, reference_names, ""
-        )
+        reference_mapping = _makehuman_mapping(reference_names)
         rigify_mapping = rigs.resolve("rigify", rigs.MAKEHUMAN_BONES, rigify_names, "")
-        mixamo_mapping = rigs.resolve("mixamo", rigs.MAKEHUMAN_BONES, mixamo_names, "")
 
         masked_sources = ("lowerleg01.L", "lowerleg01.R",
                           "lowerleg02.L", "lowerleg02.R")
@@ -1461,16 +1329,14 @@ def test_offscreen_mask(pose_path: str) -> None:
         for label, armature, mapping in (
             ("makehuman", reference, reference_mapping),
             ("rigify", rigify, rigify_mapping),
-            ("mixamo", mixamo, mixamo_mapping),
         ):
             for source in masked_sources:
                 for target in _targets_of(mapping, (source,)):
                     rest_angles[(label, target)] = _relative_angle(armature, target)
 
         for armature, mapping, source_rig in (
-            (reference, reference_mapping, rigs.makehuman_source_rig_data()),
+            (reference, reference_mapping, _makehuman_source_rig()),
             (rigify, rigify_mapping, rigs.source_rig_data()),
-            (mixamo, mixamo_mapping, rigs.mixamo_source_rig_data()),
         ):
             pose_applier.apply_pose(
                 armature, pose, mapping, False, source_rig=source_rig
@@ -1483,7 +1349,7 @@ def test_offscreen_mask(pose_path: str) -> None:
             if rest is None:
                 continue
             posed = _relative_angle(
-                {"makehuman": reference, "rigify": rigify, "mixamo": mixamo}[label],
+                {"makehuman": reference, "rigify": rigify}[label],
                 target,
             )
             check(
@@ -1494,7 +1360,7 @@ def test_offscreen_mask(pose_path: str) -> None:
 
             # A segment whose bones are all masked is not driven at all.
             pose_bone = {
-                "makehuman": reference, "rigify": rigify, "mixamo": mixamo
+                "makehuman": reference, "rigify": rigify
             }[label].pose.bones.get(target)
             check(
                 pose_bone is not None and _is_identity(pose_bone),
@@ -1502,7 +1368,7 @@ def test_offscreen_mask(pose_path: str) -> None:
             )
 
         # The segment that was seen through its other bone is still driven,
-        # and all three rigs agree on its direction.
+        # and both rigs agree on its direction.
         reference_vector = _chain_vector(reference, (visible_source,))
         check(
             reference_vector.length > 1.0e-6,
@@ -1511,7 +1377,6 @@ def test_offscreen_mask(pose_path: str) -> None:
         worst = 0.0
         for label, armature, mapping, targets in (
             ("rigify", rigify, rigify_mapping, ("forearm_fk.L",)),
-            ("mixamo", mixamo, mixamo_mapping, ("mixamorig:LeftForeArm",)),
         ):
             vector = _chain_vector(armature, targets)
             check(
@@ -1532,7 +1397,6 @@ def test_offscreen_mask(pose_path: str) -> None:
         for label, armature, mapping in (
             ("makehuman", reference, reference_mapping),
             ("rigify", rigify, rigify_mapping),
-            ("mixamo", mixamo, mixamo_mapping),
         ):
             for target in _targets_of(mapping, (visible_source,)):
                 rest = armature.data.bones.get(target)
@@ -1553,7 +1417,7 @@ def test_offscreen_mask(pose_path: str) -> None:
             f"angle, the visible forearm agrees within {worst:.4f} degrees"
         )
     finally:
-        for armature in (reference, rigify, mixamo):
+        for armature in (reference, rigify):
             bpy.data.objects.remove(armature, do_unlink=True)
 
 
@@ -1563,9 +1427,9 @@ def test_root_height(pose_path: str) -> None:
     The height is measured from the bone whose head *is* the pelvis and
     written into the global control of the rig.  Two things have to work on
     every rig: the pelvis has to be found even when the rig does not stand
-    on the origin of the file - MPFB2 builds its Mixamo rig around its
-    hips - and the offset has to be a world space offset even when the
-    armature itself is placed somewhere else in the scene.
+    on the origin of the file - a rig built around its hips has its feet
+    well below the origin - and the offset has to be a world space offset
+    even when the armature itself is placed somewhere else in the scene.
     """
     with open(pose_path, "r", encoding="utf-8") as handle:
         data = json.load(handle)
@@ -1576,28 +1440,30 @@ def test_root_height(pose_path: str) -> None:
 
     reference = _makehuman_rig(pose, positions)
     rigify = _rigify_rig(positions)
-    mixamo = _mixamo_rig(positions)
 
     try:
         # The pelvis of every rig.
         check(
             rigs.root_height_reference(reference.data.bones) == "root",
-            "the MakeHuman rig does not measure the height from its root",
+            "the MakeHuman reference rig does not measure the height from its root",
         )
         check(
             rigs.root_height_reference(rigify.data.bones) == "torso",
             "the Rigify rig does not measure the height from its torso",
         )
-        check(
-            rigs.root_height_reference(mixamo.data.bones) == "mixamorig:Hips",
-            "the Mixamo rig does not measure the height from its hips",
-        )
 
         # A rig that stands around its hips instead of on the origin of the
         # file: the pelvis is still the pelvis.
-        shifted = _mixamo_rig(positions, offset_z=-0.87)
+        shifted_positions = {
+            name: (
+                (head[0], head[1], head[2] - 0.87),
+                (tail[0], tail[1], tail[2] - 0.87),
+            )
+            for name, (head, tail) in positions.items()
+        }
+        shifted = _makehuman_rig(pose, shifted_positions)
         check(
-            rigs.root_height_reference(shifted.data.bones) == "mixamorig:Hips",
+            rigs.root_height_reference(shifted.data.bones) == "root",
             "a rig that stands around its hips has no pelvis to measure from",
         )
         bpy.data.objects.remove(shifted, do_unlink=True)
@@ -1609,27 +1475,27 @@ def test_root_height(pose_path: str) -> None:
             return
         height = float(expected[2])
 
-        mixamo.location = (0.0, 0.0, 0.5)
-        names = [bone.name for bone in mixamo.pose.bones]
-        mapping = rigs.resolve("mixamo", rigs.MAKEHUMAN_BONES, names, "")
+        reference.location = (0.0, 0.0, 0.5)
+        names = [bone.name for bone in reference.pose.bones]
+        mapping = _makehuman_mapping(names)
         pose_applier.apply_pose(
-            mixamo,
+            reference,
             pose,
             mapping,
             True,
-            source_rig=rigs.mixamo_source_rig_data(),
+            source_rig=_makehuman_source_rig(),
         )
         bpy.context.view_layer.update()
 
-        hips = mixamo.pose.bones["mixamorig:Hips"]
-        world_head = mixamo.matrix_world @ hips.head
+        root = reference.pose.bones["root"]
+        world_head = reference.matrix_world @ root.head
         check(
             abs(world_head.z - height) < 0.02,
             f"the pelvis sits at {world_head.z:.4f} m, expected {height:.4f} m",
         )
 
         # The character must not sink into the floor.
-        lowest = pose_applier._lowest_z(mixamo)
+        lowest = pose_applier._lowest_z(reference)
         check(
             lowest is None or lowest >= -0.001,
             f"the character sinks {lowest:.4f} m below the floor",
@@ -1640,17 +1506,17 @@ def test_root_height(pose_path: str) -> None:
             f"the lowest point at {lowest:.4f} m"
         )
     finally:
-        for armature in (reference, rigify, mixamo):
+        for armature in (reference, rigify):
             bpy.data.objects.remove(armature, do_unlink=True)
 
 
-def test_face_is_the_same_for_every_preset(pose_path: str, face_path: str) -> None:
-    """The face must not depend on the bone preset.
+def test_face_is_independent_of_the_rig(pose_path: str, face_path: str) -> None:
+    """The face must not depend on the rig that is driven.
 
-    The blendshapes live on the mesh and not on the armature, so the preset
-    that drives the bones cannot change them.  A rig that rolls its bones
+    The blendshapes live on the mesh and not on the armature, so the rig
+    that carries the bones cannot change them.  A rig that rolls its bones
     differently must not twist the face, and the face must not be lost when
-    the pose is applied to a rig the preset does not know.
+    the pose is applied to a rig driven through a custom map.
     """
     from sam3d_blender import estimation
 
@@ -1683,9 +1549,8 @@ def test_face_is_the_same_for_every_preset(pose_path: str, face_path: str) -> No
     settings.face_mesh = mesh
 
     armatures = {
-        "makehuman": _makehuman_rig(pose, positions),
-        "rigify": _rigify_rig(positions),
-        "mixamo": _mixamo_rig(positions),
+        "reference": (_makehuman_rig(pose, positions), "custom"),
+        "rigify": (_rigify_rig(positions), "rigify"),
     }
 
     try:
@@ -1693,46 +1558,52 @@ def test_face_is_the_same_for_every_preset(pose_path: str, face_path: str) -> No
 
         scores = face_applier.scores_from_result(faces[0])
         results = {}
-        for preset, armature in armatures.items():
+        for label, (armature, preset) in armatures.items():
             settings.armature = armature
+            settings.custom_bone_map_path = ""
             settings.rig_preset = preset
+            if preset == "custom":
+                names = [bone.name for bone in armature.pose.bones]
+                settings.custom_bone_map = json.dumps(_makehuman_mapping(names))
             result = bpy.ops.sam3d.apply_pose()
-            check("FINISHED" in result, f"apply_pose ({preset}) returned {result}")
-            results[preset] = {name: key.value for name, key in keys.items()}
+            check("FINISHED" in result, f"apply_pose ({label}) returned {result}")
+            results[label] = {name: key.value for name, key in keys.items()}
 
         expected = {
             name: max(0.0, min(1.0, float(scores.get(name, 0.0))))
             for name in keys
         }
-        for preset, values in results.items():
+        for label, values in results.items():
             for name, value in values.items():
                 check(
                     abs(value - expected[name]) < 1e-5,
-                    f"{preset}: the shape key {name} is {value}, expected "
+                    f"{label}: the shape key {name} is {value}, expected "
                     f"{expected[name]}",
                 )
 
-        # Every preset has to produce exactly the same face.
-        reference = results["makehuman"]
-        for preset, values in results.items():
+        # Both rigs have to produce exactly the same face.
+        reference = results["reference"]
+        for label, values in results.items():
             check(
                 values == reference,
-                f"{preset}: the face differs from the MakeHuman preset: "
+                f"{label}: the face differs from the reference rig: "
                 f"{values} != {reference}",
             )
 
         print(
             f"face: {len(keys)} shape keys are the same for "
-            f"{len(results)} bone presets"
+            f"{len(results)} rigs"
         )
     finally:
         settings.armature = None
         settings.face_mesh = None
-        settings.rig_preset = "makehuman"
+        settings.custom_bone_map = ""
+        settings.custom_bone_map_path = ""
+        settings.rig_preset = "rigify"
         settings.face = False
         estimation.clear()
         bpy.data.objects.remove(mesh, do_unlink=True)
-        for armature in armatures.values():
+        for armature, _preset in armatures.values():
             bpy.data.objects.remove(armature, do_unlink=True)
 
 
@@ -1861,7 +1732,7 @@ def test_map_templates() -> None:
 
     settings = bpy.context.scene.sam3d_pose
     settings.armature = armature
-    settings.rig_preset = "makehuman"
+    settings.rig_preset = "rigify"
 
     check(
         bpy.ops.sam3d.new_bone_map.poll(),
@@ -2768,7 +2639,7 @@ def main() -> int:
     test_root_height(args[0])
     test_face_application(args[1])
     if registered:
-        test_face_is_the_same_for_every_preset(args[0], args[1])
+        test_face_is_independent_of_the_rig(args[0], args[1])
         test_face_two_step_workflow(args[1])
         test_map_templates()
         test_map_file_picker()
