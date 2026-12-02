@@ -1,7 +1,7 @@
 {
  "_comment": "Real sam3d-cli --infer output (body only), captured for the Blender integration test.",
  "skeleton_type": "default",
- "coordinate_frame": "makehuman_z_up",
+ "coordinate_frame": "default_z_up",
  "bone_rotations": {
   "clavicle.L": [
    0.9789465665817261,

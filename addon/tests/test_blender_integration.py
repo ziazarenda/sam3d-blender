@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Blender integration test for the SAM 3D extension.
 
-Builds a MakeHuman style armature from the pose JSON's own bone hierarchy,
+Builds a source-style armature from the pose JSON's own bone hierarchy,
 applies the pose with the extension's pose applier and checks the resulting
 world rotations against the ones the retargeter produced.  It also applies the
 52 ARKit blendshapes to a mesh with shape keys.
@@ -89,22 +89,22 @@ def _world_error(got: Matrix, expected: Matrix) -> float:
     )
 
 
-def _makehuman_mapping(names) -> dict:
+def _identity_mapping(names) -> dict:
     """The identity map that drives a rig carrying the reference bone names.
 
-    The MakeHuman reference rig is not a preset of its own any more, but it
+    The reference source rig is not a preset of its own any more, but it
     is still the rig the retargeter's deltas describe; the tests build it to
     check the Rigify preset against it.
     """
     return {name: name for name in names}
 
 
-def _makehuman_source_rig() -> dict:
+def _default_source_rig() -> dict:
     """The reference source rig with the segment chord prediction switched on.
 
-    A MakeHuman target keeps every bone of an anatomical segment, so its
-    bones are aimed at the chord of that segment - the same direction the
-    single control of a Rigify rig follows.
+    A target that keeps every source bone of an anatomical segment aims its
+    bones at the chord of that segment - the same direction the single
+    control of a Rigify rig follows.
     """
     return dict(rigs.source_rig_data(), predicted_chord=True)
 
@@ -117,12 +117,12 @@ def test_pose_application(pose_path: str) -> None:
     parents = person.get("bone_parents") or {}
     world_raw = person.get("bone_world_rotations") or {}
 
-    names = [name for name in world_raw if name in rigs.MAKEHUMAN_BONES]
+    names = [name for name in world_raw if name in rigs.SOURCE_BONES]
     check(len(names) >= 38, f"expected at least the body skeleton, got {len(names)} bones")
 
     armature = build_armature(parents, names)
 
-    mapping = _makehuman_mapping(names)
+    mapping = _identity_mapping(names)
     check(len(mapping) == len(names), "every pose bone must map onto the rig")
 
     applied = pose_applier.apply_pose(armature, person, mapping)
@@ -163,10 +163,10 @@ def test_pose_application_with_rest_orientations(pose_path: str) -> None:
     parents = person.get("bone_parents") or {}
     world_raw = person.get("bone_world_rotations") or {}
 
-    names = [name for name in world_raw if name in rigs.MAKEHUMAN_BONES]
+    names = [name for name in world_raw if name in rigs.SOURCE_BONES]
     armature = build_armature(parents, names, roll_step=0.25)
 
-    mapping = _makehuman_mapping(names)
+    mapping = _identity_mapping(names)
     pose_applier.apply_pose(armature, person, mapping)
     bpy.context.view_layer.update()
 
@@ -197,7 +197,7 @@ def test_pose_application_with_source_rig(pose_path: str) -> None:
     parents = person.get("bone_parents") or {}
     world_raw = person.get("bone_world_rotations") or {}
 
-    names = [name for name in world_raw if name in rigs.MAKEHUMAN_BONES]
+    names = [name for name in world_raw if name in rigs.SOURCE_BONES]
     armature = build_armature(parents, names, roll_step=0.25)
 
     # A source rig that rests in the same bones, twisted around their own
@@ -215,7 +215,7 @@ def test_pose_application_with_source_rig(pose_path: str) -> None:
             tuple(bone.tail_local),
         )
 
-    mapping = _makehuman_mapping(names)
+    mapping = _identity_mapping(names)
     source_rig = {"orientations": orientations, "positions": positions}
 
     pose_applier.apply_pose(armature, person, mapping, source_rig=source_rig)
@@ -239,7 +239,7 @@ def _direction_joint_coords(chains) -> list:
     `chains` is a sequence of ``(joint_indices, direction_vectors)``.  The
     first joint of every chain sits at the origin and every following joint
     is the sum of the preceding vectors, so the joint pairs of one chain
-    describe a consistent segment.  The vectors are in the MakeHuman frame
+    describe a consistent segment.  The vectors are in the source frame
     and the array is written in the engine's mirrored MHR frame.
     """
     joints = [0.0] * (127 * 3)
@@ -266,7 +266,7 @@ def test_distal_directions(pose_path: str) -> None:
 
     A delta is relative to the neutral orientation of one MHR joint.  It
     cannot describe the foot, whose chord runs over four joints, and it is
-    applied to a MakeHuman rest chord that is not the neutral direction of
+    applied to a source rest chord that is not the neutral direction of
     its joint either.  The exact joint coordinates therefore have to drive
     those bones, and both rigs have to agree on the result.
     """
@@ -294,19 +294,19 @@ def test_distal_directions(pose_path: str) -> None:
     expected = rigs.source_directions(joints)
 
     positions = _reference_positions()
-    reference = _makehuman_rig(pose, positions)
+    reference = _reference_rig(pose, positions)
     rigify = _rigify_rig(positions)
 
     try:
         reference_names = [bone.name for bone in reference.pose.bones]
         rigify_names = [bone.name for bone in rigify.pose.bones]
 
-        reference_mapping = _makehuman_mapping(reference_names)
-        rigify_mapping = rigs.resolve("rigify", rigs.MAKEHUMAN_BONES, rigify_names, "")
+        reference_mapping = _identity_mapping(reference_names)
+        rigify_mapping = rigs.resolve("rigify", rigs.SOURCE_BONES, rigify_names, "")
 
         pose_applier.apply_pose(
             reference, pose, reference_mapping,
-            source_rig=_makehuman_source_rig(),
+            source_rig=_default_source_rig(),
         )
         pose_applier.apply_pose(
             rigify, pose, rigify_mapping,
@@ -364,7 +364,7 @@ def test_distal_directions(pose_path: str) -> None:
             bpy.data.objects.remove(armature, do_unlink=True)
 
 
-# The MHR joints behind every MakeHuman finger phalanx: head then tail.  The
+# The MHR joints behind every source finger phalanx: head then tail.  The
 # third joint of the green keypoint overlay is the metacarpophalangeal joint,
 # the first is the distal interphalangeal joint and the tip is the next joint
 # of the chain.  The numbering is the one of ``default_rig_retargeter.cpp``.
@@ -402,7 +402,7 @@ def test_finger_directions(pose_path: str) -> None:
     """Every finger phalanx follows its exact MHR joint chain.
 
     A finger bone spans one MHR joint of a finger to the next, but the rest
-    chord of the MakeHuman hand is not that direction.  The delta alone
+    chord of the source hand is not that direction.  The delta alone
     therefore curls an extended hand inwards; the exact joint coordinates
     have to aim every phalanx.
     """
@@ -416,21 +416,21 @@ def test_finger_directions(pose_path: str) -> None:
     expected = rigs.source_directions(joints)
 
     positions = _reference_positions()
-    reference = _makehuman_rig(pose, positions)
+    reference = _reference_rig(pose, positions)
     rigify = _rigify_rig(positions)
 
     try:
-        reference_mapping = _makehuman_mapping(
+        reference_mapping = _identity_mapping(
             [bone.name for bone in reference.pose.bones]
         )
         rigify_mapping = rigs.resolve(
-            "rigify", rigs.MAKEHUMAN_BONES,
+            "rigify", rigs.SOURCE_BONES,
             [bone.name for bone in rigify.pose.bones], "",
         )
 
         pose_applier.apply_pose(
             reference, pose, reference_mapping,
-            source_rig=_makehuman_source_rig(),
+            source_rig=_default_source_rig(),
         )
         pose_applier.apply_pose(
             rigify, pose, rigify_mapping,
@@ -644,14 +644,14 @@ def test_flatten_to_floor(pose_path: str) -> None:
     pose = _extreme_pose(base)
     positions = _reference_positions()
 
-    reference = _makehuman_rig(pose, positions)
+    reference = _reference_rig(pose, positions)
     rigify = _rigify_rig(positions)
 
     try:
         rigs_to_check = (
             (
-                "reference", reference, "makehuman",
-                _makehuman_source_rig(),
+                "reference", reference, "reference",
+                _default_source_rig(),
                 ("foot.L", "foot.R", "wrist.L", "wrist.R"),
             ),
             (
@@ -663,13 +663,13 @@ def test_flatten_to_floor(pose_path: str) -> None:
         flattened_feet = []
         for label, armature, preset, source_rig, sources in rigs_to_check:
             names_here = [bone.name for bone in armature.pose.bones]
-            if preset == "makehuman":
-                mapping = _makehuman_mapping(
-                    [name for name in names_here if name in rigs.MAKEHUMAN_BONES]
+            if preset == "reference":
+                mapping = _identity_mapping(
+                    [name for name in names_here if name in rigs.SOURCE_BONES]
                 )
             else:
                 mapping = rigs.resolve(
-                    preset, rigs.MAKEHUMAN_BONES, names_here, ""
+                    preset, rigs.SOURCE_BONES, names_here, ""
                 )
             targets = {}
             for source in sources:
@@ -763,7 +763,7 @@ def test_flatten_to_floor(pose_path: str) -> None:
 # -- the cross rig equivalence ---------------------------------------------
 
 # The anatomical segments the cross rig test compares.  Every entry names the
-# MakeHuman bones of the segment and the Rigify control that stands for it.
+# source bones of the segment and the Rigify control that stands for it.
 # A rig that splits a segment over several bones lists all of them: the
 # comparison uses the direction of the chain, so every rig may represent a
 # segment the way it likes.
@@ -837,7 +837,7 @@ CROSS_RIG_SEGMENTS = (
 CROSS_RIG_TOLERANCE = 2.0
 
 # The segments whose bones share one rotation.  The MHR skeleton has one
-# joint where the MakeHuman rig has two bones, so every bone of such a
+# joint where the source rig has two bones, so every bone of such a
 # segment has to point along the segment - otherwise the joint bends in the
 # middle of it, the mesh tears there and the bone no longer follows the
 # single control of Rigify.  The spine is not one of them: every spine bone
@@ -881,7 +881,7 @@ def _finger_segments() -> tuple:
 
 
 def _reference_positions() -> dict:
-    """The rest positions of the reference MakeHuman rig."""
+    """The rest positions of the reference source rig."""
     positions = dict(rigs.source_rig_data()["positions"])
     positions.update(rigs.global_positions())
     return positions
@@ -929,7 +929,7 @@ def _extreme_pose(base: dict) -> dict:
     The left arm goes overhead, the right arm reaches out to the side, the
     torso twists and both limbs are bent.  Every bone of an anatomical
     segment shares one rotation, exactly like the retargeter emits them: the
-    MHR skeleton has one joint where the MakeHuman rig has two bones.
+    MHR skeleton has one joint where the source rig has two bones.
     """
     pose = copy.deepcopy(base)
     rotations = pose["bone_world_rotations"]
@@ -1003,8 +1003,8 @@ def _extreme_pose(base: dict) -> dict:
     return pose
 
 
-def _makehuman_rig(pose: dict, positions: dict):
-    """The reference MakeHuman rig, built from the reference rest data."""
+def _reference_rig(pose: dict, positions: dict):
+    """The reference source rig, built from the reference rest data."""
     names = [
         name
         for name in (pose.get("bone_world_rotations") or {})
@@ -1023,7 +1023,7 @@ def _rigify_rig(positions: dict):
 
     The bones are named like the Rigify controls and every limb segment is
     covered by a single control, exactly like Rigify does it.  The controls
-    rest in the same place as the MakeHuman bones they stand for, but they
+    rest in the same place as the source bones they stand for, but they
     are rolled differently - the roll of a bone is a convention of its rig.
     """
     bones = {
@@ -1101,7 +1101,7 @@ def test_cross_rig_equivalence(pose_path: str) -> None:
     """The reference rig and Rigify must put the body in the same pose.
 
     A Rigify rig drives a whole limb segment with one control, while the
-    MakeHuman reference rig splits that segment over two bones.  The
+    reference source rig splits that segment over two bones.  The
     comparison therefore uses the *chain* of the bones of a segment: the
     direction a segment points at has to be the same in both rigs, or the
     same photograph would produce two different poses.
@@ -1113,15 +1113,15 @@ def test_cross_rig_equivalence(pose_path: str) -> None:
     pose = _extreme_pose(base)
     positions = _reference_positions()
 
-    reference = _makehuman_rig(pose, positions)
+    reference = _reference_rig(pose, positions)
     rigify = _rigify_rig(positions)
 
     try:
         reference_names = [bone.name for bone in reference.pose.bones]
         rigify_names = [bone.name for bone in rigify.pose.bones]
 
-        reference_mapping = _makehuman_mapping(reference_names)
-        rigify_mapping = rigs.resolve("rigify", rigs.MAKEHUMAN_BONES, rigify_names, "")
+        reference_mapping = _identity_mapping(reference_names)
+        rigify_mapping = rigs.resolve("rigify", rigs.SOURCE_BONES, rigify_names, "")
 
         check(
             len(rigify_mapping) >= 30,
@@ -1148,7 +1148,7 @@ def test_cross_rig_equivalence(pose_path: str) -> None:
             pose,
             reference_mapping,
             apply_root_height=True,
-            source_rig=_makehuman_source_rig(),
+            source_rig=_default_source_rig(),
         )
         pose_applier.apply_pose(
             rigify,
@@ -1310,15 +1310,15 @@ def test_offscreen_mask(pose_path: str) -> None:
     pose["bone_visibility"] = visibility
 
     positions = _reference_positions()
-    reference = _makehuman_rig(pose, positions)
+    reference = _reference_rig(pose, positions)
     rigify = _rigify_rig(positions)
 
     try:
         reference_names = [bone.name for bone in reference.pose.bones]
         rigify_names = [bone.name for bone in rigify.pose.bones]
 
-        reference_mapping = _makehuman_mapping(reference_names)
-        rigify_mapping = rigs.resolve("rigify", rigs.MAKEHUMAN_BONES, rigify_names, "")
+        reference_mapping = _identity_mapping(reference_names)
+        rigify_mapping = rigs.resolve("rigify", rigs.SOURCE_BONES, rigify_names, "")
 
         masked_sources = ("lowerleg01.L", "lowerleg01.R",
                           "lowerleg02.L", "lowerleg02.R")
@@ -1327,7 +1327,7 @@ def test_offscreen_mask(pose_path: str) -> None:
         # The rest angles of the bones that have to keep them.
         rest_angles = {}
         for label, armature, mapping in (
-            ("makehuman", reference, reference_mapping),
+            ("reference", reference, reference_mapping),
             ("rigify", rigify, rigify_mapping),
         ):
             for source in masked_sources:
@@ -1335,7 +1335,7 @@ def test_offscreen_mask(pose_path: str) -> None:
                     rest_angles[(label, target)] = _relative_angle(armature, target)
 
         for armature, mapping, source_rig in (
-            (reference, reference_mapping, _makehuman_source_rig()),
+            (reference, reference_mapping, _default_source_rig()),
             (rigify, rigify_mapping, rigs.source_rig_data()),
         ):
             pose_applier.apply_pose(
@@ -1349,7 +1349,7 @@ def test_offscreen_mask(pose_path: str) -> None:
             if rest is None:
                 continue
             posed = _relative_angle(
-                {"makehuman": reference, "rigify": rigify}[label],
+                {"reference": reference, "rigify": rigify}[label],
                 target,
             )
             check(
@@ -1360,7 +1360,7 @@ def test_offscreen_mask(pose_path: str) -> None:
 
             # A segment whose bones are all masked is not driven at all.
             pose_bone = {
-                "makehuman": reference, "rigify": rigify
+                "reference": reference, "rigify": rigify
             }[label].pose.bones.get(target)
             check(
                 pose_bone is not None and _is_identity(pose_bone),
@@ -1395,7 +1395,7 @@ def test_offscreen_mask(pose_path: str) -> None:
 
         # The forearm has to be off its rest direction: the pose is extreme.
         for label, armature, mapping in (
-            ("makehuman", reference, reference_mapping),
+            ("reference", reference, reference_mapping),
             ("rigify", rigify, rigify_mapping),
         ):
             for target in _targets_of(mapping, (visible_source,)):
@@ -1438,14 +1438,14 @@ def test_root_height(pose_path: str) -> None:
     pose = _extreme_pose(base)
     positions = _reference_positions()
 
-    reference = _makehuman_rig(pose, positions)
+    reference = _reference_rig(pose, positions)
     rigify = _rigify_rig(positions)
 
     try:
         # The pelvis of every rig.
         check(
             rigs.root_height_reference(reference.data.bones) == "root",
-            "the MakeHuman reference rig does not measure the height from its root",
+            "the reference source rig does not measure the height from its root",
         )
         check(
             rigs.root_height_reference(rigify.data.bones) == "torso",
@@ -1461,7 +1461,7 @@ def test_root_height(pose_path: str) -> None:
             )
             for name, (head, tail) in positions.items()
         }
-        shifted = _makehuman_rig(pose, shifted_positions)
+        shifted = _reference_rig(pose, shifted_positions)
         check(
             rigs.root_height_reference(shifted.data.bones) == "root",
             "a rig that stands around its hips has no pelvis to measure from",
@@ -1477,13 +1477,13 @@ def test_root_height(pose_path: str) -> None:
 
         reference.location = (0.0, 0.0, 0.5)
         names = [bone.name for bone in reference.pose.bones]
-        mapping = _makehuman_mapping(names)
+        mapping = _identity_mapping(names)
         pose_applier.apply_pose(
             reference,
             pose,
             mapping,
             True,
-            source_rig=_makehuman_source_rig(),
+            source_rig=_default_source_rig(),
         )
         bpy.context.view_layer.update()
 
@@ -1549,7 +1549,7 @@ def test_face_is_independent_of_the_rig(pose_path: str, face_path: str) -> None:
     settings.face_mesh = mesh
 
     armatures = {
-        "reference": (_makehuman_rig(pose, positions), "custom"),
+        "reference": (_reference_rig(pose, positions), "custom"),
         "rigify": (_rigify_rig(positions), "rigify"),
     }
 
@@ -1564,7 +1564,7 @@ def test_face_is_independent_of_the_rig(pose_path: str, face_path: str) -> None:
             settings.rig_preset = preset
             if preset == "custom":
                 names = [bone.name for bone in armature.pose.bones]
-                settings.custom_bone_map = json.dumps(_makehuman_mapping(names))
+                settings.custom_bone_map = json.dumps(_identity_mapping(names))
             result = bpy.ops.sam3d.apply_pose()
             check("FINISHED" in result, f"apply_pose ({label}) returned {result}")
             results[label] = {name: key.value for name, key in keys.items()}
@@ -1754,7 +1754,7 @@ def test_map_templates() -> None:
         template.get("spine01") == "spine01",
         f"the template misses the matching bones: {template.get('spine01')!r}",
     )
-    for source in rigs.MAKEHUMAN_BONES:
+    for source in rigs.SOURCE_BONES:
         check(
             source in template,
             f"the template misses the source bone {source!r}",
@@ -2174,7 +2174,7 @@ def test_two_step_workflow(pose_path: str) -> None:
     person = (pose.get("people") or [pose])[0]
     parents = person.get("bone_parents") or {}
     world_raw = person.get("bone_world_rotations") or {}
-    names = [name for name in world_raw if name in rigs.MAKEHUMAN_BONES]
+    names = [name for name in world_raw if name in rigs.SOURCE_BONES]
     armature = build_armature(parents, names)
 
     settings = bpy.context.scene.sam3d_pose

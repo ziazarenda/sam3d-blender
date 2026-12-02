@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
-"""Export the rest orientations of the reference MakeHuman rig.
+"""Export the rest orientations of the reference source rig.
 
-The retargeter of ``sam3d-cli`` works in the MakeHuman frame and emits, for
+The retargeter of ``sam3d-cli`` works in the source frame and emits, for
 every bone, a *world frame delta*: the rotation that takes the neutral
 orientation of the bone to the predicted one.  A delta only says how much a
 bone turns; to place it in a rig whose rest pose is different from the
-MakeHuman one, the rest orientation of the source bone is needed as well::
+source one, the rest orientation of the source bone is needed as well::
 
     world_pose = delta * source_rest
 
 This script writes those rest orientations to
-``addon/sam3d_blender/data/makehuman_rest.json``.  The reference rig is the
-default rig of MPFB2, which is the MakeHuman rig this project retargets to.
+``addon/sam3d_blender/data/source_rest.json``.  The reference rig is the
+default rig of MPFB2, which is the source rig this project retargets to.
 
 The script needs Blender and the MPFB2 extension::
 
     blender --background --factory-startup \
-        --python tools/export_makehuman_rest.py
+        --python tools/export_source_rest.py
 
-Run it again whenever the MakeHuman rest pose changes.
+Run it again whenever the source rest pose changes.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ import bpy
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 ADDON = REPO / "addon"
-TARGET = ADDON / "sam3d_blender" / "data" / "makehuman_rest.json"
+TARGET = ADDON / "sam3d_blender" / "data" / "source_rest.json"
 
 sys.path.insert(0, str(ADDON))
 
@@ -57,7 +57,7 @@ def main() -> int:
 
     bones = {}
     positions = {}
-    for name in rigs.MAKEHUMAN_BONES:
+    for name in rigs.SOURCE_BONES:
         bone = armature.data.bones.get(name)
         if bone is None:
             continue
@@ -72,7 +72,7 @@ def main() -> int:
 
     payload = {
         "description": (
-            "Armature space rest orientations of the MakeHuman reference rig "
+            "Armature space rest orientations of the reference source rig "
             "(MPFB2 standard rig), as w,x,y,z quaternions, and the head and "
             "tail of every bone."
         ),
@@ -84,7 +84,7 @@ def main() -> int:
     TARGET.parent.mkdir(parents=True, exist_ok=True)
     TARGET.write_text(json.dumps(payload, indent=1, sort_keys=True) + "\n", encoding="utf-8")
 
-    missing = [name for name in rigs.MAKEHUMAN_BONES if name not in bones]
+    missing = [name for name in rigs.SOURCE_BONES if name not in bones]
     print(f"Wrote {TARGET} ({len(bones)} bones)")
     if missing:
         print("The reference rig does not have: " + ", ".join(missing))

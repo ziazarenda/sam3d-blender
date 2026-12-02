@@ -27,7 +27,7 @@ class Estimation:
 
     @property
     def pose(self) -> dict:
-        """The retargeted MakeHuman / MPFB2 pose document."""
+        """The retargeted default rig pose document."""
         return self.result.get("pose") or {}
 
     @property

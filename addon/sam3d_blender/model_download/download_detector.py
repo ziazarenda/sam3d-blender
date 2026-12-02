@@ -39,7 +39,7 @@ def run(
     else:
         part = dest.with_suffix(".onnx.part")
         print(f"[GET]  {dest} <- {URL}")
-        req = urllib.request.Request(URL, headers={"User-Agent": "sam3d-makehuman-downloader/1.0"})
+        req = urllib.request.Request(URL, headers={"User-Agent": "sam3d-downloader/1.0"})
         hasher = hashlib.sha256()
         total = 0
         try:

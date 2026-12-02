@@ -68,7 +68,7 @@ namespace app
             << "(default models/face-landmarker)\n"
             << "  --mask-offscreen              mask joints that leave the frame\n"
             << "  --out <file.json>             write the pose JSON\n"
-            << "  --makehuman-out <file.json>   write the MakeHuman / MPFB2 pose JSON\n"
+            << "  --pose-out <file.json>        write the default rig pose JSON\n"
             << "  --mhr-obj <file.obj>          export the MHR mesh\n"
             << "  --provider <name>             cpu | cuda | directml | coreml | rocm\n"
             << "  --device-id <N>               execution provider device index\n"
@@ -231,9 +231,9 @@ namespace app
             {
                 options.out_path = value("--out");
             }
-            else if (arg == "--makehuman-out")
+            else if (arg == "--pose-out")
             {
-                options.makehuman_out_path = value("--makehuman-out");
+                options.pose_out_path = value("--pose-out");
             }
             else if (arg == "--mhr-obj")
             {

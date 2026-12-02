@@ -62,7 +62,7 @@ def sha256_file(path):
 def fetch(url, dest, expected_bytes):
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "sam3d-makehuman-downloader/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "sam3d-downloader/1.0"})
     hasher = hashlib.sha256()
     total = 0
     last_pct = -1

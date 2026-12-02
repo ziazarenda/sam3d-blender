@@ -10,9 +10,9 @@
 #include <string>
 #include <vector>
 
-namespace retargeting::makehuman
+namespace retargeting::default_rig
 {
-    struct MakeHumanBonePose
+    struct DefaultBonePose
     {
         std::string name;
         std::string parent;
@@ -21,13 +21,13 @@ namespace retargeting::makehuman
         bool visible = true;
     };
 
-    struct MakeHumanPose
+    struct DefaultPose
     {
         std::string skeleton_type = "default";
-        std::string coordinate_frame = "makehuman_z_up";
+        std::string coordinate_frame = "default_z_up";
         std::array<float, 3> root_translation{0.0f, 0.0f, 0.0f};
         bool offscreen_masked = false;
-        std::vector<MakeHumanBonePose> bones;
+        std::vector<DefaultBonePose> bones;
     };
 
     struct VisibilityOptions
@@ -46,7 +46,7 @@ namespace retargeting::makehuman
         const VisibilityOptions& options
     );
 
-    MakeHumanPose retarget_mhr_to_makehuman_default(
+    DefaultPose retarget_mhr_to_default_rig(
         std::span<const float> pred_global_rots,
         std::span<const float> pred_joint_coords,
         const sam3d::ModelManifest& manifest,
@@ -54,5 +54,5 @@ namespace retargeting::makehuman
         const VisibilityOptions& visibility = {}
     );
 
-    nlohmann::json to_mpfb_pose_json(const MakeHumanPose& pose);
+    nlohmann::json to_default_pose_json(const DefaultPose& pose);
 }

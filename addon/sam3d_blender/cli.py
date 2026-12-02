@@ -193,7 +193,7 @@ class Sam3dCli:
         """Runs the body inference.
 
         The CLI writes two documents: the raw inference output goes to
-        `output_path` and the retargeted MakeHuman / MPFB2 pose goes to
+        `output_path` and the retargeted default rig pose goes to
         `pose_path`.  The bone rotations the pose applier needs only exist in
         the second one, so both are returned:
 
@@ -225,7 +225,7 @@ class Sam3dCli:
 
         args += ["--provider", self.provider]
 
-        extra = ["--makehuman-out", pose_path] if pose_path else []
+        extra = ["--pose-out", pose_path] if pose_path else []
         output = self.run_json(args, output_path, extra)
 
         pose: dict = {}
@@ -649,7 +649,7 @@ class WorkerHandle:
         image: str,
         bbox: Sequence[float] | None = None,
         mask_offscreen: bool = False,
-        makehuman: bool = True,
+        pose: bool = True,
         generation: int | None = None,
     ) -> dict:
         """Runs one body inference, restarting the worker at most once.
@@ -666,7 +666,7 @@ class WorkerHandle:
             self._in_flight += 1
 
         try:
-            options = {"makehuman": bool(makehuman), "mask_offscreen": bool(mask_offscreen)}
+            options = {"pose": bool(pose), "mask_offscreen": bool(mask_offscreen)}
             if bbox is not None:
                 options["bbox"] = [float(v) for v in bbox]
             payload = {"op": "infer", "image_path": image, "options": options}

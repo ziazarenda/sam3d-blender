@@ -4,7 +4,7 @@
 #include "face/face_pipeline.hpp"
 #include "inference/image_io.hpp"
 #include "inference/person_detector.hpp"
-#include "retargeting/makehuman/default_rig_retargeter.hpp"
+#include "retargeting/default_rig/default_rig_retargeter.hpp"
 #include "sam3d/body_runner.hpp"
 #include "sam3d/file_integrity.hpp"
 #include "sam3d/mhr70_skeleton.hpp"
@@ -232,7 +232,7 @@ namespace app
             std::vector<float> bboxes;         // empty: run the detector
             std::optional<bool> face;          // nullopt: follow --face
             bool mask_offscreen = false;
-            bool makehuman = false;            // build the MPFB2 pose document
+            bool pose = false;                 // build the default-rig pose document
         };
 
         struct InferTimings
@@ -249,7 +249,7 @@ namespace app
         {
             std::size_t batch_size = 0;
             nlohmann::json output;  // document written by `--infer --out`
-            nlohmann::json pose;    // MakeHuman / MPFB2 pose (null if unused)
+            nlohmann::json pose;    // default rig pose (null if unused)
             InferTimings timings;
         };
 
@@ -451,7 +451,7 @@ namespace app
                 output["pred_joint_coords"] = vec_to_3d(result.pred_joint_coords, result.batch_size, 127, 3);
                 output["pred_global_rots"] = vec_to_4d(result.pred_global_rots, result.batch_size, 127, 3, 3);
 
-                if (request.makehuman || !options_.makehuman_out_path.empty())
+                if (request.pose || !options_.pose_out_path.empty())
                 {
                     const auto t_rt0 = Clock::now();
 
@@ -468,7 +468,7 @@ namespace app
                         const std::span<const float> joints(
                             result.pred_joint_coords.data() + b * joint_stride, joint_stride);
 
-                        retargeting::makehuman::VisibilityOptions visibility;
+                        retargeting::default_rig::VisibilityOptions visibility;
                         visibility.check_visibility = true;
                         visibility.mask_offscreen = request.mask_offscreen;
                         visibility.image_width = image.width;
@@ -479,7 +479,7 @@ namespace app
                             result.pred_cam_t[b * 3 + 1],
                             result.pred_cam_t[b * 3 + 2]};
 
-                        auto pose = retargeting::makehuman::retarget_mhr_to_makehuman_default(
+                        auto pose = retargeting::default_rig::retarget_mhr_to_default_rig(
                             rots, joints, runner_->manifest(), runner_->includes_hands(), visibility
                         );
 
@@ -493,7 +493,7 @@ namespace app
                             pose.root_translation[2] -= dy;
                         }
 
-                        auto pose_json = retargeting::makehuman::to_mpfb_pose_json(pose);
+                        auto pose_json = retargeting::default_rig::to_default_pose_json(pose);
                         pose_json["person_index"] = b;
                         pose_json["bbox_xyxy"] = {
                             bboxes[b * 4 + 0], bboxes[b * 4 + 1],
@@ -505,22 +505,22 @@ namespace app
                         people_json.push_back(std::move(pose_json));
                     }
 
-                    nlohmann::json mh_json;
+                    nlohmann::json pose_doc;
                     if (!first_pose_json.is_null())
-                        mh_json = first_pose_json;
+                        pose_doc = first_pose_json;
                     else
-                        mh_json["skeleton_type"] = "default";
+                        pose_doc["skeleton_type"] = "default";
 
-                    mh_json["batch_size"] = result.batch_size;
-                    mh_json["people"] = std::move(people_json);
-                    mh_json["model_revision"] = runner_->manifest().model_revision;
-                    mh_json["active_provider"] = inference::provider_name(runner_->active_provider());
-                    mh_json["include_hands"] = runner_->includes_hands();
+                    pose_doc["batch_size"] = result.batch_size;
+                    pose_doc["people"] = std::move(people_json);
+                    pose_doc["model_revision"] = runner_->manifest().model_revision;
+                    pose_doc["active_provider"] = inference::provider_name(runner_->active_provider());
+                    pose_doc["include_hands"] = runner_->includes_hands();
 
-                    if (!options_.makehuman_out_path.empty())
-                        write_text_file(options_.makehuman_out_path, mh_json.dump(2) + "\n");
+                    if (!options_.pose_out_path.empty())
+                        write_text_file(options_.pose_out_path, pose_doc.dump(2) + "\n");
 
-                    outcome.pose = std::move(mh_json);
+                    outcome.pose = std::move(pose_doc);
                     outcome.timings.retarget_ms = elapsed_ms(t_rt0);
                 }
 
@@ -718,7 +718,7 @@ namespace app
 
         if (!options.out_path.empty())
             write_text_file(options.out_path, outcome.output.dump(2) + "\n");
-        else if (options.makehuman_out_path.empty() && options.mhr_obj_path.empty())
+        else if (options.pose_out_path.empty() && options.mhr_obj_path.empty())
             std::cout << outcome.output.dump(2) + "\n";
 
         if (options.profile)
@@ -891,8 +891,8 @@ namespace app
                             request_options["mask_offscreen"].get<bool>();
                     if (request_options.contains("face"))
                         infer_request.face = request_options["face"].get<bool>();
-                    if (request_options.contains("makehuman"))
-                        infer_request.makehuman = request_options["makehuman"].get<bool>();
+                    if (request_options.contains("pose"))
+                        infer_request.pose = request_options["pose"].get<bool>();
                 }
 
                 const InferOutcome outcome = engine.infer(infer_request);

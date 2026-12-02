@@ -56,7 +56,7 @@ namespace app
 
         // Outputs.
         std::filesystem::path out_path;
-        std::filesystem::path makehuman_out_path;
+        std::filesystem::path pose_out_path;
         std::filesystem::path mhr_obj_path;
 
         // Execution.

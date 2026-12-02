@@ -53,7 +53,7 @@ pixi run infer <image>                      # SAM 3D Body on a still image
 pixi run infer <image> --detect             # run the YOLOX person detector first
 pixi run infer <image> --hands              # enable the hand branch
 pixi run infer <image> --face               # also run the face pipeline
-pixi run infer <image> --makehuman-out mh.json   # MakeHuman / MPFB2 bone poses
+pixi run infer <image> --pose-out pose.json   # default rig bone poses
 pixi run infer <image> --mhr-obj scene.obj        # export the MHR mesh
 pixi run infer <image> --profile            # print timings
 ```
@@ -199,7 +199,7 @@ through a table of common aliases; a custom map is available too.
 ### The custom maps
 
 The **Bone map** and the **Shape key map** are JSON objects whose keys are the
-names of the source (MakeHuman bones, ARKit blendshapes) and whose values are
+names of the source (default rig bones, ARKit blendshapes) and whose values are
 the names of the target (rig bones, shape keys).  A value may be a list of
 names when several target names follow one source name:
 
@@ -232,16 +232,16 @@ by the mechanism.  The preset therefore drives the controls in front of them.
   twist the individual bones, the `spine_fk` controls give the spine its
   shape.
 * The deltas of the retargeter are relative to the rest orientation of the
-  MakeHuman bones, so the extension ships the rest orientations of a
-  reference MakeHuman rig (`addon/sam3d_blender/data/makehuman_rest.json`).
-  A rig that rests in another pose than MakeHuman - a Rigify human in the
-  T-pose - then ends up in the same world orientation as the MakeHuman rig.
-  The reference data is written by `tools/export_makehuman_rest.py`.
+  source bones, so the extension ships the rest orientations of a
+  reference source rig (`addon/sam3d_blender/data/source_rest.json`).
+  A rig that rests in another pose than the source rig - a Rigify human in the
+  T-pose - then ends up in the same world orientation as the source rig.
+  The reference data is written by `tools/export_source_rest.py`.
 
 ### One segment, one direction
 
 A rig is free to split an anatomical segment over as many bones as it likes:
-the reference MakeHuman rig has `upperarm01` and `upperarm02`, Rigify has a
+the reference source rig has `upperarm01` and `upperarm02`, Rigify has a
 single `upper_arm_fk` control.  The retargeter therefore works on *segments*
 and not on single bones:
 
@@ -254,11 +254,11 @@ and not on single bones:
   target rig is never overwritten.
 
 The result is that the same pose produces the same world-space bone
-directions on every rig.  The headless test compares the reference MakeHuman
+directions on every rig.  The headless test compares the reference source
 rig and Rigify for the same extreme asymmetric pose and requires every limb,
 clavicle, spine and finger segment to agree within 2° - it currently
 measures 0.00° over 42 segments.  The same check against a real, generated
-Rigify rig and the real MPFB2 MakeHuman rig also measures 0.00° per bone
+Rigify rig and the real MPFB2 default rig also measures 0.00° per bone
 (it was off by 23.6° before).
 
 ### What the presets have in common
@@ -267,7 +267,7 @@ The preset was audited against the reference rig, on the captured rigs as
 well as on the real ones:
 
 * **Root height** - the height is measured from the bone whose head *is* the
-  pelvis (the MakeHuman `root`, the Rigify `torso` control, whose head is the
+  pelvis (the source `root`, the Rigify `torso` control, whose head is the
   hip joint) and written into the global control of the rig.  The offset is a
   world space vector: it is rotated into the rest frame of the control and
   through the transform of the armature, so the roll of the control - a
@@ -288,7 +288,7 @@ well as on the real ones:
   does not drag the thigh with it.
 * **Hands** - every finger is a chain of three bones, and the curl and the
   spread of the chains survive the mapping: the world space direction of
-  every one of the 30 finger bones is the same on the reference MakeHuman rig
+  every one of the 30 finger bones is the same on the reference source rig
   and on Rigify.
 * **Face** - the blendshapes live on the mesh and not on the armature, so
   the bone preset cannot change them: the same face comes out of every

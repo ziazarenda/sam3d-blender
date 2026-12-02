@@ -1442,7 +1442,7 @@ class SAM3D_OT_apply_pose(bpy.types.Operator):
             )
             mapping = rigs.resolve(
                 preset,
-                rigs.MAKEHUMAN_BONES,
+                rigs.SOURCE_BONES,
                 target_bones,
                 bone_map_text,
             )
@@ -1460,8 +1460,8 @@ class SAM3D_OT_apply_pose(bpy.types.Operator):
             rigs.enable_fk(armature)
 
         # The deltas of the retargeter are relative to the rest orientation
-        # of the MakeHuman bones.  A target rig that does not rest in the
-        # same pose as MakeHuman - a Rigify human in the T-pose - uses the
+        # of the source bones.  A target rig that does not rest in the same
+        # pose as the source rig - a Rigify human in the T-pose - uses the
         # source rig's bone directions, while the target rig keeps its own
         # roll convention.  A custom map targets a rig of unknown origin, so
         # it is driven by its own rest pose.

@@ -1242,7 +1242,7 @@ namespace sam3d
         if (!out)
             throw std::runtime_error("Cannot open OBJ path: " + obj_path.string());
 
-        out << "# SAM 3D Body raw MHR output (MakeHuman Z-up metres)\n";
+        out << "# SAM 3D Body raw MHR output (default-rig Z-up metres)\n";
         out << "o mhr_vertices\n";
         for (std::size_t v = 0; v < kMhrVertexCount; ++v)
         {
@@ -1304,7 +1304,7 @@ namespace sam3d
         if (!out)
             throw std::runtime_error("Cannot open OBJ path: " + obj_path.string());
 
-        out << "# SAM 3D Body multi-person MHR output (MakeHuman Z-up metres)\n";
+        out << "# SAM 3D Body multi-person MHR output (default-rig Z-up metres)\n";
 
         const float ref_tx = pred_cam_t[0];
         const float ref_ty = pred_cam_t[1];

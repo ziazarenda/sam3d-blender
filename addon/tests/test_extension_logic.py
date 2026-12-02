@@ -169,11 +169,11 @@ def test_source_directions() -> None:
     def place(joint: int, values) -> None:
         joints[joint * 3:joint * 3 + 3] = values
 
-    # MHR is mirrored against the MakeHuman frame: (x, y, z) -> (x, z, -y).
+    # MHR is mirrored against the source frame: (x, y, z) -> (x, z, -y).
     place(4, (0.0, 0.0, 0.0))
-    place(8, (0.0, -2.0, 0.0))       # +Z in the MakeHuman frame
+    place(8, (0.0, -2.0, 0.0))       # +Z in the source frame
     place(78, (1.0, 0.0, 0.0))
-    place(88, (1.0, 0.0, 3.0))       # +Y in the MakeHuman frame
+    place(88, (1.0, 0.0, 3.0))       # +Y in the source frame
 
     directions = rigs.source_directions(joints)
     check(
@@ -305,7 +305,7 @@ def test_rest_floor() -> None:
 # ``default_rig_retargeter.cpp`` and ``body_model.lbs``: the third joint of
 # the green keypoint overlay is the metacarpophalangeal joint, the first is
 # the distal interphalangeal joint and the tip is the next joint of the
-# chain.  A MakeHuman finger bone spans one joint of that chain to the next.
+# chain.  A source finger bone spans one joint of that chain to the next.
 _FINGER_CHAINS = {
     "finger1-1.L": (97, 98),
     "finger1-2.L": (98, 99),
@@ -344,7 +344,7 @@ def test_finger_directions() -> None:
     """Every finger phalanx follows its own MHR joint chain.
 
     A finger bone has to point from the joint it starts at to the next joint
-    of the chain; the rest chord of the MakeHuman hand is not that direction,
+    of the chain; the rest chord of the source hand is not that direction,
     which is what makes an extended hand curl inwards.
     """
     joints = [0.0] * (127 * 3)
@@ -367,7 +367,7 @@ def test_finger_directions() -> None:
     def expected(head: int, tail: int):
         start = mhr_point(head)
         end = mhr_point(tail)
-        # MHR is mirrored against the MakeHuman frame: (x, y, z) -> (x, z, -y).
+        # MHR is mirrored against the source frame: (x, y, z) -> (x, z, -y).
         vector = (end[0] - start[0], end[2] - start[2], start[1] - end[1])
         length = math.sqrt(sum(value * value for value in vector))
         return tuple(value / length for value in vector)
@@ -421,7 +421,7 @@ def test_rigify_preset() -> None:
 
     A generated Rigify rig puts its deform bones behind constraints, so the
     controls in front of them have to be moved instead.  The FK control of a
-    limb spans a whole segment, so both MakeHuman bones of that segment go
+    limb spans a whole segment, so both source bones of that segment go
     to the same control.
     """
     target = [
@@ -443,7 +443,7 @@ def test_rigify_preset() -> None:
         "f_index.01.L", "f_index.02.L", "f_index.03.L",
         "f_pinky.01.L", "f_pinky.02.L", "f_pinky.03.L",
     ]
-    mapping = rigs.resolve("rigify", rigs.MAKEHUMAN_BONES, target, "")
+    mapping = rigs.resolve("rigify", rigs.SOURCE_BONES, target, "")
 
     check(mapping.get("upperarm01.L") == "upper_arm_fk.L", "rigify arm mapping broken")
     check(mapping.get("upperarm02.L") == "upper_arm_fk.L", "rigify arm mapping broken")
@@ -474,23 +474,23 @@ def test_rigify_preset_does_not_drive_deform_bones() -> None:
         "DEF-upper_arm.L", "DEF-forearm.L", "DEF-thigh.L",
         "ORG-upper_arm.L", "MCH-upper_arm_tweak.L",
     ]
-    mapping = rigs.resolve("rigify", rigs.MAKEHUMAN_BONES, target, "")
+    mapping = rigs.resolve("rigify", rigs.SOURCE_BONES, target, "")
     check(not mapping, "the Rigify preset must not map onto mechanism bones")
 
 
 def test_source_rig_data() -> None:
-    """The reference MakeHuman rig has to be complete enough to place bones.
+    """The reference source rig has to be complete enough to place bones.
 
     The deltas of the retargeter are relative to the rest orientation of
-    the MakeHuman bones, so the reference rig is what puts a Rigify bone in
-    the same world orientation as the MakeHuman bone.
+    the source bones, so the reference rig is what puts a Rigify bone in
+    the same world orientation as the source bone.
     """
     data = rigs.source_rig_data()
     orientations = data.get("orientations") or {}
     positions = data.get("positions") or {}
 
-    check(len(orientations) > 60, f"expected the MakeHuman rest orientations, got {len(orientations)}")
-    check(len(positions) > 60, f"expected the MakeHuman bone positions, got {len(positions)}")
+    check(len(orientations) > 60, f"expected the source rest orientations, got {len(orientations)}")
+    check(len(positions) > 60, f"expected the source bone positions, got {len(positions)}")
 
     for bone in ("upperarm01.L", "lowerarm02.R", "spine05", "finger1-1.L"):
         check(bone in orientations, f"missing rest orientation for {bone}")
@@ -513,7 +513,7 @@ def test_preset_surface() -> None:
     values = [item[0] for item in rigs.PRESET_ITEMS]
     check(values == ["rigify", "custom"], f"unexpected rig presets: {values}")
 
-    unknown = rigs.resolve("does-not-exist", rigs.MAKEHUMAN_BONES, ["Head"], "")
+    unknown = rigs.resolve("does-not-exist", rigs.SOURCE_BONES, ["Head"], "")
     check(unknown == {}, "an unknown preset must resolve to nothing")
 
 
@@ -529,18 +529,18 @@ def test_suggest_bone_map() -> None:
     check(custom.get("head") == "Head", "name suggestion broken")
 
     # Every source bone stays visible in the template.
-    check(set(template) == set(rigs.MAKEHUMAN_BONES), "the template must list every source bone")
+    check(set(template) == set(rigs.SOURCE_BONES), "the template must list every source bone")
 
 
 def test_custom_preset() -> None:
     text = '{"spine01": "torso", "head": "skull"}'
-    mapping = rigs.resolve("custom", rigs.MAKEHUMAN_BONES, ["torso", "skull"], text)
+    mapping = rigs.resolve("custom", rigs.SOURCE_BONES, ["torso", "skull"], text)
     check(mapping == {"spine01": "torso", "head": "skull"}, "custom mapping broken")
 
 
 def test_custom_preset_rejects_garbage() -> None:
     try:
-        rigs.resolve("custom", rigs.MAKEHUMAN_BONES, [], "not json")
+        rigs.resolve("custom", rigs.SOURCE_BONES, [], "not json")
     except ValueError:
         return
     failures.append("custom mapping must reject invalid JSON")
@@ -572,10 +572,10 @@ def test_scores_from_result() -> None:
 
 
 def test_infer_asks_for_the_retargeted_pose() -> None:
-    """The body inference must write the MakeHuman pose document.
+    """The body inference must write the default-rig pose document.
 
     ``sam3d-cli --out`` only contains the raw SAM 3D tensors; the retargeted
-    bone rotations live in ``--makehuman-out``.  The pose applier needs the
+    bone rotations live in ``--pose-out``.  The pose applier needs the
     second one, so the bridge has to ask for both.
     """
     import tempfile
@@ -586,7 +586,7 @@ def test_infer_asks_for_the_retargeted_pose() -> None:
     def fake_run(args):
         seen["args"] = list(args)
         out = args[args.index("--out") + 1]
-        pose = args[args.index("--makehuman-out") + 1]
+        pose = args[args.index("--pose-out") + 1]
         with open(out, "w", encoding="utf-8") as handle:
             json.dump({"active_provider": "CUDA"}, handle)
         with open(pose, "w", encoding="utf-8") as handle:
@@ -604,7 +604,7 @@ def test_infer_asks_for_the_retargeted_pose() -> None:
             manifest=work + "/manifest.json",
         )
 
-    check("--makehuman-out" in seen["args"], "infer() must ask for the retargeted pose")
+    check("--pose-out" in seen["args"], "infer() must ask for the retargeted pose")
     check(
         result["output"].get("active_provider") == "CUDA",
         "infer() must return the raw inference document",
@@ -639,7 +639,7 @@ def test_infer_without_pose_path_still_runs() -> None:
             manifest=work + "/manifest.json",
         )
 
-    check("--makehuman-out" not in seen["args"], "infer() must not force a pose document")
+    check("--pose-out" not in seen["args"], "infer() must not force a pose document")
     check(result["pose"] == {}, "infer() must return an empty pose without a pose path")
 
 

@@ -67,14 +67,14 @@ class SAM3D_PG_settings(bpy.types.PropertyGroup):
 
     rig_preset: EnumProperty(
         name="Rig",
-        description="How the MakeHuman bone names map onto the rig",
+        description="How the source bone names map onto the rig",
         items=rigs.PRESET_ITEMS,
         default="rigify",
     )
     custom_bone_map: StringProperty(
         name="Bone map",
         description=(
-            "JSON object that maps the MakeHuman bone names of the source rig "
+            "JSON object that maps the bone names of the source rig "
             "onto the bones of the target rig.\n\n"
             "The keys are the names of the source bones, the values the names "
             "of the target bones.  A value may be a list of names when "
