@@ -372,8 +372,8 @@ def rest_floor(bones) -> float:
     return 0.0 if lowest is None else lowest
 
 
-# How close a joint has to be to the rest floor before the flattening pass
-# treats the limb as planted.  An ankle sits higher above the sole than a
+# How close a joint has to be to the floor of the pose before the flattening
+# pass treats the limb as planted.  An ankle sits higher above the sole than a
 # wrist sits above the palm, so the two thresholds differ.
 FOOT_FLOOR_THRESHOLD = 0.18
 HAND_FLOOR_THRESHOLD = 0.12
@@ -381,6 +381,32 @@ HAND_FLOOR_THRESHOLD = 0.12
 # A joint this far below the floor is already penetrating it.  Leveling such
 # a bone could push its far end further down instead of fixing it.
 _FLOOR_EPSILON = 1.0e-4
+
+
+def grounded_contacts(
+    heights: Mapping[str, float],
+    thresholds: Mapping[str, float],
+) -> tuple:
+    """The floor a pose rests on and the limbs that touch it.
+
+    `heights` maps every candidate - a foot, a hand or a toe - onto the
+    height of its head, and `thresholds` onto how far above the floor it
+    still counts as grounded.  The floor is *not* the rest floor of the rig:
+    a wheel pose or a side plank rests on a mat while the pelvis stays near
+    its standing height, so the floor of a pose is its own lowest contact.  A
+    limb no further than its threshold above that contact is grounded.
+    Returns ``(pose_floor, {grounded names})``; an empty input is
+    ``(None, set())``.
+    """
+    if not heights:
+        return None, set()
+    pose_floor = min(float(value) for value in heights.values())
+    grounded = {
+        name
+        for name, height in heights.items()
+        if float(height) <= pose_floor + float(thresholds.get(name, 0.0))
+    }
+    return pose_floor, grounded
 
 
 def floor_level_direction(vector, height: float, floor: float, threshold: float):

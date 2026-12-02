@@ -422,15 +422,22 @@ def _source_chains(source_rig: dict) -> dict:
     }
 
 
-# The source bones whose targets are leveled when they are planted on the
-# floor, and the height above the rest floor at which they still count as
-# planted.  The foot bone runs ankle->toe and the hand bone runs wrist->
-# knuckles, so leveling their forward axis lays the sole or the palm flat.
+# The source bones whose targets are leveled when they rest on the floor, and
+# the height above the pose floor at which they still count as grounded.  The
+# foot bone runs ankle->toe and the hand bone runs wrist->knuckles, so
+# leveling their forward axis lays the sole or the palm flat.
 _FLATTEN_SOURCES = {
     "foot.L": rigs.FOOT_FLOOR_THRESHOLD,
     "foot.R": rigs.FOOT_FLOOR_THRESHOLD,
     "wrist.L": rigs.HAND_FLOOR_THRESHOLD,
     "wrist.R": rigs.HAND_FLOOR_THRESHOLD,
+}
+
+# A grounded foot also levels the toe it owns, so the forefoot and the toes
+# rest flat on the floor instead of pitching down over its edge.
+_TOE_OF_FOOT = {
+    "foot.L": "toe2-1.L",
+    "foot.R": "toe2-1.R",
 }
 
 
@@ -472,31 +479,68 @@ def _flatten_bone(armature, pb, direction) -> bool:
 
 
 def _flatten_to_floor(armature, primary: dict) -> int:
-    """Levels the hands and feet that are planted on the rest floor.
+    """Levels the hands, feet and toes that rest on the floor of the pose.
 
     `primary` maps every driven target bone onto the source bone that drives
-    it.  Only the targets of ``foot.L/R`` and ``wrist.L/R`` are considered.
-    A limb whose joint is above its threshold is airborne and keeps the pose
-    the retargeter produced; a joint already below the floor is left alone
-    because leveling it could lower the far end further.  Returns the number
+    it.  The floor is not the rest floor of the rig: a wheel pose or a side
+    plank rests on the mat while the pelvis stays near its standing height,
+    so the floor of a pose is its own lowest hand or foot contact.  A limb no
+    further than its threshold above that contact is grounded, and its
+    forward axis is laid horizontal without changing its heading.  A grounded
+    foot levels the toe it owns as well, so the forefoot rests flat.  An
+    airborne limb keeps the pose the retargeter produced.  Returns the number
     of bones that were leveled.
     """
-    ground = rigs.rest_floor(armature.data.bones)
+    targets_of: dict = {}
+    for target, source in primary.items():
+        targets_of.setdefault(source, []).append(target)
+
+    # Every candidate contact: the driven foot/hand and the height of its head.
+    contacts: dict = {}
+    for source, threshold in _FLATTEN_SOURCES.items():
+        for target in targets_of.get(source, ()):
+            pb = armature.pose.bones.get(target)
+            if pb is not None:
+                contacts[target] = (source, float(pb.head.z), threshold)
+
+    pose_floor, grounded = rigs.grounded_contacts(
+        {target: data[1] for target, data in contacts.items()},
+        {target: data[2] for target, data in contacts.items()},
+    )
+    if pose_floor is None:
+        return 0
+
     flattened = 0
-    for target in sorted(primary):
-        threshold = _FLATTEN_SOURCES.get(primary[target])
-        if threshold is None:
+    for target, (source, _height, threshold) in contacts.items():
+        if target not in grounded:
             continue
         pb = armature.pose.bones.get(target)
         if pb is None:
             continue
+
         direction = rigs.floor_level_direction(
-            pb.tail - pb.head, pb.head.z, ground, threshold
+            pb.tail - pb.head, pb.head.z, pose_floor, threshold
         )
-        if direction is None:
-            continue
-        if _flatten_bone(armature, pb, direction):
+        if direction is not None and _flatten_bone(armature, pb, direction):
             flattened += 1
+
+        # The grounded foot lays its toe flat too.  The toe head moved with
+        # the foot, so read its height after the foot was leveled.
+        toe_source = _TOE_OF_FOOT.get(source)
+        if toe_source is None:
+            continue
+        for toe_target in targets_of.get(toe_source, ()):
+            toe_pb = armature.pose.bones.get(toe_target)
+            if toe_pb is None:
+                continue
+            toe_direction = rigs.floor_level_direction(
+                toe_pb.tail - toe_pb.head,
+                toe_pb.head.z,
+                pose_floor,
+                rigs.FOOT_FLOOR_THRESHOLD,
+            )
+            if toe_direction is not None and _flatten_bone(armature, toe_pb, toe_direction):
+                flattened += 1
     return flattened
 
 
@@ -713,11 +757,13 @@ def apply_pose(
         if not changed:
             break
 
-    if flatten_to_floor:
-        _flatten_to_floor(armature, primary)
-
     if apply_root_height and root_translation is not None:
         _apply_root_height(armature, float(root_translation[2]))
+
+    # Level the grounded limbs after the height is set, so the root height
+    # cannot move a grounded limb out from under the contact it was judged on.
+    if flatten_to_floor:
+        _flatten_to_floor(armature, primary)
 
     return applied
 
