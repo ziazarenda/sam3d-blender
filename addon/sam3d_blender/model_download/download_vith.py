@@ -47,7 +47,7 @@ def verify_existing(path: Path, expected_bytes: int, expected_sha256: str) -> bo
 def download_file(url: str, dest: Path, expected_bytes: int, expected_sha256: str) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "sam3d-makehuman-downloader/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "sam3d-downloader/1.0"})
 
     hasher = hashlib.sha256()
     total = 0

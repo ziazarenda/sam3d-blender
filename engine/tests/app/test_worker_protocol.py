@@ -4,7 +4,7 @@
 Drives the persistent worker over its stdin/stdout pipes:
 
     ready -> ping -> infer -> malformed line -> failing infer
-          -> infer (base64 + makehuman) -> shutdown
+          -> infer (base64 + pose) -> shutdown
 
 and asserts that every request is answered, that failures come back as
 error responses instead of killing the worker, and that the worker exits
@@ -147,7 +147,7 @@ def run_scenario(binary: str, bundle: str, manifest: str, image: str, log) -> No
                 if not isinstance(value, (int, float)) or not 0.0 <= value <= 1.0:
                     raise TestFailure(f"confidence outside [0, 1]: {value}")
         if first.get("pose") is not None:
-            raise TestFailure("pose must be null when makehuman was not requested")
+            raise TestFailure("pose must be null when pose was not requested")
         timing = first.get("timing_ms") or {}
         if "backbone" not in timing or "total" not in timing:
             raise TestFailure(f"timing_ms lacks frame phases: {sorted(timing)}")
@@ -168,12 +168,12 @@ def run_scenario(binary: str, bundle: str, manifest: str, image: str, log) -> No
         if not (failed.get("error") or {}).get("message"):
             raise TestFailure(f"failing infer lacks an error message: {failed}")
 
-        # 6. infer from a base64 payload, requesting the MPFB2 pose document
+        # 6. infer from a base64 payload, requesting the default-rig pose document
         send({
             "id": 6,
             "op": "infer",
             "image_b64": base64.b64encode(image_bytes).decode("ascii"),
-            "options": {"makehuman": True},
+            "options": {"pose": True},
         })
         second = exchange(REQUEST_TIMEOUT, "the base64 infer")
         if second.get("ok") is not True or second.get("id") != 6:

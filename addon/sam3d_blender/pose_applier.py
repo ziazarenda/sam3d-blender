@@ -1,6 +1,6 @@
 """Applies a SAM 3D pose to a Blender armature.
 
-The ``sam3d-cli`` retargeter works in the MakeHuman frame and emits, for
+The ``sam3d-cli`` retargeter works in the source frame and emits, for
 every bone, a *world frame delta*: the rotation that takes the neutral
 orientation of the joint to the predicted one,
 
@@ -12,11 +12,11 @@ rest orientation of the bone,
 
     world_pose = delta * rest
 
-When the target rig is not the MakeHuman rig, the direction of the bone
+When the target rig is not the source rig, the direction of the bone
 still comes from the *source* rig because that is the rig the delta is
 relative to.  A target bone that stands for a chain of source bones follows
 the chain's chord, even when the two rigs rest in different poses - a Rigify
-human in the T-pose and a MakeHuman in the A-pose, for example.
+human in the T-pose and a source rig in the A-pose, for example.
 
 The source rig only supplies that direction.  The roll around it remains the
 roll of the target bone, because the roll of a bone is a convention of its
@@ -24,7 +24,7 @@ rig and the mesh is bound to the target rig.  Mixing the two conventions
 twists the mesh around the joint it belongs to.
 
 A delta alone cannot describe every source segment.  The foot is a chain of
-several MHR joints, and the MakeHuman rest chord of a bone is not the neutral
+several MHR joints, and the source rest chord of a bone is not the neutral
 direction of the MHR joint it stands for either.  An estimation therefore
 carries the predicted joint coordinates as well (see
 :func:`rigs.source_directions`), and the distal bones are aimed at the exact
@@ -41,7 +41,7 @@ so the basis that produces the wanted world orientation is
 The parent rest matrix matters: without it every bone whose rest orientation
 differs from its parent's is rotated by the difference, which twists the
 whole body.  The bone names are translated through a rig preset (see
-:mod:`rigs`), so the same code drives a MakeHuman armature, a Rigify armature
+:mod:`rigs`), so the same code drives a source armature, a Rigify armature
 or a custom one.
 """
 
@@ -74,7 +74,7 @@ def _masked_sources(pose_data: dict) -> set:
     parent's world rotation into it.  Feeding that rotation to the target
     bone would still swing it, because the target's own rest direction
     differs from the source's - a Rigify foot does not point where the
-    MakeHuman foot points.  Such a bone is therefore left out of the pose
+    source foot points.  Such a bone is therefore left out of the pose
     altogether and the target keeps its rest angle, which is what "masked"
     has to mean for every rig.
 
@@ -101,7 +101,7 @@ def _masked_sources(pose_data: dict) -> set:
 
 
 def _source_depths(pose_data: dict) -> dict:
-    """Depth of every source bone in the MakeHuman hierarchy."""
+    """Depth of every source bone in the source hierarchy."""
     parents = pose_data.get("bone_parents") or {}
     rotations = pose_data.get("bone_world_rotations") or {}
 
@@ -261,7 +261,7 @@ def _predict_chord(base: Matrix, chain: list, positions: dict, deltas: dict) -> 
     keeping the target's own roll.  For a chain of one bone - and for a
     chain whose delta is the whole story anyway - ``S`` is the identity and
     the matrix comes back unchanged, which is what keeps the Rigify and
-    MakeHuman behaviour byte for byte the same.
+    source behaviour byte for byte the same.
     """
     delta = deltas.get(chain[-1])
     if delta is None:
@@ -316,7 +316,7 @@ def _source_rest_matrices(
     A target bone that stands for a chain of source bones is swung to the
     direction of the chain's *chord*: the direction from the head of the
     first bone of the chain to the tail of the last one.  A Rigify FK
-    control spans a whole limb segment while MakeHuman splits that segment
+    control spans a whole limb segment while the source splits that segment
     over two bones, so the control follows the chord and not the direction
     of the lower bone, which is bent in the rest pose.
 
@@ -325,7 +325,7 @@ def _source_rest_matrices(
     direction: the mesh is bound to the target rig and follows its bones,
     so the roll of the source rig must not be mixed in.  The two rigs roll
     their bones very differently - the shoulder of the Rigify rig is rolled
-    89 degrees against the shoulder of MakeHuman - and taking the roll of
+    89 degrees against the shoulder of the source rig - and taking the roll of
     the source would wind the mesh around the shoulder joint, which pinches
     it as soon as the arm is raised.
 
@@ -369,7 +369,7 @@ def _source_rest_matrices(
             base = _predict_chord(base, chain, positions, deltas)
 
         # The exact pose of the source segment beats both the rest chord and
-        # the predicted chord: the MakeHuman chord is not the neutral
+        # the predicted chord: the source chord is not the neutral
         # direction of the MHR joint, and the foot is a chain of joints that
         # one delta cannot bend.  A segment that carries no exact direction -
         # the torso, the neck and the head - keeps the behaviour above.
@@ -391,7 +391,7 @@ def _source_chains(source_rig: dict) -> dict:
 
     `source_rig` carries the bone mapping, the hierarchy of the source rig,
     and optional anatomical segment chains (`segments`) so split bones on a
-    MakeHuman target aim along the same segment chord as single-control rigs.
+    source target aim along the same segment chord as single-control rigs.
     """
     mapping = source_rig.get("mapping") or {}
     depths = source_rig.get("depths") or {}

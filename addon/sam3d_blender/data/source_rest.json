@@ -445,7 +445,7 @@
    0.896531
   ]
  },
- "description": "Armature space rest orientations of the MakeHuman reference rig (MPFB2 standard rig), as w,x,y,z quaternions, and the head and tail of every bone.",
+ "description": "Armature space rest orientations of the reference source rig (MPFB2 standard rig), as w,x,y,z quaternions, and the head and tail of every bone.",
  "positions": {
   "clavicle.L": [
    [

@@ -1,4 +1,4 @@
-#include "retargeting/makehuman/default_rig_retargeter.hpp"
+#include "retargeting/default_rig/default_rig_retargeter.hpp"
 #include "sam3d/mhr_runtime.hpp"
 #include "sam3d/model_manifest.hpp"
 
@@ -30,8 +30,8 @@ namespace
         }
     }
 
-    const retargeting::makehuman::MakeHumanBonePose& find_bone(
-        const retargeting::makehuman::MakeHumanPose& pose,
+    const retargeting::default_rig::DefaultBonePose& find_bone(
+        const retargeting::default_rig::DefaultPose& pose,
         const std::string& name
     )
     {
@@ -63,7 +63,7 @@ int main(int argc, char** argv)
 {
     if (argc != 2)
     {
-        std::cerr << "Usage: makehuman_retarget_test <manifest.json>" << std::endl;
+        std::cerr << "Usage: default_rig_retarget_test <manifest.json>" << std::endl;
         return 2;
     }
 
@@ -72,7 +72,7 @@ int main(int argc, char** argv)
     // failing the whole suite.
     if (!std::filesystem::exists(argv[1]))
     {
-        std::cout << "Skipping makehuman retarget test: "
+        std::cout << "Skipping default-rig retarget test: "
                   << argv[1] << " is missing "
                   << "(run `pixi run download-body` to enable it)" << std::endl;
         return 0;
@@ -91,12 +91,12 @@ int main(int argc, char** argv)
         }
         std::vector<float> joint_coords(sam3d::kMhrJointCount * 3, 0.0f);
 
-        // 1. Neutral pose -> every MakeHuman bone must have identity local and world rotation
-        const auto neutral_pose = retargeting::makehuman::retarget_mhr_to_makehuman_default(
+        // 1. Neutral pose -> every source bone must have identity local and world rotation
+        const auto neutral_pose = retargeting::default_rig::retarget_mhr_to_default_rig(
             global_rots, joint_coords, manifest
         );
         if (neutral_pose.bones.size() != 38)
-            throw std::runtime_error("Expected 38 MakeHuman default body bones");
+            throw std::runtime_error("Expected 38 default-rig body bones");
 
         for (const auto& bone : neutral_pose.bones)
         {
@@ -105,7 +105,7 @@ int main(int argc, char** argv)
         }
 
         // 2. +90 deg world rotation around MHR +X on l_uparm (joint 75)
-        //    -> MakeHuman upperarm01.L rotates +90 deg around +X; upperarm02.L local remains identity
+        //    -> the source upperarm01.L rotates +90 deg around +X; upperarm02.L local remains identity
         const std::array<float, 9> rx90{
             1.0f,  0.0f,  0.0f,
             0.0f,  0.0f, -1.0f,
@@ -116,7 +116,7 @@ int main(int argc, char** argv)
             global_rots[75 * 9 + k] = rot_arm[k];
 
         // 3. +90 deg world rotation around MHR +Y (up) on c_head (joint 113)
-        //    -> MakeHuman head rotates +90 deg around +Z (up)
+        //    -> source head rotates +90 deg around +Z (up)
         const std::array<float, 9> ry90{
              0.0f, 0.0f, 1.0f,
              0.0f, 1.0f, 0.0f,
@@ -126,7 +126,7 @@ int main(int argc, char** argv)
         for (std::size_t k = 0; k < 9; ++k)
             global_rots[113 * 9 + k] = rot_head[k];
 
-        const auto posed = retargeting::makehuman::retarget_mhr_to_makehuman_default(
+        const auto posed = retargeting::default_rig::retarget_mhr_to_default_rig(
             global_rots, joint_coords, manifest
         );
 
@@ -147,7 +147,7 @@ int main(int argc, char** argv)
             "head local"
         );
 
-        const auto json_pose = retargeting::makehuman::to_mpfb_pose_json(posed);
+        const auto json_pose = retargeting::default_rig::to_default_pose_json(posed);
         if (json_pose.at("skeleton_type") != "default" ||
             json_pose.at("bone_rotations").size() != 38)
         {
@@ -162,11 +162,11 @@ int main(int argc, char** argv)
             for (std::size_t k = 0; k < 9; ++k)
                 full_rots[j * 9 + k] = neutral[k];
         }
-        const auto neutral_hands = retargeting::makehuman::retarget_mhr_to_makehuman_default(
+        const auto neutral_hands = retargeting::default_rig::retarget_mhr_to_default_rig(
             full_rots, joint_coords, manifest, true
         );
         if (neutral_hands.bones.size() != 76)
-            throw std::runtime_error("Expected 76 MakeHuman default body+hand bones");
+            throw std::runtime_error("Expected 76 default-rig body+hand bones");
         for (const auto& bone : neutral_hands.bones)
         {
             expect_quat_close(bone.local_quat_wxyz, {1.0f, 0.0f, 0.0f, 0.0f}, bone.name.c_str());
@@ -176,7 +176,7 @@ int main(int argc, char** argv)
         const auto rot_idx = mat3_mul(rx90, manifest.neutral_rotations.at(92));
         for (std::size_t k = 0; k < 9; ++k)
             full_rots[92 * 9 + k] = rot_idx[k];
-        const auto posed_hands = retargeting::makehuman::retarget_mhr_to_makehuman_default(
+        const auto posed_hands = retargeting::default_rig::retarget_mhr_to_default_rig(
             full_rots, joint_coords, manifest, true
         );
         expect_quat_close(
@@ -193,7 +193,7 @@ int main(int argc, char** argv)
         const auto rot_idx2 = mat3_mul(rx90, manifest.neutral_rotations.at(93));
         for (std::size_t k = 0; k < 9; ++k)
             full_rots[93 * 9 + k] = rot_idx2[k];
-        const auto posed_rigid = retargeting::makehuman::retarget_mhr_to_makehuman_default(
+        const auto posed_rigid = retargeting::default_rig::retarget_mhr_to_default_rig(
             full_rots, joint_coords, manifest, true
         );
         expect_quat_close(
@@ -225,7 +225,7 @@ int main(int argc, char** argv)
         half_jc[4 * 3 + 1] = 1.8f;   // l_foot offscreen
         half_jc[8 * 3 + 1] = 1.9f;   // l_ball offscreen
 
-        retargeting::makehuman::VisibilityOptions vis;
+        retargeting::default_rig::VisibilityOptions vis;
         vis.check_visibility = true;
         vis.mask_offscreen = true;
         vis.image_width = 1000;
@@ -233,7 +233,7 @@ int main(int argc, char** argv)
         vis.focal_length = 1000.0f;
         vis.pred_cam_t = {0.0f, 0.0f, 2.0f};
 
-        const auto half_pose = retargeting::makehuman::retarget_mhr_to_makehuman_default(
+        const auto half_pose = retargeting::default_rig::retarget_mhr_to_default_rig(
             half_rots, half_jc, manifest, false, vis
         );
         if (!half_pose.offscreen_masked)
@@ -253,12 +253,12 @@ int main(int argc, char** argv)
             "masked lowerleg01.L reset to identity"
         );
 
-        std::cout << "MakeHuman retarget tests passed" << std::endl;
+        std::cout << "Default-rig retarget tests passed" << std::endl;
         return 0;
     }
     catch (const std::exception& error)
     {
-        std::cerr << "MakeHuman retarget test failed: " << error.what() << std::endl;
+        std::cerr << "Default-rig retarget test failed: " << error.what() << std::endl;
         return 1;
     }
 }

@@ -1,4 +1,4 @@
-#include "retargeting/makehuman/default_rig_retargeter.hpp"
+#include "retargeting/default_rig/default_rig_retargeter.hpp"
 #include "sam3d/mhr_runtime.hpp"
 
 #include <algorithm>
@@ -8,7 +8,7 @@
 #include <string>
 #include <unordered_map>
 
-namespace retargeting::makehuman
+namespace retargeting::default_rig
 {
     namespace
     {
@@ -219,13 +219,13 @@ namespace retargeting::makehuman
             });
         }
 
-        constexpr Mat3 kMhrToMakeHumanBasis{
+        constexpr Mat3 kMhrToSourceBasis{
             1.0f,  0.0f,  0.0f,
             0.0f,  0.0f, -1.0f,
             0.0f,  1.0f,  0.0f
         };
 
-        Mat3 mhr_delta_to_mh_world(
+        Mat3 mhr_delta_to_source_world(
             std::span<const float> pred_global_rots,
             const sam3d::ModelManifest& manifest,
             int mhr_joint
@@ -247,8 +247,8 @@ namespace retargeting::makehuman
 
             const Mat3 delta_mhr = mat3_mul_transpose(pred, it->second);
             return mat3_mul_transpose(
-                mat3_mul(kMhrToMakeHumanBasis, delta_mhr),
-                kMhrToMakeHumanBasis
+                mat3_mul(kMhrToSourceBasis, delta_mhr),
+                kMhrToSourceBasis
             );
         }
 
@@ -300,7 +300,7 @@ namespace retargeting::makehuman
         return visible;
     }
 
-    MakeHumanPose retarget_mhr_to_makehuman_default(
+    DefaultPose retarget_mhr_to_default_rig(
         std::span<const float> pred_global_rots,
         std::span<const float> pred_joint_coords,
         const sam3d::ModelManifest& manifest,
@@ -319,38 +319,38 @@ namespace retargeting::makehuman
             return joint_vis[static_cast<std::size_t>(j)];
         };
 
-        auto mh_world = [&](int j)
+        auto src_world = [&](int j)
         {
-            return mhr_delta_to_mh_world(pred_global_rots, manifest, j);
+            return mhr_delta_to_source_world(pred_global_rots, manifest, j);
         };
 
-        const Mat3 r_root = mh_world(kMhrRoot);
-        const Mat3 r_sp0 = mh_world(kMhrSpine0);
-        const Mat3 r_sp1 = mh_world(kMhrSpine1);
-        const Mat3 r_sp2 = mh_world(kMhrSpine2);
-        const Mat3 r_sp3 = mh_world(kMhrSpine3);
-        const Mat3 r_neck = mh_world(kMhrNeck);
-        const Mat3 r_head = mh_world(kMhrHead);
+        const Mat3 r_root = src_world(kMhrRoot);
+        const Mat3 r_sp0 = src_world(kMhrSpine0);
+        const Mat3 r_sp1 = src_world(kMhrSpine1);
+        const Mat3 r_sp2 = src_world(kMhrSpine2);
+        const Mat3 r_sp3 = src_world(kMhrSpine3);
+        const Mat3 r_neck = src_world(kMhrNeck);
+        const Mat3 r_head = src_world(kMhrHead);
 
-        const Mat3 r_lclav = mh_world(kMhrLClavicle);
-        const Mat3 r_luparm = mh_world(kMhrLUparm);
-        const Mat3 r_llowarm = mh_world(kMhrLLowarm);
-        const Mat3 r_lwrist = mh_world(kMhrLWrist);
+        const Mat3 r_lclav = src_world(kMhrLClavicle);
+        const Mat3 r_luparm = src_world(kMhrLUparm);
+        const Mat3 r_llowarm = src_world(kMhrLLowarm);
+        const Mat3 r_lwrist = src_world(kMhrLWrist);
 
-        const Mat3 r_rclav = mh_world(kMhrRClavicle);
-        const Mat3 r_ruparm = mh_world(kMhrRUparm);
-        const Mat3 r_rlowarm = mh_world(kMhrRLowarm);
-        const Mat3 r_rwrist = mh_world(kMhrRWrist);
+        const Mat3 r_rclav = src_world(kMhrRClavicle);
+        const Mat3 r_ruparm = src_world(kMhrRUparm);
+        const Mat3 r_rlowarm = src_world(kMhrRLowarm);
+        const Mat3 r_rwrist = src_world(kMhrRWrist);
 
-        const Mat3 r_lupleg = mh_world(kMhrLUpleg);
-        const Mat3 r_llowleg = mh_world(kMhrLLowleg);
-        const Mat3 r_lfoot = mh_world(kMhrLFoot);
-        const Mat3 r_lball = mh_world(kMhrLBall);
+        const Mat3 r_lupleg = src_world(kMhrLUpleg);
+        const Mat3 r_llowleg = src_world(kMhrLLowleg);
+        const Mat3 r_lfoot = src_world(kMhrLFoot);
+        const Mat3 r_lball = src_world(kMhrLBall);
 
-        const Mat3 r_rupleg = mh_world(kMhrRUpleg);
-        const Mat3 r_rlowleg = mh_world(kMhrRLowleg);
-        const Mat3 r_rfoot = mh_world(kMhrRFoot);
-        const Mat3 r_rball = mh_world(kMhrRBall);
+        const Mat3 r_rupleg = src_world(kMhrRUpleg);
+        const Mat3 r_rlowleg = src_world(kMhrRLowleg);
+        const Mat3 r_rfoot = src_world(kMhrRFoot);
+        const Mat3 r_rball = src_world(kMhrRBall);
 
         const bool l_uparm_vis = j_vis(kMhrLUparm) || j_vis(kMhrLLowarm);
         const bool l_lowarm_vis = j_vis(kMhrLLowarm) || j_vis(kMhrLWrist);
@@ -429,45 +429,45 @@ namespace retargeting::makehuman
         if (include_hands)
         {
             const std::array<BoneDef, 38> hand_defs{{
-                {"finger1-1.L",   "wrist.L",       mh_world(kMhrLThumb1),  l_wrist_vis && j_vis(kMhrLThumb1), true},
-                {"finger1-2.L",   "finger1-1.L",   mh_world(kMhrLThumb2),  l_wrist_vis && j_vis(kMhrLThumb2), true},
-                {"finger1-3.L",   "finger1-2.L",   mh_world(kMhrLThumb3),  l_wrist_vis && j_vis(kMhrLThumb3), true},
+                {"finger1-1.L",   "wrist.L",       src_world(kMhrLThumb1),  l_wrist_vis && j_vis(kMhrLThumb1), true},
+                {"finger1-2.L",   "finger1-1.L",   src_world(kMhrLThumb2),  l_wrist_vis && j_vis(kMhrLThumb2), true},
+                {"finger1-3.L",   "finger1-2.L",   src_world(kMhrLThumb3),  l_wrist_vis && j_vis(kMhrLThumb3), true},
                 {"metacarpal1.L", "wrist.L",       r_lwrist,               l_wrist_vis, true},
-                {"finger2-1.L",   "metacarpal1.L", mh_world(kMhrLIndex1),  l_wrist_vis && j_vis(kMhrLIndex1), true},
-                {"finger2-2.L",   "finger2-1.L",   mh_world(kMhrLIndex2),  l_wrist_vis && j_vis(kMhrLIndex2), true},
-                {"finger2-3.L",   "finger2-2.L",   mh_world(kMhrLIndex3),  l_wrist_vis && j_vis(kMhrLIndex3), true},
+                {"finger2-1.L",   "metacarpal1.L", src_world(kMhrLIndex1),  l_wrist_vis && j_vis(kMhrLIndex1), true},
+                {"finger2-2.L",   "finger2-1.L",   src_world(kMhrLIndex2),  l_wrist_vis && j_vis(kMhrLIndex2), true},
+                {"finger2-3.L",   "finger2-2.L",   src_world(kMhrLIndex3),  l_wrist_vis && j_vis(kMhrLIndex3), true},
                 {"metacarpal2.L", "wrist.L",       r_lwrist,               l_wrist_vis, true},
-                {"finger3-1.L",   "metacarpal2.L", mh_world(kMhrLMiddle1), l_wrist_vis && j_vis(kMhrLMiddle1), true},
-                {"finger3-2.L",   "finger3-1.L",   mh_world(kMhrLMiddle2), l_wrist_vis && j_vis(kMhrLMiddle2), true},
-                {"finger3-3.L",   "finger3-2.L",   mh_world(kMhrLMiddle3), l_wrist_vis && j_vis(kMhrLMiddle3), true},
+                {"finger3-1.L",   "metacarpal2.L", src_world(kMhrLMiddle1), l_wrist_vis && j_vis(kMhrLMiddle1), true},
+                {"finger3-2.L",   "finger3-1.L",   src_world(kMhrLMiddle2), l_wrist_vis && j_vis(kMhrLMiddle2), true},
+                {"finger3-3.L",   "finger3-2.L",   src_world(kMhrLMiddle3), l_wrist_vis && j_vis(kMhrLMiddle3), true},
                 {"metacarpal3.L", "wrist.L",       r_lwrist,               l_wrist_vis, true},
-                {"finger4-1.L",   "metacarpal3.L", mh_world(kMhrLRing1),   l_wrist_vis && j_vis(kMhrLRing1), true},
-                {"finger4-2.L",   "finger4-1.L",   mh_world(kMhrLRing2),   l_wrist_vis && j_vis(kMhrLRing2), true},
-                {"finger4-3.L",   "finger4-2.L",   mh_world(kMhrLRing3),   l_wrist_vis && j_vis(kMhrLRing3), true},
-                {"metacarpal4.L", "wrist.L",       mh_world(kMhrLPinky0),  l_wrist_vis, true},
-                {"finger5-1.L",   "metacarpal4.L", mh_world(kMhrLPinky1),  l_wrist_vis && j_vis(kMhrLPinky1), true},
-                {"finger5-2.L",   "finger5-1.L",   mh_world(kMhrLPinky2),  l_wrist_vis && j_vis(kMhrLPinky2), true},
-                {"finger5-3.L",   "finger5-2.L",   mh_world(kMhrLPinky3),  l_wrist_vis && j_vis(kMhrLPinky3), true},
+                {"finger4-1.L",   "metacarpal3.L", src_world(kMhrLRing1),   l_wrist_vis && j_vis(kMhrLRing1), true},
+                {"finger4-2.L",   "finger4-1.L",   src_world(kMhrLRing2),   l_wrist_vis && j_vis(kMhrLRing2), true},
+                {"finger4-3.L",   "finger4-2.L",   src_world(kMhrLRing3),   l_wrist_vis && j_vis(kMhrLRing3), true},
+                {"metacarpal4.L", "wrist.L",       src_world(kMhrLPinky0),  l_wrist_vis, true},
+                {"finger5-1.L",   "metacarpal4.L", src_world(kMhrLPinky1),  l_wrist_vis && j_vis(kMhrLPinky1), true},
+                {"finger5-2.L",   "finger5-1.L",   src_world(kMhrLPinky2),  l_wrist_vis && j_vis(kMhrLPinky2), true},
+                {"finger5-3.L",   "finger5-2.L",   src_world(kMhrLPinky3),  l_wrist_vis && j_vis(kMhrLPinky3), true},
 
-                {"finger1-1.R",   "wrist.R",       mh_world(kMhrRThumb1),  r_wrist_vis && j_vis(kMhrRThumb1), true},
-                {"finger1-2.R",   "finger1-1.R",   mh_world(kMhrRThumb2),  r_wrist_vis && j_vis(kMhrRThumb2), true},
-                {"finger1-3.R",   "finger1-2.R",   mh_world(kMhrRThumb3),  r_wrist_vis && j_vis(kMhrRThumb3), true},
+                {"finger1-1.R",   "wrist.R",       src_world(kMhrRThumb1),  r_wrist_vis && j_vis(kMhrRThumb1), true},
+                {"finger1-2.R",   "finger1-1.R",   src_world(kMhrRThumb2),  r_wrist_vis && j_vis(kMhrRThumb2), true},
+                {"finger1-3.R",   "finger1-2.R",   src_world(kMhrRThumb3),  r_wrist_vis && j_vis(kMhrRThumb3), true},
                 {"metacarpal1.R", "wrist.R",       r_rwrist,               r_wrist_vis, true},
-                {"finger2-1.R",   "metacarpal1.R", mh_world(kMhrRIndex1),  r_wrist_vis && j_vis(kMhrRIndex1), true},
-                {"finger2-2.R",   "finger2-1.R",   mh_world(kMhrRIndex2),  r_wrist_vis && j_vis(kMhrRIndex2), true},
-                {"finger2-3.R",   "finger2-2.R",   mh_world(kMhrRIndex3),  r_wrist_vis && j_vis(kMhrRIndex3), true},
+                {"finger2-1.R",   "metacarpal1.R", src_world(kMhrRIndex1),  r_wrist_vis && j_vis(kMhrRIndex1), true},
+                {"finger2-2.R",   "finger2-1.R",   src_world(kMhrRIndex2),  r_wrist_vis && j_vis(kMhrRIndex2), true},
+                {"finger2-3.R",   "finger2-2.R",   src_world(kMhrRIndex3),  r_wrist_vis && j_vis(kMhrRIndex3), true},
                 {"metacarpal2.R", "wrist.R",       r_rwrist,               r_wrist_vis, true},
-                {"finger3-1.R",   "metacarpal2.R", mh_world(kMhrRMiddle1), r_wrist_vis && j_vis(kMhrRMiddle1), true},
-                {"finger3-2.R",   "finger3-1.R",   mh_world(kMhrRMiddle2), r_wrist_vis && j_vis(kMhrRMiddle2), true},
-                {"finger3-3.R",   "finger3-2.R",   mh_world(kMhrRMiddle3), r_wrist_vis && j_vis(kMhrRMiddle3), true},
+                {"finger3-1.R",   "metacarpal2.R", src_world(kMhrRMiddle1), r_wrist_vis && j_vis(kMhrRMiddle1), true},
+                {"finger3-2.R",   "finger3-1.R",   src_world(kMhrRMiddle2), r_wrist_vis && j_vis(kMhrRMiddle2), true},
+                {"finger3-3.R",   "finger3-2.R",   src_world(kMhrRMiddle3), r_wrist_vis && j_vis(kMhrRMiddle3), true},
                 {"metacarpal3.R", "wrist.R",       r_rwrist,               r_wrist_vis, true},
-                {"finger4-1.R",   "metacarpal3.R", mh_world(kMhrRRing1),   r_wrist_vis && j_vis(kMhrRRing1), true},
-                {"finger4-2.R",   "finger4-1.R",   mh_world(kMhrRRing2),   r_wrist_vis && j_vis(kMhrRRing2), true},
-                {"finger4-3.R",   "finger4-2.R",   mh_world(kMhrRRing3),   r_wrist_vis && j_vis(kMhrRRing3), true},
-                {"metacarpal4.R", "wrist.R",       mh_world(kMhrRPinky0),  r_wrist_vis, true},
-                {"finger5-1.R",   "metacarpal4.R", mh_world(kMhrRPinky1),  r_wrist_vis && j_vis(kMhrRPinky1), true},
-                {"finger5-2.R",   "finger5-1.R",   mh_world(kMhrRPinky2),  r_wrist_vis && j_vis(kMhrRPinky2), true},
-                {"finger5-3.R",   "finger5-2.R",   mh_world(kMhrRPinky3),  r_wrist_vis && j_vis(kMhrRPinky3), true}
+                {"finger4-1.R",   "metacarpal3.R", src_world(kMhrRRing1),   r_wrist_vis && j_vis(kMhrRRing1), true},
+                {"finger4-2.R",   "finger4-1.R",   src_world(kMhrRRing2),   r_wrist_vis && j_vis(kMhrRRing2), true},
+                {"finger4-3.R",   "finger4-2.R",   src_world(kMhrRRing3),   r_wrist_vis && j_vis(kMhrRRing3), true},
+                {"metacarpal4.R", "wrist.R",       src_world(kMhrRPinky0),  r_wrist_vis, true},
+                {"finger5-1.R",   "metacarpal4.R", src_world(kMhrRPinky1),  r_wrist_vis && j_vis(kMhrRPinky1), true},
+                {"finger5-2.R",   "finger5-1.R",   src_world(kMhrRPinky2),  r_wrist_vis && j_vis(kMhrRPinky2), true},
+                {"finger5-3.R",   "finger5-2.R",   src_world(kMhrRPinky3),  r_wrist_vis && j_vis(kMhrRPinky3), true}
             }};
             defs.insert(defs.end(), hand_defs.begin(), hand_defs.end());
         }
@@ -476,7 +476,7 @@ namespace retargeting::makehuman
         const float ry = pred_joint_coords[kMhrRoot * 3 + 1];
         const float rz = pred_joint_coords[kMhrRoot * 3 + 2];
 
-        MakeHumanPose pose;
+        DefaultPose pose;
         pose.skeleton_type = "default";
         pose.root_translation = {rx, -rz, -ry};
         pose.offscreen_masked = visibility.check_visibility && visibility.mask_offscreen;
@@ -513,7 +513,7 @@ namespace retargeting::makehuman
                 ? effective_world
                 : mat3_transpose_mul(parent_world, effective_world);
 
-            MakeHumanBonePose bp;
+            DefaultBonePose bp;
             bp.name = def.name;
             bp.parent = def.parent;
             bp.local_quat_wxyz = mat3_to_quat_wxyz(local_rot);
@@ -525,7 +525,7 @@ namespace retargeting::makehuman
         return pose;
     }
 
-    nlohmann::json to_mpfb_pose_json(const MakeHumanPose& pose)
+    nlohmann::json to_default_pose_json(const DefaultPose& pose)
     {
         nlohmann::json bone_rotations = nlohmann::json::object();
         nlohmann::json bone_world_rotations = nlohmann::json::object();

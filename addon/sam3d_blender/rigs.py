@@ -1,7 +1,7 @@
 """Bone name presets and resolution for the pose applier.
 
-``sam3d-cli`` retargets the SAM 3D Body estimate onto the MakeHuman / MPFB2
-default rig and emits bone names such as ``upperarm01.L`` or ``spine04``.  A
+``sam3d-cli`` retargets the SAM 3D Body estimate onto the default rig
+and emits bone names such as ``upperarm01.L`` or ``spine04``.  A
 different rig needs a translation table, which this module provides:
 
 ``rigify``
@@ -24,8 +24,8 @@ import pathlib
 import re
 from typing import Iterable, Mapping
 
-# The bones emitted by the MakeHuman retargeter.
-MAKEHUMAN_BONES = (
+# The bones emitted by the default-rig retargeter.
+SOURCE_BONES = (
     "root",
     "spine01", "spine02", "spine03", "spine04", "spine05",
     "neck01", "neck02", "neck03", "head",
@@ -57,7 +57,7 @@ MAKEHUMAN_BONES = (
 # mechanism bones; MPFB2's Rigify rig and Blender 4.x use plain names.
 _RIGIFY_PREFIXES = ("DEF-", "ORG-", "MCH-")
 
-# The MakeHuman torso from the pelvis up: the root, the five spine bones
+# The source torso from the pelvis up: the root, the five spine bones
 # (spine05 is the lowest one), the three neck bones and the head.
 TORSO_CHAIN = (
     "root",
@@ -78,12 +78,12 @@ SOURCE_SPINE = ("spine05", "spine04", "spine03", "spine02", "spine01")
 #
 # The controls of a limb are the FK controls.  One FK control spans a whole
 # anatomical segment - ``upper_arm_fk`` reaches from the shoulder to the
-# wrist - while MakeHuman splits the same segment over two bones
+# wrist - while the source splits the same segment over two bones
 # (``upperarm01`` + ``upperarm02``).  The retargeter emits the same world
 # rotation for both bones of a segment, so both of them are mapped onto the
 # single control of that segment.
 #
-# The table lists the MakeHuman bones of a segment and the candidate names of
+# The table lists the source bones of a segment and the candidate names of
 # the control that drives it; the first candidate that exists in the rig wins.
 _RIGIFY_SEGMENTS = {
     "clavicle": (("clavicle", "shoulder01"), ("shoulder", "clavicle")),
@@ -123,7 +123,7 @@ _RIGIFY_FINGERS = {
 # sits on the floor with its head at z=0, and a rotation written there swings
 # the whole character about the floor - a lean of forty degrees throws the
 # pelvis a quarter of a metre down and buries the feet.  The Rigify ``torso``
-# control has its head exactly where the MakeHuman root has its own, so the
+# control has its head exactly where the source root has its own, so the
 # source root drives ``torso`` and ``root`` is left alone; a rig without a
 # torso control falls back to ``root``.
 _RIGIFY_TORSO = {
@@ -137,12 +137,12 @@ _RIGIFY_TORSO = {
 # The chains the spine controls can be built from, best first.
 _RIGIFY_SPINE_CHAINS = ("tweak_spine", "spine_fk", "spine")
 
-# The rest orientations and bone positions of the reference MakeHuman rig,
-# written by tools/export_makehuman_rest.py.  The deltas of the retargeter
+# The rest orientations and bone positions of the reference source rig,
+# written by tools/export_source_rest.py.  The deltas of the retargeter
 # are relative to these orientations, so a rig that rests in a different pose
-# than MakeHuman - a Rigify human in the T-pose for example - uses the source
+# than the source rig - a Rigify human in the T-pose for example - uses the source
 # bone positions to follow the source directions while keeping its own roll.
-_REST_DATA = pathlib.Path(__file__).with_name("data") / "makehuman_rest.json"
+_REST_DATA = pathlib.Path(__file__).with_name("data") / "source_rest.json"
 
 # The reference rig above is MPFB2's default_no_toes rig, which does not have
 # the two toe bones emitted by the retargeter.  Their rest positions live in
@@ -150,7 +150,7 @@ _REST_DATA = pathlib.Path(__file__).with_name("data") / "makehuman_rest.json"
 # ``toe_fk`` control aims along the same forefoot direction as the source
 # toes.
 _TOE_REST_DATA = (
-    pathlib.Path(__file__).with_name("data") / "makehuman_toes.json"
+    pathlib.Path(__file__).with_name("data") / "source_toes.json"
 )
 
 # The anatomical segments of the source skeleton.
@@ -159,11 +159,11 @@ _TOE_REST_DATA = (
 # of the body: the clavicle and the shoulder bone, the two bones of an upper
 # arm, the two bones of a thigh and so on.  The retargeter emits the *same*
 # world rotation for every bone of a segment, because the MHR skeleton has
-# one joint where the MakeHuman rig has two bones.
+# one joint where the source rig has two bones.
 #
 # A target rig represents a segment either with a single bone - the Rigify
 # ``upper_arm_fk`` control spans a whole segment - or with every bone of it,
-# which is what the MakeHuman source rig does.  The table below lists the
+# which is what the source rig does.  The table below lists the
 # source bones of every segment; the target bones are the ones those sources
 # are mapped onto, so the same table serves every target rig and every rig can
 # represent a segment the way it likes.
@@ -190,7 +190,7 @@ SEGMENT_CHAINS = {
 #
 # A world delta is relative to the neutral orientation of one MHR joint, so
 # it only describes a direction exactly when the bone points at that joint's
-# own child.  Two things break that: the MakeHuman rest chord of a bone is
+# own child.  Two things break that: the source rest chord of a bone is
 # not the neutral direction of the MHR joint it stands for, and the foot is a
 # chain of four MHR joints whose bend a single joint rotation cannot hold.
 # The predicted joint coordinates are the exact pose, so the direction of
@@ -198,9 +198,9 @@ SEGMENT_CHAINS = {
 #
 # Values are the head and tail joint of the anatomical segment, in the MHR
 # numbering of ``default_rig_retargeter.cpp``.  Both bones of a two-bone
-# MakeHuman segment name the same pair, and foot and toe share the
+# source segment name the same pair, and foot and toe share the
 # ankle->ball chord because MHR has no separate toe-tip joint.  Torso, neck
-# and head are left out: their MakeHuman bones are interpolated between MHR
+# and head are left out: their source bones are interpolated between MHR
 # joints, so a single joint pair does not describe them.
 _DIRECTION_JOINTS = {
     "clavicle.L": (74, 75),
@@ -230,10 +230,10 @@ _DIRECTION_JOINTS = {
     "foot.R": (20, 24),
     "toe2-1.R": (20, 24),
     # The phalanges.  MHR numbers the three joints of a finger from the
-    # metacarpophalangeal joint outwards, and every MakeHuman finger bone
+    # metacarpophalangeal joint outwards, and every source finger bone
     # spans one of those joints to the next: the joint of ``finger*-1`` to
     # the joint of ``finger*-2``, and so on.  The last bone ends at the
-    # fingertip joint, which has no MakeHuman bone of its own.  The thumb is
+    # fingertip joint, which has no source bone of its own.  The thumb is
     # modelled with three bones like the other fingers, so it uses the same
     # pattern.  The joint numbering is the one of ``default_rig_retargeter``
     # and ``body_model.lbs``; the green keypoint overlay maps
@@ -273,7 +273,7 @@ _DIRECTION_JOINTS = {
 
 
 def source_directions(joints) -> dict:
-    """The exact direction of every source bone, in the MakeHuman frame.
+    """The exact direction of every source bone, in the source frame.
 
     `joints` is the flat ``x, y, z`` sequence of the engine's
     ``pred_joint_coords`` for one person.  The engine predicts those joints in
@@ -330,9 +330,9 @@ def source_directions(joints) -> dict:
 
 
 # The bones whose rest orientation is a convention of the rig instead of an
-# anatomical direction.  The root bone of the MakeHuman rig lies flat at the
+# anatomical direction.  The root bone of the source rig lies flat at the
 # pelvis and points forward while the Rigify root stands upright, and the
-# MakeHuman pelvis points sideways while the Rigify hips point backwards:
+# source pelvis points sideways while the Rigify hips point backwards:
 # the direction of those bones says nothing about the body.  Their deltas are
 # global rotations, so they are applied to the rest orientation of the
 # target rig.
@@ -493,13 +493,13 @@ def global_positions() -> dict:
 
 
 def source_rig_data() -> dict:
-    """The reference MakeHuman rig: rest orientations and bone positions.
+    """The reference source rig: rest orientations and bone positions.
 
     Returns ``{"orientations": {bone: (w, x, y, z)},
     "positions": {bone: ((hx, hy, hz), (tx, ty, tz))},
     "segments": {segment: (source bone, ...)}}``.  The deltas of the
     retargeter are relative to the rest orientations of that rig.  A rig that
-    rests in a different pose than MakeHuman - a Rigify human in the T-pose
+    rests in a different pose than the source rig - a Rigify human in the T-pose
     for example - uses the source bone positions to follow the source
     directions while preserving the target rig's roll convention.
 
@@ -683,14 +683,14 @@ def _distribute_chain(source_chain: list, target_chain: list) -> dict:
 
 
 def _rigify_mapping(source_bones: list, target_bones: list) -> dict:
-    """Maps the MakeHuman bones onto the controls of a Rigify rig.
+    """Maps the source bones onto the controls of a Rigify rig.
 
-    The spine is matched by position, not by name: MakeHuman counts its
+    The spine is matched by position, not by name: the source rig counts its
     spine bones from the neck down (``spine01`` is the top one) while Rigify
     counts them from the pelvis up (``spine`` is the bottom one), so a plain
     name table turns the torso upside down.
 
-    The limbs are matched by segment: both MakeHuman bones of a segment go
+    The limbs are matched by segment: both source bones of a segment go
     to the single FK control that drives that segment.
     """
     available = set(target_bones)
@@ -739,7 +739,7 @@ def _rigify_mapping(source_bones: list, target_bones: list) -> dict:
                 if source in source_bones:
                     mapping[source] = target
 
-    # The pelvis bones of MakeHuman drive the hips control of Rigify.
+    # The pelvis bones of the source rig drive the hips control of Rigify.
     for source in ("pelvis.L", "pelvis.R"):
         if source in source_bones and "hips" in available:
             mapping[source] = "hips"
@@ -801,7 +801,7 @@ def _auto_mapping(source_bones: Iterable[str], target_bones: Iterable[str]) -> d
 # The proximal bones of the five toes of one foot, innermost toe first.
 #
 # The retargeter emits a single toe bone - ``toe2-1`` - which is the bone
-# that lifts the forefoot.  A MakeHuman source rig with toes has one proximal
+# that lifts the forefoot.  A source rig with toes has one proximal
 # bone per toe, and driving only the second one would leave the other four at
 # rest while a Rigify rig moves the whole forefoot block with its ``toe_fk``
 # control.  Mapping the single source bone onto every toe bone the target has
@@ -875,17 +875,17 @@ def suggest_bone_map(target_bones: Iterable[str], preset: str = "rigify") -> dic
 
     if preset and preset != "custom":
         try:
-            suggested.update(resolve(preset, MAKEHUMAN_BONES, target_bones))
+            suggested.update(resolve(preset, SOURCE_BONES, target_bones))
         except ValueError:  # pragma: no cover - a broken custom map
             pass
 
     for source, target in _expand_forefoot(
-        _auto_mapping(MAKEHUMAN_BONES, target_bones), target_bones
+        _auto_mapping(SOURCE_BONES, target_bones), target_bones
     ).items():
         suggested.setdefault(source, target)
 
     template: dict = {}
-    for source in MAKEHUMAN_BONES:
+    for source in SOURCE_BONES:
         value = suggested.get(source, source)
         if isinstance(value, (list, tuple)):
             value = list(value)

@@ -67,7 +67,7 @@ add_library(sam3d_core STATIC
     engine/src/face/face_detector.cpp
     engine/src/face/face_landmarker.cpp
     engine/src/face/face_pipeline.cpp
-    engine/src/retargeting/makehuman/default_rig_retargeter.cpp
+    engine/src/retargeting/default_rig/default_rig_retargeter.cpp
 )
 target_include_directories(sam3d_core PUBLIC engine/src)
 target_include_directories(sam3d_core SYSTEM PRIVATE third_party/stb)
@@ -183,11 +183,11 @@ if(BUILD_TESTING)
         PASS_REGULAR_EXPRESSION "\"mouthSmileLeft\""
     )
 
-    add_executable(makehuman_retarget_test engine/tests/retargeting/makehuman_retarget_test.cpp)
-    target_link_libraries(makehuman_retarget_test PRIVATE sam3d_core)
+    add_executable(default_rig_retarget_test engine/tests/retargeting/default_rig_retarget_test.cpp)
+    target_link_libraries(default_rig_retarget_test PRIVATE sam3d_core)
     add_test(
-        NAME makehuman_retarget
-        COMMAND makehuman_retarget_test
+        NAME default_rig_retarget
+        COMMAND default_rig_retarget_test
             ${CMAKE_CURRENT_SOURCE_DIR}/models/sam3d-body-vith/metadata/manifest.json
     )
 
