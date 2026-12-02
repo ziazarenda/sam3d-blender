@@ -498,6 +498,41 @@ def test_rigify_preset_does_not_drive_deform_bones() -> None:
     check(not mapping, "the Rigify preset must not map onto mechanism bones")
 
 
+def test_rigify_maps_every_source_but_the_metacarpals() -> None:
+    """The Rigify preset covers every source bone except the metacarpals.
+
+    A generated Rigify hand has one rigid palm control in front of the whole
+    metacarpal chain and no per-metacarpal control, so the four metacarpals of
+    each hand have nothing to drive.  The retargeter gives all of them the
+    wrist rotation anyway, so the hand control already carries that motion.
+    """
+    targets = []
+    for candidates in rigs._RIGIFY_TORSO.values():
+        targets.extend(candidates)
+    targets += ["torso", "root", "hips", "neck", "head"]
+    for family in ("spine", "tweak_spine", "spine_fk"):
+        targets.append(family)
+        targets += [f"{family}.{index:03d}" for index in range(1, 5)]
+    for _segment, (_stems, candidates) in rigs._RIGIFY_SEGMENTS.items():
+        for side in ("L", "R"):
+            targets.extend(f"{name}.{side}" for name in candidates)
+    for _stem, candidates in rigs._RIGIFY_FINGERS.items():
+        for side in ("L", "R"):
+            targets.extend(f"{name}.{side}" for name in candidates)
+
+    mapping = rigs.resolve("rigify", rigs.SOURCE_BONES, targets, "")
+    metacarpals = {
+        f"metacarpal{index}.{side}"
+        for index in (1, 2, 3, 4)
+        for side in ("L", "R")
+    }
+    unmapped = {name for name in rigs.SOURCE_BONES if name not in mapping}
+    check(
+        unmapped == metacarpals,
+        f"only the metacarpals have no Rigify control, got {sorted(unmapped)}",
+    )
+
+
 def test_source_rig_data() -> None:
     """The reference source rig has to be complete enough to place bones.
 

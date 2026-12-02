@@ -1020,6 +1020,16 @@ CROSS_RIG_SEGMENTS = (
         ("spine02", "spine01"),
         ("spine.003", "spine.004"),
     ),
+    (
+        "neck",
+        ("neck01", "neck02", "neck03"),
+        ("neck",),
+    ),
+    (
+        "head",
+        ("head",),
+        ("head",),
+    ),
 )
 
 # The tolerance of the comparison.  The two rigs are different subdivisions
@@ -1840,6 +1850,32 @@ def test_face_application(face_path: str) -> None:
         )
 
     bpy.data.objects.remove(mesh, do_unlink=True)
+
+    # Every ARKit name - including the neutral coefficient - maps one to one
+    # onto a shape key of the same name, with no coefficient left unmatched.
+    exact_data = bpy.data.meshes.new("SAM3DTestFaceExact")
+    exact = bpy.data.objects.new("SAM3DTestFaceExact", exact_data)
+    bpy.context.collection.objects.link(exact)
+    exact.shape_key_add(name="Basis")
+    for name in face_applier.BLENDSHAPE_NAMES:
+        if name == "Basis":
+            continue
+        exact.shape_key_add(name=name).value = 0.0
+
+    report = face_applier.apply_blendshapes(exact, scores)
+    check(
+        report["matched"] == len(face_applier.BLENDSHAPE_NAMES),
+        f"expected {len(face_applier.BLENDSHAPE_NAMES)} matches, "
+        f"got {report['matched']}",
+    )
+    check(not report["unmatched"], f"unmatched blendshapes: {report['unmatched']}")
+    worst = 0.0
+    for name in face_applier.BLENDSHAPE_NAMES:
+        block = exact.data.shape_keys.key_blocks[name]
+        expected = max(0.0, min(1.0, float(scores.get(name, 0.0))))
+        worst = max(worst, abs(block.value - expected))
+    check(worst < 1e-6, f"a blendshape value is off by {worst:.8f}")
+    bpy.data.objects.remove(exact, do_unlink=True)
 
 
 def test_face_two_step_workflow(face_path: str) -> None:

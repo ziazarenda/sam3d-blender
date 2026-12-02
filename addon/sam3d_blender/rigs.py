@@ -116,6 +116,14 @@ _RIGIFY_FINGERS = {
     "finger5-3": ("f_pinky.03", "pinky_03"),
 }
 
+# The eight ``metacarpal1..4.L/R`` sources are the only ones with no Rigify
+# target.  A generated Rigify hand has one rigid palm in front of the whole
+# metacarpal chain and no per-metacarpal control, and the retargeter gives
+# every metacarpal the wrist rotation anyway (they all carry ``r_lwrist``), so
+# the ``hand_fk`` control already moves the palm with them.  Mapping them onto
+# ``hand_fk`` instead would widen the hand's chord with four different finger
+# directions and tilt its roll by up to ~1.3 degrees, so they are left out.
+
 # The controls of the spine, the neck and the head.
 #
 # The source ``root`` bone is the pelvis frame: its head sits at the pelvis,
