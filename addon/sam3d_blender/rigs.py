@@ -4,22 +4,16 @@
 default rig and emits bone names such as ``upperarm01.L`` or ``spine04``.  A
 different rig needs a translation table, which this module provides:
 
-``makehuman``
-    The identity mapping.  A MakeHuman or MPFB2 default armature already uses
-    these names.
 ``rigify``
     The control bones of a Rigify human rig.  The deform bones of a Rigify
     rig are driven by constraints, so they cannot be posed directly; the
     controls in front of them have to be moved instead.
-``mixamo``
-    The ``mixamorig:*`` bones used by MPFB2's Mixamo rigs and by standard
-    Mixamo FBX imports.  MakeHuman's two-bone limb segments are mapped onto
-    Mixamo's single arm and leg bones.
-``auto``
-    Name based matching that ignores case and the ``.``/``-``/``_``
-    separators, plus a small alias table for the common naming styles.
 ``custom``
     A JSON mapping supplied by the user, ``{"source": "target", ...}``.
+
+Name based matching - ignoring case and the ``.``/``-``/``_`` separators,
+plus a small alias table for the common naming styles - is still used to
+pre-fill a custom map, but it is not a preset of its own.
 """
 
 from __future__ import annotations
@@ -56,46 +50,6 @@ MAKEHUMAN_BONES = (
     "finger3-1.R", "finger3-2.R", "finger3-3.R",
     "finger4-1.R", "finger4-2.R", "finger4-3.R",
     "finger5-1.R", "finger5-2.R", "finger5-3.R",
-)
-
-# MPFB2's Mixamo rigs and standard Mixamo FBX imports use this namespace.
-MIXAMO_PREFIX = "mixamorig:"
-
-# The 52 bones shared by MPFB2's "Mixamo" and "Mixamo (unity extensions)"
-# rigs.  The Unity rig adds root, breast, face and buttock bones around this
-# core skeleton; those extras have no MakeHuman counterpart and stay idle.
-MIXAMO_CORE_BONES = (
-    "mixamorig:Hips",
-    "mixamorig:Spine", "mixamorig:Spine1", "mixamorig:Spine2",
-    "mixamorig:Neck", "mixamorig:Head",
-    "mixamorig:LeftShoulder", "mixamorig:LeftArm",
-    "mixamorig:LeftForeArm", "mixamorig:LeftHand",
-    "mixamorig:RightShoulder", "mixamorig:RightArm",
-    "mixamorig:RightForeArm", "mixamorig:RightHand",
-    "mixamorig:LeftUpLeg", "mixamorig:LeftLeg",
-    "mixamorig:LeftFoot", "mixamorig:LeftToeBase",
-    "mixamorig:RightUpLeg", "mixamorig:RightLeg",
-    "mixamorig:RightFoot", "mixamorig:RightToeBase",
-    "mixamorig:LeftHandThumb1", "mixamorig:LeftHandThumb2",
-    "mixamorig:LeftHandThumb3",
-    "mixamorig:LeftHandIndex1", "mixamorig:LeftHandIndex2",
-    "mixamorig:LeftHandIndex3",
-    "mixamorig:LeftHandMiddle1", "mixamorig:LeftHandMiddle2",
-    "mixamorig:LeftHandMiddle3",
-    "mixamorig:LeftHandRing1", "mixamorig:LeftHandRing2",
-    "mixamorig:LeftHandRing3",
-    "mixamorig:LeftHandPinky1", "mixamorig:LeftHandPinky2",
-    "mixamorig:LeftHandPinky3",
-    "mixamorig:RightHandThumb1", "mixamorig:RightHandThumb2",
-    "mixamorig:RightHandThumb3",
-    "mixamorig:RightHandIndex1", "mixamorig:RightHandIndex2",
-    "mixamorig:RightHandIndex3",
-    "mixamorig:RightHandMiddle1", "mixamorig:RightHandMiddle2",
-    "mixamorig:RightHandMiddle3",
-    "mixamorig:RightHandRing1", "mixamorig:RightHandRing2",
-    "mixamorig:RightHandRing3",
-    "mixamorig:RightHandPinky1", "mixamorig:RightHandPinky2",
-    "mixamorig:RightHandPinky3",
 )
 
 # Rigify prefixes the bones it generates.  Blender 5.x uses "DEF-" for the
@@ -162,15 +116,6 @@ _RIGIFY_FINGERS = {
     "finger5-3": ("f_pinky.03", "pinky_03"),
 }
 
-# MakeHuman finger number -> Mixamo finger name.
-_MIXAMO_FINGERS = {
-    1: "Thumb",
-    2: "Index",
-    3: "Middle",
-    4: "Ring",
-    5: "Pinky",
-}
-
 # The controls of the spine, the neck and the head.
 #
 # The source ``root`` bone is the pelvis frame: its head sits at the pelvis,
@@ -202,10 +147,10 @@ _REST_DATA = pathlib.Path(__file__).with_name("data") / "makehuman_rest.json"
 # The reference rig above is MPFB2's default_no_toes rig, which does not have
 # the two toe bones emitted by the retargeter.  Their rest positions live in
 # this overlay and are merged into the shared source data, so the Rigify
-# ``toe_fk`` control and Mixamo's ``ToeBase`` aim along the same forefoot
-# direction as the MakeHuman toes.
+# ``toe_fk`` control aims along the same forefoot direction as the source
+# toes.
 _TOE_REST_DATA = (
-    pathlib.Path(__file__).with_name("data") / "makehuman_mixamo_toes.json"
+    pathlib.Path(__file__).with_name("data") / "makehuman_toes.json"
 )
 
 # The anatomical segments of the source skeleton.
@@ -217,17 +162,17 @@ _TOE_REST_DATA = (
 # one joint where the MakeHuman rig has two bones.
 #
 # A target rig represents a segment either with a single bone - the Rigify
-# ``upper_arm_fk`` control and the Mixamo ``LeftArm`` bone both span a whole
-# segment - or with every bone of it, which is what the MakeHuman rig does.
-# The table below lists the source bones of every segment; the target bones
-# are the ones those sources are mapped onto, so the same table serves every
-# preset and every rig can represent a segment the way it likes.
+# ``upper_arm_fk`` control spans a whole segment - or with every bone of it,
+# which is what the MakeHuman source rig does.  The table below lists the
+# source bones of every segment; the target bones are the ones those sources
+# are mapped onto, so the same table serves every target rig and every rig can
+# represent a segment the way it likes.
 #
 # The chain of a segment is what the bone of a target rig follows: the chord
 # from the head of the first bone of the segment to the tail of the last one.
-# A MakeHuman bone therefore aims at the chord of its segment exactly like
-# the single control of a Rigify or Mixamo rig, so the three presets end up
-# with the same world space directions.
+# A source bone therefore aims at the chord of its segment exactly like the
+# single control of a Rigify rig, so every target ends up with the same world
+# space directions.
 SEGMENT_CHAINS = {
     "clavicle.L": ("clavicle.L", "shoulder01.L"),
     "clavicle.R": ("clavicle.R", "shoulder01.R"),
@@ -396,15 +341,13 @@ _GLOBAL_SOURCE_BONES = ("root", "pelvis.L", "pelvis.R")
 # The bone that carries the predicted pelvis height.  It is a global control
 # with no parent, so a world space offset can be written into its location
 # without the parent's orientation getting in the way.
-ROOT_HEIGHT_CARRIERS = ("root", "mixamorig:Hips")
+ROOT_HEIGHT_CARRIERS = ("root",)
 
 # The bone whose head *is* the pelvis.  The retargeter reports the height of
-# the pelvis joint, so the offset is measured from this bone: MakeHuman's
-# ``root`` sits there, the Rigify ``root`` control sits on the floor (and has
-# no length at all) while the Rigify ``torso`` control sits exactly where
-# MakeHuman's root does, and Mixamo has no ``root`` bone at all - its ``Hips``
-# bone is the pelvis.
-ROOT_HEIGHT_REFERENCES = ("root", "torso", "mixamorig:Hips")
+# the pelvis joint, so the offset is measured from this bone: the Rigify
+# ``root`` control sits on the floor (and has no length at all) while the
+# Rigify ``torso`` control sits exactly where the pelvis is.
+ROOT_HEIGHT_REFERENCES = ("root", "torso")
 
 # How far above the floor of the rig a pelvis has to be.  A bone at this
 # height is standing on the floor rather than in the body, so its own
@@ -417,9 +360,9 @@ def rest_floor(bones) -> float:
     """The lowest point of the rig in its rest pose.
 
     The floor of a rig is not the origin of the file: Blender's Rigify
-    human stands on z=0 while MPFB2 builds its Mixamo rig around the hips,
-    with its feet a good 80 cm below the origin.  Everything that has to
-    know where the ground is uses this, not the origin.
+    human stands on z=0 while a rig built around its hips can have its feet
+    a good 80 cm below the origin.  Everything that has to know where the
+    ground is uses this, not the origin.
     """
     lowest = None
     for bone in bones or ():
@@ -492,8 +435,6 @@ def root_height_carrier(bones) -> str | None:
     return None
 
 _source_rest_cache: dict | None = None
-_makehuman_rest_cache: dict | None = None
-_mixamo_rest_cache: dict | None = None
 _global_position_cache: dict | None = None
 
 
@@ -579,9 +520,9 @@ def source_rig_data() -> dict:
                 orientations[name] = tuple(float(value) for value in values)
 
         # The reference rig is the no_toes variant, but the retargeter emits
-        # toe2-1.L/R and every preset aims that bone: Rigify at its toe_fk
-        # control, Mixamo at ToeBase.  The positions of the rig with toes go
-        # in as well, so all of them follow the same forefoot direction.
+        # toe2-1.L/R and the Rigify preset aims that bone at its toe_fk
+        # control.  The positions of the rig with toes go in as well, so the
+        # control follows the same forefoot direction.
         positions = _collect_positions(data)
         positions.update(_collect_positions(_load_rest_data(_TOE_REST_DATA)))
 
@@ -592,61 +533,6 @@ def source_rig_data() -> dict:
         }
 
     return _source_rest_cache
-
-
-def makehuman_source_rig_data() -> dict:
-    """The reference MakeHuman rig with the segment chains and the chord
-    prediction switched on.
-
-    The MakeHuman rig keeps every bone of an anatomical segment, so its
-    bones are aimed at the chord of their segment - the same direction the
-    single control of a Rigify or Mixamo rig follows.  Without that the
-    shoulder and the thigh of a MakeHuman character would point twenty and
-    fourteen degrees away from the reference rig.
-    """
-    global _makehuman_rest_cache
-    if _makehuman_rest_cache is None:
-        source = source_rig_data()
-        _makehuman_rest_cache = {
-            "orientations": dict(source.get("orientations") or {}),
-            "positions": dict(source.get("positions") or {}),
-            "segments": dict(source.get("segments") or {}),
-            "predicted_chord": True,
-        }
-
-    return {
-        "orientations": dict(_makehuman_rest_cache["orientations"]),
-        "positions": dict(_makehuman_rest_cache["positions"]),
-        "segments": dict(_makehuman_rest_cache["segments"]),
-        "predicted_chord": bool(_makehuman_rest_cache["predicted_chord"]),
-    }
-
-
-def mixamo_source_rig_data() -> dict:
-    """The MakeHuman source rig with Mixamo's chord prediction switched on.
-
-    A Mixamo target bone covers a whole segment where MakeHuman splits that
-    segment over several bones, so its direction has to come from the posed
-    chord of the whole chain and not from the rotation of the deepest source
-    bone alone.  The Rigify preset does not ask for that; see
-    :func:`pose_applier._source_rest_matrices`.
-    """
-    global _mixamo_rest_cache
-    if _mixamo_rest_cache is None:
-        source = source_rig_data()
-        _mixamo_rest_cache = {
-            "orientations": dict(source.get("orientations") or {}),
-            "positions": dict(source.get("positions") or {}),
-            "segments": dict(source.get("segments") or {}),
-            "predicted_chord": True,
-        }
-
-    return {
-        "orientations": dict(_mixamo_rest_cache["orientations"]),
-        "positions": dict(_mixamo_rest_cache["positions"]),
-        "segments": dict(_mixamo_rest_cache["segments"]),
-        "predicted_chord": bool(_mixamo_rest_cache["predicted_chord"]),
-    }
 
 
 # Source stem -> target stem, used by the auto matcher.
@@ -873,93 +759,6 @@ def _rigify_mapping(source_bones: list, target_bones: list) -> dict:
     return mapping
 
 
-def detect_preset(target_bones: Iterable[str]) -> str | None:
-    """Returns the preset implied by the target bone names, if any.
-
-    MPFB2's Mixamo rigs and standard Mixamo FBX imports both use the
-    ``mixamorig:`` namespace.  A single bone with that prefix is enough to
-    identify the rig; some importers add or omit unrelated extra bones.
-    """
-    for name in target_bones:
-        if name.startswith(MIXAMO_PREFIX):
-            return "mixamo"
-    return None
-
-
-def effective_preset(preset: str, target_bones: Iterable[str]) -> str:
-    """Returns the preset that will actually be used for a target rig."""
-    if preset == "auto":
-        return detect_preset(target_bones) or preset
-    return preset
-
-
-def _mixamo_mapping(source_bones: Iterable[str], target_bones: Iterable[str]) -> dict:
-    """Maps MakeHuman bones onto the ``mixamorig:*`` skeleton.
-
-    Mixamo has one bone for an arm or leg segment where MakeHuman has two.
-    Both source bones therefore point at the same Mixamo bone: the pose
-    applier uses their chord and the deeper source bone's world rotation.
-    """
-    source_bones = set(source_bones)
-    available = set(target_bones)
-    mapping: dict = {}
-
-    def add(source: str, target: str) -> None:
-        if source in source_bones and target in available:
-            mapping[source] = target
-
-    # The torso.  Mixamo's three spine bones stand for MakeHuman's five
-    # spine bones, so every source bone of a segment points at the Mixamo
-    # bone of that segment: a gap would leave the dropped bone's rotation
-    # out of the chord and fold the mesh where the two halves meet.  The
-    # chains are read shallowest first (see pose_applier._source_chains),
-    # so the order of these calls does not matter.
-    #
-    # A segment has to end where Mixamo's bone ends, though.  Mixamo's neck
-    # runs 1.4136 -> 1.4693 m, which is MakeHuman's neck01 + neck02
-    # (1.4136 -> 1.4813), and its head bone starts at 1.4640, inside
-    # MakeHuman's neck03.  Giving all three neck bones to the short Mixamo
-    # neck instead hangs 10 cm of forward leaning MakeHuman neck on a 5.6 cm
-    # bone and creases the mesh across the neck at zero deltas, so neck03
-    # follows the head.
-    add("root", "mixamorig:Hips")
-    add("spine05", "mixamorig:Spine")
-    add("spine04", "mixamorig:Spine")
-    add("spine03", "mixamorig:Spine")
-    add("spine02", "mixamorig:Spine1")
-    add("spine01", "mixamorig:Spine2")
-    add("neck01", "mixamorig:Neck")
-    add("neck02", "mixamorig:Neck")
-    add("neck03", "mixamorig:Head")
-    add("head", "mixamorig:Head")
-
-    for side, mixamo_side in (("L", "Left"), ("R", "Right")):
-        add(f"clavicle.{side}", f"mixamorig:{mixamo_side}Shoulder")
-        add(f"shoulder01.{side}", f"mixamorig:{mixamo_side}Shoulder")
-
-        add(f"upperarm01.{side}", f"mixamorig:{mixamo_side}Arm")
-        add(f"upperarm02.{side}", f"mixamorig:{mixamo_side}Arm")
-        add(f"lowerarm01.{side}", f"mixamorig:{mixamo_side}ForeArm")
-        add(f"lowerarm02.{side}", f"mixamorig:{mixamo_side}ForeArm")
-        add(f"wrist.{side}", f"mixamorig:{mixamo_side}Hand")
-
-        add(f"upperleg01.{side}", f"mixamorig:{mixamo_side}UpLeg")
-        add(f"upperleg02.{side}", f"mixamorig:{mixamo_side}UpLeg")
-        add(f"lowerleg01.{side}", f"mixamorig:{mixamo_side}Leg")
-        add(f"lowerleg02.{side}", f"mixamorig:{mixamo_side}Leg")
-        add(f"foot.{side}", f"mixamorig:{mixamo_side}Foot")
-        add(f"toe2-1.{side}", f"mixamorig:{mixamo_side}ToeBase")
-
-        for finger, mixamo_finger in _MIXAMO_FINGERS.items():
-            for segment in (1, 2, 3):
-                add(
-                    f"finger{finger}-{segment}.{side}",
-                    f"mixamorig:{mixamo_side}Hand{mixamo_finger}{segment}",
-                )
-
-    return mapping
-
-
 def _auto_mapping(source_bones: Iterable[str], target_bones: Iterable[str]) -> dict:
     """Matches bones by name, ignoring case, separators and side spelling."""
     by_normalized: dict[str, str] = {}
@@ -1002,12 +801,11 @@ def _auto_mapping(source_bones: Iterable[str], target_bones: Iterable[str]) -> d
 # The proximal bones of the five toes of one foot, innermost toe first.
 #
 # The retargeter emits a single toe bone - ``toe2-1`` - which is the bone
-# that lifts the forefoot.  A MakeHuman rig with toes has one proximal bone
-# per toe, and driving only the second one would leave the other four at
+# that lifts the forefoot.  A MakeHuman source rig with toes has one proximal
+# bone per toe, and driving only the second one would leave the other four at
 # rest while a Rigify rig moves the whole forefoot block with its ``toe_fk``
-# control and Mixamo moves its whole ``ToeBase``.  Mapping the single source
-# bone onto every toe bone the target has makes the forefoot move as a unit
-# on every preset.
+# control.  Mapping the single source bone onto every toe bone the target has
+# makes the forefoot move as a unit.
 _FOREFOOT_TOES = ("toe1-1", "toe2-1", "toe3-1", "toe4-1", "toe5-1")
 
 
@@ -1056,22 +854,11 @@ def resolve(
     if preset == "rigify":
         return _rigify_mapping(source_bones, target_bones)
 
-    if preset == "mixamo":
-        return _mixamo_mapping(source_bones, target_bones)
-
-    if preset == "auto":
-        detected = detect_preset(target_bones)
-        if detected == "mixamo":
-            return _mixamo_mapping(source_bones, target_bones)
-        return _expand_forefoot(_auto_mapping(source_bones, target_bones), target_bones)
-
-    # "makehuman": the identity mapping.
-    available = set(target_bones)
-    mapping = {source: source for source in source_bones if source in available}
-    return _expand_forefoot(mapping, target_bones)
+    # An unknown preset maps nothing; the caller reports the empty map.
+    return {}
 
 
-def suggest_bone_map(target_bones: Iterable[str], preset: str = "auto") -> dict:
+def suggest_bone_map(target_bones: Iterable[str], preset: str = "rigify") -> dict:
     """A starting point for a custom bone map.
 
     The result maps every source bone the retargeter emits onto the target
@@ -1092,7 +879,9 @@ def suggest_bone_map(target_bones: Iterable[str], preset: str = "auto") -> dict:
         except ValueError:  # pragma: no cover - a broken custom map
             pass
 
-    for source, target in resolve("auto", MAKEHUMAN_BONES, target_bones).items():
+    for source, target in _expand_forefoot(
+        _auto_mapping(MAKEHUMAN_BONES, target_bones), target_bones
+    ).items():
         suggested.setdefault(source, target)
 
     template: dict = {}
@@ -1120,10 +909,7 @@ def enable_fk(armature) -> int:
 
 
 PRESET_ITEMS = (
-    ("makehuman", "MakeHuman / MPFB2", "The default MakeHuman rig, names match exactly"),
-    ("mixamo", "Mixamo", "MPFB2 Mixamo and standard mixamorig:* rigs"),
     ("rigify", "Rigify (FK)", "The control bones of a Rigify human rig"),
-    ("auto", "Auto detect", "Match bone names ignoring case and separators"),
     ("custom", "Custom map", "A JSON object mapping source bone names to rig bones"),
 )
 

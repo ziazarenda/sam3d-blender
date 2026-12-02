@@ -192,11 +192,9 @@ The panel keeps a fixed order:
 7. **Target Rig & Mapping**,
 8. **Apply Pose** and **Reset Pose**.
 
-Bone names are translated through a rig preset: **MakeHuman / MPFB2** (the
-default, exact match), **Mixamo**, **Rigify (FK)**, **Auto detect** (ignores
-case and separators) or **Custom map** (a JSON object).  Shape key names are
-matched by name and through a table of common aliases; a custom map is
-available too.
+Bone names are translated through a rig preset: **Rigify (FK)** (the default)
+or **Custom map** (a JSON object).  Shape key names are matched by name and
+through a table of common aliases; a custom map is available too.
 
 ### The custom maps
 
@@ -218,7 +216,7 @@ into a text block - it lists every source bone and the target bone that most
 likely belongs to it - and assigns it to the field at the same time.  The
 template is derived from the bones of the selected armature and from the shape
 keys of the selected mesh, so it is a good starting point for a rig the
-presets do not know.
+Rigify preset does not know.
 
 ### The Rigify preset
 
@@ -240,20 +238,12 @@ by the mechanism.  The preset therefore drives the controls in front of them.
   T-pose - then ends up in the same world orientation as the MakeHuman rig.
   The reference data is written by `tools/export_makehuman_rest.py`.
 
-The MakeHuman preset keeps every bone of the MakeHuman rig - no control is
-substituted for a bone - but the bones of an anatomical segment now aim at
-the chord of that segment, exactly like the single control of a Rigify or
-Mixamo rig.  The bend *inside* a segment (between `upperleg01` and
-`upperleg02`, between `clavicle` and `shoulder01`) therefore disappears,
-while the bend *between* two segments (the knee, the shoulder) is untouched:
-the reference photograph keeps its 82° knee on the MakeHuman rig as well.
-
 ### One segment, one direction
 
 A rig is free to split an anatomical segment over as many bones as it likes:
-MakeHuman has `upperarm01` and `upperarm02`, Rigify has a single
-`upper_arm_fk` control, Mixamo a single `mixamorig:LeftArm`.  The
-retargeter therefore works on *segments* and not on single bones:
+the reference MakeHuman rig has `upperarm01` and `upperarm02`, Rigify has a
+single `upper_arm_fk` control.  The retargeter therefore works on *segments*
+and not on single bones:
 
 * the source supplies the direction: the chord from the first joint of the
   segment to the last one (the clavicle is the chain
@@ -264,27 +254,26 @@ retargeter therefore works on *segments* and not on single bones:
   target rig is never overwritten.
 
 The result is that the same pose produces the same world-space bone
-directions on every rig.  The headless test compares MakeHuman, Rigify and
-Mixamo for the same extreme asymmetric pose and requires every limb,
+directions on every rig.  The headless test compares the reference MakeHuman
+rig and Rigify for the same extreme asymmetric pose and requires every limb,
 clavicle, spine and finger segment to agree within 2° - it currently
 measures 0.00° over 42 segments.  The same check against a real, generated
 Rigify rig and the real MPFB2 MakeHuman rig also measures 0.00° per bone
 (it was off by 23.6° before).
 
-### What the three presets have in common
+### What the presets have in common
 
-The presets were audited against each other, on the captured rigs as well as
-on the real ones:
+The preset was audited against the reference rig, on the captured rigs as
+well as on the real ones:
 
 * **Root height** - the height is measured from the bone whose head *is* the
-  pelvis (MakeHuman's `root`, the Rigify `torso` control, whose head is the
-  hip joint, and Mixamo's `Hips`) and written into the global control of the
-  rig.  The offset is a world space vector: it is rotated into the rest
-  frame of the control and through the transform of the armature, so the
-  roll of the control - a convention of its rig - never ends up in the
-  offset, and the rig does not have to stand on the origin of the file.
-  MPFB2 builds its Mixamo rig around its hips, and such a rig still has a
-  pelvis: the floor of a rig is its own lowest point, not z=0.
+  pelvis (the MakeHuman `root`, the Rigify `torso` control, whose head is the
+  hip joint) and written into the global control of the rig.  The offset is a
+  world space vector: it is rotated into the rest frame of the control and
+  through the transform of the armature, so the roll of the control - a
+  convention of its rig - never ends up in the offset, and the rig does not
+  have to stand on the origin of the file.  A rig built around its hips still
+  has a pelvis: the floor of a rig is its own lowest point, not z=0.
 
   The correction that keeps the character on the floor wins over the height
   when the two disagree: Blender's Rigify human is 1.8 m tall with its pelvis
@@ -297,34 +286,13 @@ on the real ones:
   parent on every rig.  A rig that splits a segment over several bones
   falls back to the bones of the segment that *were* seen, so a masked shin
   does not drag the thigh with it.
-* **Hands** - every finger is a chain of three bones in every rig, and the
-  curl and the spread of the chains survive the mapping: the world space
-  direction of every one of the 30 finger bones is the same on MakeHuman,
-  Rigify and Mixamo.
+* **Hands** - every finger is a chain of three bones, and the curl and the
+  spread of the chains survive the mapping: the world space direction of
+  every one of the 30 finger bones is the same on the reference MakeHuman rig
+  and on Rigify.
 * **Face** - the blendshapes live on the mesh and not on the armature, so
   the bone preset cannot change them: the same face comes out of every
   preset.
-
-### The Mixamo preset
-
-The **Mixamo** preset drives MPFB2's `Mixamo` and `Mixamo (unity extensions)`
-rigs as well as standard `mixamorig:*` FBX imports.  It maps MakeHuman's
-two-bone arm and leg segments onto Mixamo's single bones and maps all three
-bones of every thumb, index, middle, ring and pinky chain.  The 52 core
-Mixamo bones are driven; the Unity-only root, breast, face and buttock bones
-stay at rest.
-
-Assigning an armature whose bones use the `mixamorig:` namespace selects the
-preset automatically.  The `Auto detect` preset does the same at pose time.
-
-Mixamo's horizontal T-pose and the Unity extension's A-pose are aligned from
-the MakeHuman source chords.  The source supplies the bone direction while
-the target keeps its own roll convention, so the existing target-roll
-preservation is unchanged.  The headless Blender test drives all 52 core
-bones on both variants and verifies every chord and the elbow/knee bend axes
-within 2°.  The captured MPFB2 hierarchy and rest coordinates live in
-`addon/tests/assets/mpfb2_mixamo_rigs.json` and can be regenerated headlessly
-with `tools/dump_mpfb_mixamo_rigs.py`.
 
 ## Model download
 
@@ -350,10 +318,9 @@ pixi run download-full       # models/sam3d-body-vith/ (body + hands)
 ## Tests
 
 ```fish
-pixi run test          # 26 ctest suites: engine, CLI and extension
+pixi run test          # 25 ctest suites: engine, CLI and extension
 pixi run test-extension   # rig presets and the blendshape alias table
 pixi run test-blender     # applies a real pose to a rig inside Blender
-pixi run test-mixamo      # drives MPFB2's Mixamo and Mixamo Unity rigs
 python3 addon/tests/test_packaged_extension.py   # the built zip (skips if none)
 ```
 
@@ -362,10 +329,10 @@ hierarchy, applies the pose and checks that the accumulated world rotations
 reproduce the ones the retargeter produced.  It runs against the captured
 fixtures in `addon/tests/assets/`, so it does not need the model bundle.
 
-It also drives the three presets side by side: the same extreme pose is put
-on a MakeHuman, a Rigify and a Mixamo rig and the world space directions of
-42 segments - every limb, every clavicle, both parts of the spine and all
-30 finger bones - have to agree within 2°, the pelvis has to end up at the
-same height and a masked bone has to keep its rest angle against its parent
-on every rig.
+It also checks the Rigify preset against the reference rig that carries the
+retargeter's own bone names: the same extreme pose is put on both and the
+world space directions of 42 segments - every limb, every clavicle, both
+parts of the spine and all 30 finger bones - have to agree within 2°, the
+pelvis has to end up at the same height and a masked bone has to keep its
+rest angle against its parent on every rig.
 

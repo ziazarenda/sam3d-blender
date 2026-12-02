@@ -46,7 +46,6 @@ build-portable = "cmake --build build-portable"
 package-extension = "python tools/package_extension.py"
 test-extension = "python addon/tests/test_extension_logic.py"
 test-blender = "blender --background --factory-startup --python addon/tests/test_blender_integration.py"
-test-mixamo = "blender --background --factory-startup --python addon/tests/test_mixamo_blender_integration.py"
 
 [tool.pixi.feature.cpu]
 platforms = ["linux-64", "linux-aarch64", "osx-arm64", "win-64"]

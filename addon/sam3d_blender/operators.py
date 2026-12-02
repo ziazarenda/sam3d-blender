@@ -948,8 +948,6 @@ class SAM3D_OT_new_bone_map(bpy.types.Operator):
 
         settings = context.scene.sam3d_pose
         preset = settings.rig_preset
-        if preset == "custom":
-            preset = "auto"
 
         default_name = _safe_map_filename("bone_map", armature.name)
         chosen = _sanitize_map_filename(self.filename, default_name)
@@ -1435,7 +1433,7 @@ class SAM3D_OT_apply_pose(bpy.types.Operator):
             return {"CANCELLED"}
 
         target_bones = [bone.name for bone in armature.pose.bones]
-        preset = rigs.effective_preset(settings.rig_preset, target_bones)
+        preset = settings.rig_preset
 
         try:
             bone_map_text = _resolve_map_text(
@@ -1463,18 +1461,12 @@ class SAM3D_OT_apply_pose(bpy.types.Operator):
 
         # The deltas of the retargeter are relative to the rest orientation
         # of the MakeHuman bones.  A target rig that does not rest in the
-        # same pose as MakeHuman - a Rigify human in the T-pose or a Mixamo
-        # rig - uses the source rig's bone directions, while the target rig
-        # keeps its own roll convention.  The MakeHuman rig itself uses the
-        # source rig as well, so that the bones of an anatomical segment aim
-        # at the chord of that segment exactly like the single control of a
-        # Rigify or Mixamo rig does.
+        # same pose as MakeHuman - a Rigify human in the T-pose - uses the
+        # source rig's bone directions, while the target rig keeps its own
+        # roll convention.  A custom map targets a rig of unknown origin, so
+        # it is driven by its own rest pose.
         if preset == "rigify":
             source_rig = rigs.source_rig_data()
-        elif preset == "mixamo":
-            source_rig = rigs.mixamo_source_rig_data()
-        elif preset in {"makehuman", "auto"}:
-            source_rig = rigs.makehuman_source_rig_data()
         else:
             source_rig = None
 

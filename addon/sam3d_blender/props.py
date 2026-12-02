@@ -53,20 +53,6 @@ def _show_face_overlay_updated(self, context) -> None:
     previews.set_face(estimation.get_face(), bool(self.show_face_overlay))
 
 
-def _armature_updated(self, context) -> None:
-    """Selects the Mixamo preset when a Mixamo armature is assigned."""
-    armature = self.armature
-    if armature is None or armature.type != "ARMATURE":
-        return
-
-    detected = rigs.detect_preset(bone.name for bone in armature.pose.bones)
-    if detected:
-        self.rig_preset = detected
-    elif self.rig_preset == "mixamo":
-        # Do not leave a stale Mixamo mapping on a different rig.
-        self.rig_preset = "makehuman"
-
-
 class SAM3D_PG_settings(bpy.types.PropertyGroup):
     image_path: StringProperty(
         name="Reference image",
@@ -76,7 +62,6 @@ class SAM3D_PG_settings(bpy.types.PropertyGroup):
     armature: PointerProperty(
         name="Armature",
         type=bpy.types.Object,
-        update=_armature_updated,
     )
     face_mesh: PointerProperty(name="Face mesh", type=bpy.types.Object)
 
@@ -84,7 +69,7 @@ class SAM3D_PG_settings(bpy.types.PropertyGroup):
         name="Rig",
         description="How the MakeHuman bone names map onto the rig",
         items=rigs.PRESET_ITEMS,
-        default="makehuman",
+        default="rigify",
     )
     custom_bone_map: StringProperty(
         name="Bone map",
