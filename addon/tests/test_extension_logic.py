@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import json
+import math
 import os
 import pathlib
 import sys
@@ -198,6 +199,94 @@ def test_source_directions() -> None:
         "foot.L" not in rigs.source_directions([0.0] * 12),
         "a missing joint must not produce a direction",
     )
+
+
+# The MHR joints of every finger phalanx, head then tail.  They come from
+# ``default_rig_retargeter.cpp`` and ``body_model.lbs``: the third joint of
+# the green keypoint overlay is the metacarpophalangeal joint, the first is
+# the distal interphalangeal joint and the tip is the next joint of the
+# chain.  A MakeHuman finger bone spans one joint of that chain to the next.
+_FINGER_CHAINS = {
+    "finger1-1.L": (97, 98),
+    "finger1-2.L": (98, 99),
+    "finger1-3.L": (99, 100),
+    "finger2-1.L": (92, 93),
+    "finger2-2.L": (93, 94),
+    "finger2-3.L": (94, 95),
+    "finger3-1.L": (88, 89),
+    "finger3-2.L": (89, 90),
+    "finger3-3.L": (90, 91),
+    "finger4-1.L": (84, 85),
+    "finger4-2.L": (85, 86),
+    "finger4-3.L": (86, 87),
+    "finger5-1.L": (80, 81),
+    "finger5-2.L": (81, 82),
+    "finger5-3.L": (82, 83),
+    "finger1-1.R": (61, 62),
+    "finger1-2.R": (62, 63),
+    "finger1-3.R": (63, 64),
+    "finger2-1.R": (56, 57),
+    "finger2-2.R": (57, 58),
+    "finger2-3.R": (58, 59),
+    "finger3-1.R": (52, 53),
+    "finger3-2.R": (53, 54),
+    "finger3-3.R": (54, 55),
+    "finger4-1.R": (48, 49),
+    "finger4-2.R": (49, 50),
+    "finger4-3.R": (50, 51),
+    "finger5-1.R": (44, 45),
+    "finger5-2.R": (45, 46),
+    "finger5-3.R": (46, 47),
+}
+
+
+def test_finger_directions() -> None:
+    """Every finger phalanx follows its own MHR joint chain.
+
+    A finger bone has to point from the joint it starts at to the next joint
+    of the chain; the rest chord of the MakeHuman hand is not that direction,
+    which is what makes an extended hand curl inwards.
+    """
+    joints = [0.0] * (127 * 3)
+
+    def mhr_point(index: int):
+        # A curved, non-linear layout so that a wrong joint pair produces a
+        # different direction instead of the same axis.
+        return (
+            index * 0.17,
+            math.sin(index * 0.7) * 0.3,
+            math.cos(index * 1.1) * 0.2,
+        )
+
+    for index in sorted({joint for pair in _FINGER_CHAINS.values() for joint in pair}):
+        x, y, z = mhr_point(index)
+        joints[index * 3:index * 3 + 3] = (x, y, z)
+
+    directions = rigs.source_directions(joints)
+
+    def expected(head: int, tail: int):
+        start = mhr_point(head)
+        end = mhr_point(tail)
+        # MHR is mirrored against the MakeHuman frame: (x, y, z) -> (x, z, -y).
+        vector = (end[0] - start[0], end[2] - start[2], start[1] - end[1])
+        length = math.sqrt(sum(value * value for value in vector))
+        return tuple(value / length for value in vector)
+
+    finger_count = sum(1 for name in directions if name.startswith("finger"))
+    check(
+        finger_count == len(_FINGER_CHAINS),
+        f"the finger joints produced {finger_count} directions",
+    )
+    for name, (head, tail) in _FINGER_CHAINS.items():
+        wanted = expected(head, tail)
+        got = directions.get(name)
+        check(got is not None, f"the direction of {name} is missing")
+        if got is None:
+            continue
+        check(
+            all(abs(a - b) < 1.0e-9 for a, b in zip(got, wanted)),
+            f"the direction of {name} is {got}, expected {wanted}",
+        )
 
 
 def test_estimation_joint_coords() -> None:
