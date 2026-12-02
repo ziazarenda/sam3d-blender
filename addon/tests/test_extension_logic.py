@@ -181,8 +181,8 @@ def test_source_directions() -> None:
         f"the foot direction is wrong: {directions.get('foot.L')}",
     )
     check(
-        directions.get("toe2-1.L") == directions.get("foot.L"),
-        "the toe has to share the foot's MHR chord",
+        "toe2-1.L" not in directions,
+        "the toe has no MHR joint pair of its own; it must follow the ball rotation",
     )
     check(
         directions.get("wrist.L") == (0.0, 1.0, 0.0),

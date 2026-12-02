@@ -472,13 +472,54 @@ def _level_bone(armature, pb, floor, threshold, use_rest_pitch, force=False) -> 
     return direction is not None and _flatten_bone(armature, pb, direction)
 
 
-def _flatten_bone(armature, pb, direction) -> bool:
+def _rest_side_lead(pb) -> float:
+    """Which way the bone's lateral axis sits relative to its forward axis.
+
+    Returns ``+1`` when the local X axis is a +90 degree turn from the local Y
+    axis (seen from above) and ``-1`` when it is a -90 degree turn.  The sign
+    is a convention of the rig, so it is read from the rest pose and kept.
+    """
+    rest = pb.bone.matrix_local.to_3x3()
+    forward = rest @ Vector((0.0, 1.0, 0.0))
+    side = rest @ Vector((1.0, 0.0, 0.0))
+    if math.hypot(forward.x, forward.y) < 1.0e-6:
+        return 1.0
+    if math.hypot(side.x, side.y) < 1.0e-6:
+        return 1.0
+    return 1.0 if (forward.x * side.y - forward.y * side.x) >= 0.0 else -1.0
+
+
+def _level_frame(pb, target: Vector):
+    """The world frame of a leveled bone: forward `target`, lateral flat.
+
+    The bone's local X axis - the sole's big-toe-to-pinky axis, the palm's
+    thumb-to-pinky axis - is laid in the world XY plane, so the sole or palm
+    cannot bank sideways.  The sign of that axis comes from the rest pose, so
+    the left and right limbs keep their own handedness.
+    """
+    heading = Vector((target.x, target.y, 0.0))
+    if heading.length < 1.0e-6:
+        return None
+    heading.normalize()
+
+    if _rest_side_lead(pb) >= 0.0:
+        side = Vector((-heading.y, heading.x, 0.0))
+    else:
+        side = Vector((heading.y, -heading.x, 0.0))
+    up = side.cross(target)
+    if up.length < 1.0e-6:
+        return None
+    up.normalize()
+    return Matrix((side, target, up)).transposed()
+
+
+def _flatten_bone(armature, pb, direction, level_bank=True) -> bool:
     """Swings one pose bone's forward axis onto `direction`.
 
-    Only the bone itself is rotated.  Its parents - the shin of a foot, the
-    forearm and shoulder of a hand - keep the pose the retargeter gave them,
-    and the roll around the bone is preserved because the swing is applied
-    on top of the current world orientation.
+    With `level_bank` the bone's lateral axis is laid flat as well, so the
+    sole or palm cannot roll sideways.  Only the bone itself is rotated.  Its
+    parents - the shin of a foot, the forearm and shoulder of a hand - keep
+    the pose the retargeter gave them.
     """
     current = pb.tail - pb.head
     if current.length < 1.0e-6:
@@ -490,11 +531,13 @@ def _flatten_bone(armature, pb, direction) -> bool:
         return False
     target.normalize()
 
-    swing = _swing_between(current, target, current)
-    if swing is None:
-        return False
+    desired = _level_frame(pb, target) if level_bank else None
+    if desired is None:
+        swing = _swing_between(current, target, current)
+        if swing is None:
+            return False
+        desired = swing @ pb.matrix.to_3x3()
 
-    desired = swing @ pb.matrix.to_3x3()
     rest = pb.bone.matrix_local.to_3x3()
     parent = pb.parent
     if parent is not None and pb.bone.use_inherit_rotation:

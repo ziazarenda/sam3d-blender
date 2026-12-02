@@ -198,10 +198,15 @@ SEGMENT_CHAINS = {
 #
 # Values are the head and tail joint of the anatomical segment, in the MHR
 # numbering of ``default_rig_retargeter.cpp``.  Both bones of a two-bone
-# source segment name the same pair, and foot and toe share the
-# ankle->ball chord because MHR has no separate toe-tip joint.  Torso, neck
-# and head are left out: their source bones are interpolated between MHR
-# joints, so a single joint pair does not describe them.
+# source segment name the same pair.  Torso, neck and head are left out:
+# their source bones are interpolated between MHR joints, so a single joint
+# pair does not describe them.
+#
+# The toe is left out on purpose.  MHR has no toe-tip joint, so the only
+# ankle->ball pair describes the foot, not the toe; aiming the toe along it
+# hooks the toe down below the ball.  The retargeter emits the ball joint's
+# rotation for ``toe2-1``, which the applier then turns with the source toe
+# rest chord - the same delta path as every bone that has no exact joint pair.
 _DIRECTION_JOINTS = {
     "clavicle.L": (74, 75),
     "shoulder01.L": (74, 75),
@@ -222,13 +227,11 @@ _DIRECTION_JOINTS = {
     "lowerleg01.L": (3, 4),
     "lowerleg02.L": (3, 4),
     "foot.L": (4, 8),
-    "toe2-1.L": (4, 8),
     "upperleg01.R": (18, 19),
     "upperleg02.R": (18, 19),
     "lowerleg01.R": (19, 20),
     "lowerleg02.R": (19, 20),
     "foot.R": (20, 24),
-    "toe2-1.R": (20, 24),
     # The phalanges.  MHR numbers the three joints of a finger from the
     # metacarpophalangeal joint outwards, and every source finger bone
     # spans one of those joints to the next: the joint of ``finger*-1`` to

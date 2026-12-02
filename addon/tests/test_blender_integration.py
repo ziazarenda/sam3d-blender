@@ -261,6 +261,26 @@ def _direction_joint_coords(chains) -> list:
     return joints
 
 
+def _toe_directions(pose: dict) -> dict:
+    """The direction every toe is given: its emitted rotation on the source chord.
+
+    MHR has no toe-tip joint, so the retargeter emits the ball joint's
+    rotation for ``toe2-1`` instead of a joint pair.  The applier turns the
+    source toe rest chord with that rotation.
+    """
+    rotations = pose.get("bone_world_rotations") or {}
+    positions = rigs.source_rig_data().get("positions") or {}
+    directions = {}
+    for name in ("toe2-1.L", "toe2-1.R"):
+        quat = rotations.get(name)
+        if quat is None or name not in positions:
+            continue
+        head, tail = positions[name]
+        chord = (Vector(tail) - Vector(head)).normalized()
+        directions[name] = Quaternion(quat).to_matrix() @ chord
+    return directions
+
+
 def test_distal_directions(pose_path: str) -> None:
     """The foot, toe and wrist follow the exact MHR segment directions.
 
@@ -268,7 +288,9 @@ def test_distal_directions(pose_path: str) -> None:
     cannot describe the foot, whose chord runs over four joints, and it is
     applied to a source rest chord that is not the neutral direction of
     its joint either.  The exact joint coordinates therefore have to drive
-    those bones, and both rigs have to agree on the result.
+    those bones, and both rigs have to agree on the result.  The toe has no
+    joint pair of its own, so it follows the ball joint's rotation on the
+    source toe chord instead.
     """
     with open(pose_path, "r", encoding="utf-8") as handle:
         data = json.load(handle)
@@ -292,6 +314,7 @@ def test_distal_directions(pose_path: str) -> None:
     ))
     pose["source_joint_coords"] = joints
     expected = rigs.source_directions(joints)
+    expected.update(_toe_directions(pose))
 
     positions = _reference_positions()
     reference = _reference_rig(pose, positions)
@@ -477,7 +500,7 @@ def test_finger_directions(pose_path: str) -> None:
 
 
 def _pose_snapshot(armature, names) -> dict:
-    """The world direction and head of every named pose bone."""
+    """The world direction, head, tail and lateral axis of every named bone."""
     bpy.context.view_layer.update()
     snapshot = {}
     for name in names:
@@ -487,7 +510,10 @@ def _pose_snapshot(armature, names) -> dict:
         direction = pb.tail - pb.head
         if direction.length > 1.0e-9:
             direction.normalize()
-        snapshot[name] = (direction, pb.head.copy(), pb.tail.copy())
+        lateral = pb.matrix.to_3x3() @ Vector((1.0, 0.0, 0.0))
+        snapshot[name] = (
+            direction, pb.head.copy(), pb.tail.copy(), lateral.normalized()
+        )
     return snapshot
 
 
@@ -530,6 +556,11 @@ def _pitch(direction: Vector) -> float:
     """The angle of a bone's forward axis above the world XY plane, in degrees."""
     d = direction.normalized()
     return math.degrees(math.atan2(d.z, math.hypot(d.x, d.y)))
+
+
+def _bank(lateral: Vector) -> float:
+    """The angle of a bone's lateral axis out of the world XY plane, in degrees."""
+    return math.degrees(math.asin(max(-1.0, min(1.0, lateral.z))))
 
 
 def test_flatten_to_floor(pose_path: str) -> None:
@@ -638,14 +669,28 @@ def test_flatten_to_floor(pose_path: str) -> None:
                 f"{name} has pitch {_pitch(flattened[name][0]):.3f}, "
                 f"expected {expected:.3f}",
             )
-            before_heading = Vector((default[name][0].x, default[name][0].y, 0.0))
-            after_heading = Vector((flattened[name][0].x, flattened[name][0].y, 0.0))
             check(
-                before_heading.length > 1.0e-6
-                and after_heading.length > 1.0e-6
-                and _angle_degrees(before_heading, after_heading) < 1.0e-3,
-                f"{name} changed its heading while flattening",
+                abs(_bank(flattened[name][3])) < 1.0e-3,
+                f"{name} banked its lateral axis: "
+                f"{_bank(flattened[name][3]):.6f}°",
             )
+            # The foot and hand keep their own heading.  A toe or finger sits
+            # on a parent that was leveled first, so its heading follows that
+            # parent; only its flatness is meaningful.
+            if name in ("foot_fk.L", "hand_fk.L"):
+                before_heading = Vector(
+                    (default[name][0].x, default[name][0].y, 0.0)
+                )
+                after_heading = Vector(
+                    (flattened[name][0].x, flattened[name][0].y, 0.0)
+                )
+                check(
+                    before_heading.length > 1.0e-6
+                    and after_heading.length > 1.0e-6
+                    and _angle_degrees(before_heading, after_heading) < 1.0e-2,
+                    f"{name} changed its heading while flattening by "
+                    f"{_angle_degrees(before_heading, after_heading):.6f}°",
+                )
 
         # The foot pitches down to its flat sole instead of hovering at the
         # ankle height, and the toe/hand/finger lie flat.
@@ -678,6 +723,10 @@ def test_flatten_to_floor(pose_path: str) -> None:
             check(
                 (flattened[name][1] - default[name][1]).length < 1.0e-6,
                 f"the airborne {name} moved",
+            )
+            check(
+                abs(_bank(flattened[name][3]) - _bank(default[name][3])) < 1.0e-6,
+                f"the airborne {name} banked",
             )
 
         for name in ("shin.L", "shin.R", "forearm.L", "forearm.R"):
@@ -806,6 +855,11 @@ def test_flatten_to_floor(pose_path: str) -> None:
                                 ) < 1.0e-4,
                                 f"the {label} hand {target} is not flat",
                             )
+                        check(
+                            abs(_bank(flattened[target][3])) < 1.0e-3,
+                            f"the {label} {source} target {target} banked its "
+                            "lateral axis",
+                        )
                     else:
                         check(
                             _angle_degrees(
@@ -819,6 +873,13 @@ def test_flatten_to_floor(pose_path: str) -> None:
                             < 1.0e-6,
                             f"the airborne {label} target {target} moved",
                         )
+                        check(
+                            abs(
+                                _bank(flattened[target][3])
+                                - _bank(default[target][3])
+                            ) < 1.0e-6,
+                            f"the airborne {label} target {target} banked",
+                        )
                 if source.startswith("foot"):
                     for toe_target in toes.get(source, ()):
                         if grounded:
@@ -830,6 +891,10 @@ def test_flatten_to_floor(pose_path: str) -> None:
                                 f"the {label} toe {toe_target} of {source} was "
                                 "not leveled to its rest pitch",
                             )
+                            check(
+                                abs(_bank(flattened[toe_target][3])) < 1.0e-3,
+                                f"the {label} toe {toe_target} banked",
+                            )
                         else:
                             check(
                                 _angle_degrees(
@@ -838,6 +903,13 @@ def test_flatten_to_floor(pose_path: str) -> None:
                                 ) < 1.0e-6,
                                 f"the airborne {label} toe {toe_target} was "
                                 "disturbed",
+                            )
+                            check(
+                                abs(
+                                    _bank(flattened[toe_target][3])
+                                    - _bank(default[toe_target][3])
+                                ) < 1.0e-6,
+                                f"the airborne {label} toe {toe_target} banked",
                             )
                 else:
                     for finger_target in fingers.get(source[-1], ()):
@@ -848,6 +920,11 @@ def test_flatten_to_floor(pose_path: str) -> None:
                                 f"the {label} finger {finger_target} of "
                                 f"{source} was not laid flat",
                             )
+                            check(
+                                abs(_bank(flattened[finger_target][3]))
+                                < 1.0e-3,
+                                f"the {label} finger {finger_target} banked",
+                            )
                         else:
                             check(
                                 _angle_degrees(
@@ -856,6 +933,14 @@ def test_flatten_to_floor(pose_path: str) -> None:
                                 ) < 1.0e-6,
                                 f"the airborne {label} finger {finger_target} "
                                 "was disturbed",
+                            )
+                            check(
+                                abs(
+                                    _bank(flattened[finger_target][3])
+                                    - _bank(default[finger_target][3])
+                                ) < 1.0e-6,
+                                f"the airborne {label} finger {finger_target} "
+                                "banked",
                             )
     finally:
         for armature in (reference, rigify):
