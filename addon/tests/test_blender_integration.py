@@ -358,6 +358,130 @@ def test_distal_directions(pose_path: str) -> None:
             bpy.data.objects.remove(armature, do_unlink=True)
 
 
+# The MHR joints behind every MakeHuman finger phalanx: head then tail.  The
+# third joint of the green keypoint overlay is the metacarpophalangeal joint,
+# the first is the distal interphalangeal joint and the tip is the next joint
+# of the chain.  The numbering is the one of ``default_rig_retargeter.cpp``.
+_FINGER_JOINTS = {
+    (1, "L"): (97, 98, 99, 100),
+    (2, "L"): (92, 93, 94, 95),
+    (3, "L"): (88, 89, 90, 91),
+    (4, "L"): (84, 85, 86, 87),
+    (5, "L"): (80, 81, 82, 83),
+    (1, "R"): (61, 62, 63, 64),
+    (2, "R"): (56, 57, 58, 59),
+    (3, "R"): (52, 53, 54, 55),
+    (4, "R"): (48, 49, 50, 51),
+    (5, "R"): (44, 45, 46, 47),
+}
+
+
+def _finger_joint_coords() -> list:
+    """Joint coordinates in which every finger is extended and spread."""
+    chains = []
+    for (finger, side), indices in _FINGER_JOINTS.items():
+        sign = 1.0 if side == "L" else -1.0
+        chains.append((
+            indices,
+            (
+                (0.15 * (finger - 3), 0.10 * sign, 0.98),
+                (0.25 * (finger - 3), -0.15 * sign, 0.90),
+                (0.35 * (finger - 3), 0.20 * sign, 0.80),
+            ),
+        ))
+    return _direction_joint_coords(chains)
+
+
+def test_finger_directions(pose_path: str) -> None:
+    """Every finger phalanx follows its exact MHR joint chain.
+
+    A finger bone spans one MHR joint of a finger to the next, but the rest
+    chord of the MakeHuman hand is not that direction.  The delta alone
+    therefore curls an extended hand inwards; the exact joint coordinates
+    have to aim every phalanx.
+    """
+    with open(pose_path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+
+    base = (data.get("people") or [data])[0]
+    pose = _extreme_pose(base)
+    joints = _finger_joint_coords()
+    pose["source_joint_coords"] = joints
+    expected = rigs.source_directions(joints)
+
+    positions = _reference_positions()
+    reference = _makehuman_rig(pose, positions)
+    rigify = _rigify_rig(positions)
+    mixamo = _mixamo_rig(positions)
+
+    try:
+        reference_mapping = rigs.resolve(
+            "makehuman", rigs.MAKEHUMAN_BONES,
+            [bone.name for bone in reference.pose.bones], "",
+        )
+        rigify_mapping = rigs.resolve(
+            "rigify", rigs.MAKEHUMAN_BONES,
+            [bone.name for bone in rigify.pose.bones], "",
+        )
+        mixamo_mapping = rigs.resolve(
+            "mixamo", rigs.MAKEHUMAN_BONES,
+            [bone.name for bone in mixamo.pose.bones], "",
+        )
+
+        pose_applier.apply_pose(
+            reference, pose, reference_mapping,
+            source_rig=rigs.makehuman_source_rig_data(),
+        )
+        pose_applier.apply_pose(
+            rigify, pose, rigify_mapping,
+            source_rig=rigs.source_rig_data(),
+        )
+        pose_applier.apply_pose(
+            mixamo, pose, mixamo_mapping,
+            source_rig=rigs.mixamo_source_rig_data(),
+        )
+        bpy.context.view_layer.update()
+
+        worst = 0.0
+        for source, source_chain, rigify_chain, mixamo_chain in _finger_segments():
+            check(source in expected, f"the exact direction of {source} is missing")
+            direction = Vector(expected.get(source, (0.0, 1.0, 0.0)))
+            for label, armature, names in (
+                ("reference", reference, source_chain),
+                ("rigify", rigify, rigify_chain),
+                ("mixamo", mixamo, mixamo_chain),
+            ):
+                error = _angle_degrees(_chain_vector(armature, names), direction)
+                worst = max(worst, error)
+                check(
+                    error < 0.01,
+                    f"{label} {names[0]} is {error:.3f} degrees away from "
+                    f"the exact {source} direction",
+                )
+
+        # All three rigs have to agree on every finger.
+        for source, source_chain, rigify_chain, mixamo_chain in _finger_segments():
+            reference_vector = _chain_vector(reference, source_chain)
+            for label, armature, names in (
+                ("rigify", rigify, rigify_chain),
+                ("mixamo", mixamo, mixamo_chain),
+            ):
+                error = _angle_degrees(
+                    reference_vector, _chain_vector(armature, names)
+                )
+                worst = max(worst, error)
+                check(
+                    error < CROSS_RIG_TOLERANCE,
+                    f"{label} {names[0]} is {error:.3f} degrees away from "
+                    "the reference finger",
+                )
+
+        print(f"finger directions: maximum error {worst:.4f} degrees")
+    finally:
+        for armature in (reference, rigify, mixamo):
+            bpy.data.objects.remove(armature, do_unlink=True)
+
+
 # -- the cross rig equivalence ---------------------------------------------
 
 # The anatomical segments the cross rig test compares.  Every entry names the
@@ -2352,6 +2476,7 @@ def main() -> int:
     test_pose_application_with_rest_orientations(args[0])
     test_pose_application_with_source_rig(args[0])
     test_distal_directions(args[0])
+    test_finger_directions(args[0])
     test_cross_rig_equivalence(args[0])
     test_offscreen_mask(args[0])
     test_root_height(args[0])

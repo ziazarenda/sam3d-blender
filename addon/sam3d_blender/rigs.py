@@ -284,6 +284,46 @@ _DIRECTION_JOINTS = {
     "lowerleg02.R": (19, 20),
     "foot.R": (20, 24),
     "toe2-1.R": (20, 24),
+    # The phalanges.  MHR numbers the three joints of a finger from the
+    # metacarpophalangeal joint outwards, and every MakeHuman finger bone
+    # spans one of those joints to the next: the joint of ``finger*-1`` to
+    # the joint of ``finger*-2``, and so on.  The last bone ends at the
+    # fingertip joint, which has no MakeHuman bone of its own.  The thumb is
+    # modelled with three bones like the other fingers, so it uses the same
+    # pattern.  The joint numbering is the one of ``default_rig_retargeter``
+    # and ``body_model.lbs``; the green keypoint overlay maps
+    # ``*_third_joint`` to joint 1, ``*_second_joint`` to joint 2,
+    # ``*_first_joint`` to joint 3 and the tip to joint 4.
+    "finger1-1.L": (97, 98),
+    "finger1-2.L": (98, 99),
+    "finger1-3.L": (99, 100),
+    "finger2-1.L": (92, 93),
+    "finger2-2.L": (93, 94),
+    "finger2-3.L": (94, 95),
+    "finger3-1.L": (88, 89),
+    "finger3-2.L": (89, 90),
+    "finger3-3.L": (90, 91),
+    "finger4-1.L": (84, 85),
+    "finger4-2.L": (85, 86),
+    "finger4-3.L": (86, 87),
+    "finger5-1.L": (80, 81),
+    "finger5-2.L": (81, 82),
+    "finger5-3.L": (82, 83),
+    "finger1-1.R": (61, 62),
+    "finger1-2.R": (62, 63),
+    "finger1-3.R": (63, 64),
+    "finger2-1.R": (56, 57),
+    "finger2-2.R": (57, 58),
+    "finger2-3.R": (58, 59),
+    "finger3-1.R": (52, 53),
+    "finger3-2.R": (53, 54),
+    "finger3-3.R": (54, 55),
+    "finger4-1.R": (48, 49),
+    "finger4-2.R": (49, 50),
+    "finger4-3.R": (50, 51),
+    "finger5-1.R": (44, 45),
+    "finger5-2.R": (45, 46),
+    "finger5-3.R": (46, 47),
 }
 
 
