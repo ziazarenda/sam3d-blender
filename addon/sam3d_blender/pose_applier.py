@@ -426,10 +426,14 @@ def _source_chains(source_rig: dict) -> dict:
 # the height above the pose floor at which they still count as grounded.  The
 # foot bone runs ankle->toe and the hand bone runs wrist->knuckles.
 _FLATTEN_SOURCES = {
-    "foot.L": rigs.FOOT_FLOOR_THRESHOLD,
-    "foot.R": rigs.FOOT_FLOOR_THRESHOLD,
-    "wrist.L": rigs.HAND_FLOOR_THRESHOLD,
-    "wrist.R": rigs.HAND_FLOOR_THRESHOLD,
+    **{
+        source: rigs.FOOT_FLOOR_THRESHOLD
+        for source in rigs.FLATTEN_FOOT_SOURCES
+    },
+    **{
+        source: rigs.HAND_FLOOR_THRESHOLD
+        for source in rigs.FLATTEN_HAND_SOURCES
+    },
 }
 
 # A grounded foot levels the toes that hang off it and a grounded hand levels
@@ -438,7 +442,6 @@ _FLATTEN_SOURCES = {
 # control points down at the ball while its sole is flat on the floor - while
 # the hands and fingers are laid horizontal, which is the palm-down contact of
 # a planted hand.
-_FOOT_SOURCES = ("foot.L", "foot.R")
 _TOE_SOURCE_PREFIX = "toe"
 _FINGER_SOURCE_PREFIX = "finger"
 
@@ -619,8 +622,13 @@ def _flatten_bone(armature, pb, direction, level_bank=True, palm_local=None) -> 
     return True
 
 
-def _flatten_to_floor(armature, primary: dict) -> int:
-    """Levels the hands, feet, fingers and toes that rest on the pose floor.
+def _flatten_to_floor(
+    armature,
+    primary: dict,
+    flatten_hands: bool = True,
+    flatten_feet: bool = True,
+) -> int:
+    """Levels the hands and feet that rest on the pose floor.
 
     `primary` maps every driven target bone onto the source bone that drives
     it.  The floor is not the rest floor of the rig: a wheel pose or a side
@@ -628,9 +636,14 @@ def _flatten_to_floor(armature, primary: dict) -> int:
     so the floor of a pose is its own lowest hand or foot contact.  A limb no
     further than its threshold above that contact is grounded, and its
     forward axis is swung to the pitch it has in the rest pose (feet and toes)
-    or to horizontal (hands and fingers) while keeping its heading.  The toes
-    of a grounded foot and the fingers of a grounded hand are leveled as well.
-    An airborne limb keeps the pose the retargeter produced.  Returns the
+    or to horizontal, palm down (hands and fingers), while keeping its
+    heading.  The toes of a grounded foot and the fingers of a grounded hand
+    are leveled as well.
+
+    `flatten_hands` and `flatten_feet` select which of the two kinds of limb
+    are leveled; the floor is still found from every hand and foot contact, so
+    the same pose always rests on the same plane.  An airborne limb, or one
+    whose toggle is off, keeps the pose the retargeter produced.  Returns the
     number of bones that were leveled.
     """
     targets_of: dict = {}
@@ -638,6 +651,8 @@ def _flatten_to_floor(armature, primary: dict) -> int:
         targets_of.setdefault(source, []).append(target)
 
     # Every candidate contact: the driven foot/hand and the height of its head.
+    # Both kinds are kept here even when one toggle is off: the floor of the
+    # pose is where the body actually rests, not where the selected limbs are.
     contacts: dict = {}
     for source, threshold in _FLATTEN_SOURCES.items():
         for target in targets_of.get(source, ()):
@@ -656,11 +671,13 @@ def _flatten_to_floor(armature, primary: dict) -> int:
     for target, (source, _height, threshold) in contacts.items():
         if target not in grounded:
             continue
+        if not rigs.flatten_contact(source, flatten_hands, flatten_feet):
+            continue
         pb = armature.pose.bones.get(target)
         if pb is None:
             continue
 
-        foot = source in _FOOT_SOURCES
+        foot = source in rigs.FLATTEN_FOOT_SOURCES
         side = _source_side(source)
         palm_world = None
         if foot:
@@ -813,7 +830,8 @@ def apply_pose(
     mapping: dict,
     apply_root_height: bool = False,
     source_rig: dict | None = None,
-    flatten_to_floor: bool = False,
+    flatten_hands_to_floor: bool = False,
+    flatten_feet_to_floor: bool = False,
 ) -> int:
     """Applies `pose_data` to `armature` using the bone name `mapping`.
 
@@ -823,10 +841,12 @@ def apply_pose(
     them is driven by that source's rotation.  `source_rig` describes the
     rig the deltas are relative to; it holds the bone positions of that rig,
     so target bones follow the source chains' directions while preserving
-    their own roll convention.  When `flatten_to_floor` is on, the hands and
-    feet that are planted on the rest floor are leveled after the pose is
-    applied; airborne limbs keep the predicted pitch.  Returns the number of
-    bones that were driven.
+    their own roll convention.  When `flatten_hands_to_floor` is on, the
+    hands and fingers that are planted on the pose floor are leveled palm
+    down; when `flatten_feet_to_floor` is on, the feet and toes are leveled
+    to their rest sole pitch.  The two toggles are independent, and an
+    airborne limb keeps the predicted pitch.  Returns the number of bones
+    that were driven.
     """
     if not mapping:
         raise ValueError("The bone map is empty. Check the rig preset")
@@ -929,8 +949,13 @@ def apply_pose(
 
     # Level the grounded limbs after the height is set, so the root height
     # cannot move a grounded limb out from under the contact it was judged on.
-    if flatten_to_floor:
-        _flatten_to_floor(armature, primary)
+    if flatten_hands_to_floor or flatten_feet_to_floor:
+        _flatten_to_floor(
+            armature,
+            primary,
+            flatten_hands_to_floor,
+            flatten_feet_to_floor,
+        )
 
     return applied
 

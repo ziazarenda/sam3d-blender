@@ -393,6 +393,26 @@ HAND_FLOOR_THRESHOLD = 0.12
 # a bone could push its far end further down instead of fixing it.
 _FLOOR_EPSILON = 1.0e-4
 
+# The source bones that stand for a palm and a sole in a pose.  Hands and feet
+# are leveled by independent toggles, so the pass has to tell them apart.
+FLATTEN_FOOT_SOURCES = ("foot.L", "foot.R")
+FLATTEN_HAND_SOURCES = ("wrist.L", "wrist.R")
+
+
+def flatten_contact(source: str, flatten_hands: bool, flatten_feet: bool) -> bool:
+    """Whether the floor pass levels the limb that `source` drives.
+
+    The hands and feet toggles are independent: a foot contact is leveled only
+    by `flatten_feet` and a wrist contact only by `flatten_hands`.  Toes and
+    fingers are not contacts of their own; they follow the grounded foot or
+    hand they hang off.
+    """
+    if source in FLATTEN_FOOT_SOURCES:
+        return flatten_feet
+    if source in FLATTEN_HAND_SOURCES:
+        return flatten_hands
+    return False
+
 
 def grounded_contacts(
     heights: Mapping[str, float],
