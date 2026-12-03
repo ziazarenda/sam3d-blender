@@ -587,15 +587,17 @@ def _mapped_target(mapping: dict, source: str):
 
 
 def test_flatten_to_floor(pose_path: str) -> None:
-    """Only grounded hands, feet, fingers and toes are leveled.
+    """The hand and foot toggles level their own limbs, alone or together.
 
     The flattening pass has to do several things at once: find the floor of
     the pose (its lowest hand/foot contact, not the rest floor of the rig),
     keep the pitch the feet have in the rest pose - a foot control points down
-    at the ball while its sole is flat - lay the hands and fingers horizontal,
-    level the toes/fingers of a grounded limb, and leave an airborne limb
-    exactly as the retargeter posed it.  The parents of a leveled bone - the
-    shin of a foot, the forearm and shoulder of a hand - must not move.
+    at the ball while its sole is flat - lay the hands and fingers horizontal
+    with the palm down, level the toes/fingers of a grounded limb, and leave
+    an airborne limb exactly as the retargeter posed it.  The hands toggle and
+    the feet toggle must each do only their own half; the parents of a leveled
+    bone - the shin of a foot, the forearm and shoulder of a hand - must not
+    move.
     """
     # -- a small rig with one planted and one airborne limb per pair ------
     bones = {
@@ -656,11 +658,14 @@ def test_flatten_to_floor(pose_path: str) -> None:
                         "f_index.01.L", "f_pinky.01.L", "thumb.01.L",
                         "shin.L", "shin.R", "forearm.L", "forearm.R")
     try:
-        # The default (off) must be byte-for-byte repeatable: applying the
-        # pose twice without the toggle gives the same result.
-        pose_applier.apply_pose(rig, pose, mapping, flatten_to_floor=False)
+        # Both toggles off must be byte-for-byte repeatable: applying the pose
+        # twice without flattening gives the same result.
+        pose_applier.apply_pose(rig, pose, mapping)
         default = _pose_snapshot(rig, names)
-        pose_applier.apply_pose(rig, pose, mapping, flatten_to_floor=False)
+        default_palm = _posed_palm(
+            rig, "hand_fk.L", "f_index.01.L", "f_pinky.01.L", "thumb.01.L"
+        )
+        pose_applier.apply_pose(rig, pose, mapping)
         again = _pose_snapshot(rig, names)
         for name in names:
             check(
@@ -668,29 +673,95 @@ def test_flatten_to_floor(pose_path: str) -> None:
                 f"the default pose of {name} is not repeatable",
             )
 
-        # Turn the pass on.
-        pose_applier.apply_pose(rig, pose, mapping, flatten_to_floor=True)
+        # Each toggle levels only its own kind of limb; together they do both.
+        pose_applier.apply_pose(rig, pose, mapping, flatten_feet_to_floor=True)
+        feet_only = _pose_snapshot(rig, names)
+        feet_palm = _posed_palm(
+            rig, "hand_fk.L", "f_index.01.L", "f_pinky.01.L", "thumb.01.L"
+        )
+        pose_applier.apply_pose(rig, pose, mapping, flatten_hands_to_floor=True)
+        hands_only = _pose_snapshot(rig, names)
+        hands_palm = _posed_palm(
+            rig, "hand_fk.L", "f_index.01.L", "f_pinky.01.L", "thumb.01.L"
+        )
+        pose_applier.apply_pose(
+            rig, pose, mapping,
+            flatten_hands_to_floor=True, flatten_feet_to_floor=True,
+        )
         flattened = _pose_snapshot(rig, names)
+        both_palm = _posed_palm(
+            rig, "hand_fk.L", "f_index.01.L", "f_pinky.01.L", "thumb.01.L"
+        )
 
         floor = _pose_floor(default, contacts)
         check(abs(floor - 0.1) < 1.0e-6, f"unexpected pose floor {floor}")
 
-        # The feet keep their rest pitch (the flat sole, no sideways bank).
+        def rest_pitch(name):
+            bone = rig.data.bones[name]
+            return _pitch(bone.tail_local - bone.head_local)
+
+        def check_unchanged(name, snapshot, label):
+            check(
+                _angle_degrees(default[name][0], snapshot[name][0]) < 1.0e-9,
+                f"the {label} pass disturbed {name}",
+            )
+            check(
+                (snapshot[name][1] - default[name][1]).length < 1.0e-9,
+                f"the {label} pass moved {name}",
+            )
+
+        # Flatten feet alone: the feet and toes take their rest sole pitch,
+        # while the hands and fingers keep the predicted pose untouched.
+        for name in ("foot_fk.L", "toe_fk.L"):
+            check(
+                abs(_pitch(feet_only[name][0]) - rest_pitch(name)) < 1.0e-3,
+                f"the feet-only pass left {name} at pitch "
+                f"{_pitch(feet_only[name][0]):.3f}, expected "
+                f"{rest_pitch(name):.3f}",
+            )
+            check(
+                abs(_bank(feet_only[name][3])) < 1.0e-3,
+                f"the feet-only pass banked {name}",
+            )
+        for name in ("hand_fk.L", "f_index.01.L", "f_pinky.01.L", "thumb.01.L"):
+            check_unchanged(name, feet_only, "feet-only")
+        check(
+            default_palm is not None and feet_palm is not None
+            and _angle_degrees(default_palm, feet_palm) < 1.0e-6,
+            "the feet-only pass changed the palm orientation",
+        )
+
+        # Flatten hands alone: the hands and fingers lie palm down, while the
+        # feet and toes keep the predicted pose untouched.
+        for name in ("hand_fk.L", "f_index.01.L", "f_pinky.01.L", "thumb.01.L"):
+            check(
+                abs(_pitch(hands_only[name][0])) < 1.0e-3,
+                f"the hands-only pass left {name} at pitch "
+                f"{_pitch(hands_only[name][0]):.3f}, expected 0",
+            )
+        check(
+            hands_palm is not None
+            and hands_palm.dot(Vector((0.0, 0.0, -1.0))) > 0.99,
+            f"the hands-only pass left the palm on its edge: {hands_palm}",
+        )
+        for name in ("foot_fk.L", "toe_fk.L"):
+            check_unchanged(name, hands_only, "hands-only")
+
+        # With both toggles on the feet keep their rest pitch (the flat sole,
+        # no sideways bank) and the hands lie palm down.
         for name in ("foot_fk.L", "toe_fk.L"):
             check(
                 _grounded(name, default, floor, rigs.FOOT_FLOOR_THRESHOLD),
                 f"the test rig's {name} is not planted",
             )
-            rest = rig.data.bones[name]
-            rest_pitch = _pitch(rest.tail_local - rest.head_local)
             check(
-                abs(_pitch(default[name][0]) - rest_pitch) > 1.0e-3,
+                abs(_pitch(default[name][0]) - rest_pitch(name)) > 1.0e-3,
                 f"the default pose of {name} already has the expected pitch",
             )
             check(
-                abs(_pitch(flattened[name][0]) - rest_pitch) < 1.0e-3,
+                abs(_pitch(flattened[name][0]) - rest_pitch(name)) < 1.0e-3,
                 f"{name} has pitch {_pitch(flattened[name][0]):.3f}, "
-                f"expected {rest_pitch:.3f}",
+                f"expected {rest_pitch(name):.3f}",
             )
             check(
                 abs(_bank(flattened[name][3])) < 1.0e-3,
@@ -713,14 +784,11 @@ def test_flatten_to_floor(pose_path: str) -> None:
                 abs(_pitch(flattened[name][0])) < 1.0e-3,
                 f"{name} has pitch {_pitch(flattened[name][0]):.3f}, expected 0",
             )
-        palm = _posed_palm(
-            rig, "hand_fk.L", "f_index.01.L", "f_pinky.01.L", "thumb.01.L"
-        )
-        check(palm is not None, "the grounded hand has no palm normal")
-        if palm is not None:
+        check(both_palm is not None, "the grounded hand has no palm normal")
+        if both_palm is not None:
             check(
-                palm.dot(Vector((0.0, 0.0, -1.0))) > 0.99,
-                f"the grounded hand rests on its edge, palm normal {palm}",
+                both_palm.dot(Vector((0.0, 0.0, -1.0))) > 0.99,
+                f"the grounded hand rests on its edge, palm normal {both_palm}",
             )
         for name in ("hand_fk.L", "foot_fk.L"):
             before_heading = Vector((default[name][0].x, default[name][0].y, 0.0))
@@ -744,7 +812,8 @@ def test_flatten_to_floor(pose_path: str) -> None:
             "the grounded toe is not flat",
         )
 
-        # The airborne foot, its toe and the airborne hand are untouched.
+        # The airborne foot, its toe and the airborne hand are untouched by
+        # either toggle, alone or together.
         for name, threshold in (
             ("foot_fk.R", rigs.FOOT_FLOOR_THRESHOLD),
             ("toe_fk.R", rigs.FOOT_FLOOR_THRESHOLD),
@@ -754,25 +823,35 @@ def test_flatten_to_floor(pose_path: str) -> None:
                 not _grounded(name, default, floor, threshold),
                 f"the test rig's {name} is not airborne",
             )
-            check(
-                _angle_degrees(default[name][0], flattened[name][0]) < 1.0e-6,
-                f"the airborne {name} was disturbed: "
-                f"{default[name][0]} -> {flattened[name][0]}",
-            )
-            check(
-                (flattened[name][1] - default[name][1]).length < 1.0e-6,
-                f"the airborne {name} moved",
-            )
-            check(
-                abs(_bank(flattened[name][3]) - _bank(default[name][3])) < 1.0e-6,
-                f"the airborne {name} banked",
-            )
+            for snapshot, label in (
+                (feet_only, "feet-only"),
+                (hands_only, "hands-only"),
+                (flattened, "combined"),
+            ):
+                check(
+                    _angle_degrees(default[name][0], snapshot[name][0]) < 1.0e-6,
+                    f"the airborne {name} was disturbed by the {label} pass: "
+                    f"{default[name][0]} -> {snapshot[name][0]}",
+                )
+                check(
+                    (snapshot[name][1] - default[name][1]).length < 1.0e-6,
+                    f"the airborne {name} moved in the {label} pass",
+                )
+                check(
+                    abs(_bank(snapshot[name][3]) - _bank(default[name][3])) < 1.0e-6,
+                    f"the airborne {name} banked in the {label} pass",
+                )
 
         for name in ("shin.L", "shin.R", "forearm.L", "forearm.R"):
-            check(
-                _angle_degrees(default[name][0], flattened[name][0]) < 1.0e-9,
-                f"the parent {name} was disturbed by flattening",
-            )
+            for snapshot, label in (
+                (feet_only, "feet-only"),
+                (hands_only, "hands-only"),
+                (flattened, "combined"),
+            ):
+                check(
+                    _angle_degrees(default[name][0], snapshot[name][0]) < 1.0e-9,
+                    f"the parent {name} was disturbed by the {label} pass",
+                )
     finally:
         bpy.data.objects.remove(rig, do_unlink=True)
 
@@ -858,12 +937,21 @@ def test_flatten_to_floor(pose_path: str) -> None:
 
             pose_applier.apply_pose(
                 armature, pose, mapping, source_rig=source_rig,
-                flatten_to_floor=False,
             )
             default = _pose_snapshot(armature, all_names)
             pose_applier.apply_pose(
                 armature, pose, mapping, source_rig=source_rig,
-                flatten_to_floor=True,
+                flatten_feet_to_floor=True,
+            )
+            feet_only = _pose_snapshot(armature, all_names)
+            pose_applier.apply_pose(
+                armature, pose, mapping, source_rig=source_rig,
+                flatten_hands_to_floor=True,
+            )
+            hands_only = _pose_snapshot(armature, all_names)
+            pose_applier.apply_pose(
+                armature, pose, mapping, source_rig=source_rig,
+                flatten_hands_to_floor=True, flatten_feet_to_floor=True,
             )
             flattened = _pose_snapshot(armature, all_names)
 
@@ -872,135 +960,159 @@ def test_flatten_to_floor(pose_path: str) -> None:
                 return _pitch(bone.tail_local - bone.head_local)
 
             floor = _pose_floor(default, contact_names)
-            for source, group in targets.items():
-                grounded = False
-                for target in group:
-                    if _grounded(target, default, floor, _flatten_threshold(source)):
-                        grounded = True
+
+            def check_state(snapshot, label, enabled):
+                """Assert one toggle state: selected grounded limbs level,
+                everything else keeps the default pose."""
+                nonlocal leveled
+                for source, group in targets.items():
+                    foot = source.startswith("foot")
+                    selected = (
+                        enabled == "both"
+                        or (enabled == "feet" and foot)
+                        or (enabled == "hands" and not foot)
+                    )
+                    grounded = any(
+                        _grounded(
+                            target, default, floor,
+                            _flatten_threshold(source),
+                        )
+                        for target in group
+                    )
+                    if grounded and enabled == "both":
                         leveled += 1
-                        foot = source.startswith("foot")
-                        expected = rest_pitch(target) if foot else 0.0
-                        check(
-                            abs(_pitch(flattened[target][0]) - expected) < 1.0e-3,
-                            f"the {label} {source} target {target} has pitch "
-                            f"{_pitch(flattened[target][0]):.3f}, expected "
-                            f"{expected:.3f}",
-                        )
-                        if foot:
-                            check(
-                                abs(_bank(flattened[target][3])) < 1.0e-3,
-                                f"the {label} {source} target {target} banked",
-                            )
-                        else:
+                    for target in group:
+                        if grounded and selected:
+                            expected = rest_pitch(target) if foot else 0.0
                             check(
                                 abs(
-                                    flattened[target][2].z
-                                    - flattened[target][1].z
-                                ) < 1.0e-4,
-                                f"the {label} hand {target} is not flat",
-                            )
-                            side = source[-1]
-                            palm = _posed_palm(
-                                armature, target,
-                                _mapped_target(mapping, f"finger2-1.{side}"),
-                                _mapped_target(mapping, f"finger5-1.{side}"),
-                                _mapped_target(mapping, f"finger1-1.{side}"),
-                            )
-                            check(
-                                palm is not None
-                                and palm.dot(Vector((0.0, 0.0, -1.0))) > 0.99,
-                                f"the {label} hand {target} rests on its edge: "
-                                f"{palm}",
-                            )
-                    else:
-                        check(
-                            _angle_degrees(
-                                default[target][0], flattened[target][0]
-                            ) < 1.0e-6,
-                            f"the airborne {label} target {target} was "
-                            "disturbed",
-                        )
-                        check(
-                            (flattened[target][1] - default[target][1]).length
-                            < 1.0e-6,
-                            f"the airborne {label} target {target} moved",
-                        )
-                        check(
-                            abs(
-                                _bank(flattened[target][3])
-                                - _bank(default[target][3])
-                            ) < 1.0e-6,
-                            f"the airborne {label} target {target} banked",
-                        )
-                if source.startswith("foot"):
-                    for toe_target in toes.get(source, ()):
-                        if grounded:
-                            check(
-                                abs(
-                                    _pitch(flattened[toe_target][0])
-                                    - rest_pitch(toe_target)
+                                    _pitch(snapshot[target][0]) - expected
                                 ) < 1.0e-3,
-                                f"the {label} toe {toe_target} of {source} was "
-                                "not leveled to its rest pitch",
+                                f"the {label} {source} target {target} has "
+                                f"pitch {_pitch(snapshot[target][0]):.3f}, "
+                                f"expected {expected:.3f}",
                             )
-                            check(
-                                abs(_bank(flattened[toe_target][3])) < 1.0e-3,
-                                f"the {label} toe {toe_target} banked",
-                            )
+                            if foot:
+                                check(
+                                    abs(_bank(snapshot[target][3])) < 1.0e-3,
+                                    f"the {label} {source} target {target} "
+                                    "banked",
+                                )
+                            else:
+                                check(
+                                    abs(
+                                        snapshot[target][2].z
+                                        - snapshot[target][1].z
+                                    ) < 1.0e-4,
+                                    f"the {label} hand {target} is not flat",
+                                )
+                                side = source[-1]
+                                palm = _posed_palm(
+                                    armature, target,
+                                    _mapped_target(mapping, f"finger2-1.{side}"),
+                                    _mapped_target(mapping, f"finger5-1.{side}"),
+                                    _mapped_target(mapping, f"finger1-1.{side}"),
+                                )
+                                check(
+                                    palm is not None
+                                    and palm.dot(Vector((0.0, 0.0, -1.0))) > 0.99,
+                                    f"the {label} hand {target} rests on its "
+                                    f"edge: {palm}",
+                                )
                         else:
                             check(
                                 _angle_degrees(
-                                    default[toe_target][0],
-                                    flattened[toe_target][0],
+                                    default[target][0], snapshot[target][0]
                                 ) < 1.0e-6,
-                                f"the airborne {label} toe {toe_target} was "
+                                f"the {label} {source} target {target} was "
                                 "disturbed",
                             )
                             check(
-                                abs(
-                                    _bank(flattened[toe_target][3])
-                                    - _bank(default[toe_target][3])
-                                ) < 1.0e-6,
-                                f"the airborne {label} toe {toe_target} banked",
-                            )
-                else:
-                    for finger_target in fingers.get(source[-1], ()):
-                        if grounded:
-                            check(
-                                abs(_pitch(flattened[finger_target][0]))
-                                < 1.0e-3,
-                                f"the {label} finger {finger_target} of "
-                                f"{source} was not laid flat",
-                            )
-                            check(
-                                abs(_bank(flattened[finger_target][3]))
-                                < 1.0e-3,
-                                f"the {label} finger {finger_target} banked",
-                            )
-                        else:
-                            check(
-                                _angle_degrees(
-                                    default[finger_target][0],
-                                    flattened[finger_target][0],
-                                ) < 1.0e-6,
-                                f"the airborne {label} finger {finger_target} "
-                                "was disturbed",
+                                (snapshot[target][1] - default[target][1]).length
+                                < 1.0e-6,
+                                f"the {label} {source} target {target} moved",
                             )
                             check(
                                 abs(
-                                    _bank(flattened[finger_target][3])
-                                    - _bank(default[finger_target][3])
+                                    _bank(snapshot[target][3])
+                                    - _bank(default[target][3])
                                 ) < 1.0e-6,
-                                f"the airborne {label} finger {finger_target} "
-                                "banked",
+                                f"the {label} {source} target {target} banked",
                             )
+                    if foot:
+                        for toe_target in toes.get(source, ()):
+                            if grounded and selected:
+                                check(
+                                    abs(
+                                        _pitch(snapshot[toe_target][0])
+                                        - rest_pitch(toe_target)
+                                    ) < 1.0e-3,
+                                    f"the {label} toe {toe_target} of "
+                                    f"{source} was not leveled to its rest "
+                                    "pitch",
+                                )
+                                check(
+                                    abs(_bank(snapshot[toe_target][3])) < 1.0e-3,
+                                    f"the {label} toe {toe_target} banked",
+                                )
+                            else:
+                                check(
+                                    _angle_degrees(
+                                        default[toe_target][0],
+                                        snapshot[toe_target][0],
+                                    ) < 1.0e-6,
+                                    f"the {label} toe {toe_target} was "
+                                    "disturbed",
+                                )
+                                check(
+                                    abs(
+                                        _bank(snapshot[toe_target][3])
+                                        - _bank(default[toe_target][3])
+                                    ) < 1.0e-6,
+                                    f"the {label} toe {toe_target} banked",
+                                )
+                    else:
+                        for finger_target in fingers.get(source[-1], ()):
+                            if grounded and selected:
+                                check(
+                                    abs(_pitch(snapshot[finger_target][0]))
+                                    < 1.0e-3,
+                                    f"the {label} finger {finger_target} of "
+                                    f"{source} was not laid flat",
+                                )
+                                check(
+                                    abs(_bank(snapshot[finger_target][3]))
+                                    < 1.0e-3,
+                                    f"the {label} finger {finger_target} banked",
+                                )
+                            else:
+                                check(
+                                    _angle_degrees(
+                                        default[finger_target][0],
+                                        snapshot[finger_target][0],
+                                    ) < 1.0e-6,
+                                    f"the {label} finger {finger_target} was "
+                                    "disturbed",
+                                )
+                                check(
+                                    abs(
+                                        _bank(snapshot[finger_target][3])
+                                        - _bank(default[finger_target][3])
+                                    ) < 1.0e-6,
+                                    f"the {label} finger {finger_target} "
+                                    "banked",
+                                )
+
+            check_state(feet_only, "feet-only", "feet")
+            check_state(hands_only, "hands-only", "hands")
+            check_state(flattened, "combined", "both")
     finally:
         for armature in (reference, rigify):
             bpy.data.objects.remove(armature, do_unlink=True)
 
     print(
-        f"flatten to floor: {leveled} grounded contacts were leveled, "
-        "airborne limbs stayed put"
+        f"flatten to floor: {leveled} grounded contacts were leveled by the "
+        "hand and foot toggles, alone and together; airborne limbs stayed put"
     )
 
 

@@ -204,11 +204,11 @@ def test_source_directions() -> None:
 def test_floor_level_direction() -> None:
     """Only a planted limb gets a level forward direction.
 
-    The function is the decision behind the ``flatten_to_floor`` toggle: it
-    returns None for an airborne limb, so the caller keeps the predicted
-    pitch unchanged.  A planted limb is leveled to horizontal by default, or
-    to the pitch of a rest vector, which is how a foot keeps the sole flat
-    without tilting up at the ankle.
+    The function is the decision behind the ``flatten_hands_to_floor`` and
+    ``flatten_feet_to_floor`` toggles: it returns None for an airborne limb,
+    so the caller keeps the predicted pitch unchanged.  A planted limb is
+    leveled to horizontal by default, or to the pitch of a rest vector, which
+    is how a foot keeps the sole flat without tilting up at the ankle.
     """
     floor = -0.87
     forward = (0.6, -0.8, -0.5)
@@ -297,6 +297,38 @@ def test_floor_level_direction() -> None:
         ) is None,
         "a wrist above the hand threshold was treated as planted",
     )
+
+
+def test_flatten_contact() -> None:
+    """The hand and foot toggles select their own contacts, independently.
+
+    The floor pass always looks at every hand and foot to find the plane the
+    pose rests on, but it only levels the kind whose toggle is on.  A toe or
+    finger is never a contact of its own: it follows the limb it hangs off.
+    """
+    for flatten_hands in (False, True):
+        for flatten_feet in (False, True):
+            expected = {
+                "wrist.L": flatten_hands,
+                "wrist.R": flatten_hands,
+                "foot.L": flatten_feet,
+                "foot.R": flatten_feet,
+            }
+            for source, selected in expected.items():
+                check(
+                    rigs.flatten_contact(
+                        source, flatten_hands, flatten_feet
+                    ) is selected,
+                    f"flatten_contact({source!r}, hands={flatten_hands}, "
+                    f"feet={flatten_feet}) was wrong",
+                )
+            for source in ("toe2-1.L", "finger2-1.L", "root", "pelvis"):
+                check(
+                    not rigs.flatten_contact(
+                        source, flatten_hands, flatten_feet
+                    ),
+                    f"the toggle pass treated {source} as a contact",
+                )
 
 
 def test_palm_normal() -> None:
