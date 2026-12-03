@@ -299,6 +299,34 @@ def test_floor_level_direction() -> None:
     )
 
 
+def test_palm_normal() -> None:
+    """The palm normal is the cross of the hand axis and the knuckle line.
+
+    The thumb sticks out of the palm, so its direction picks the palm side
+    over the back of the hand; flipping the thumb flips the normal.
+    """
+    forward = (0.0, 0.0, -1.0)          # hand points down
+    index = (0.0, -0.1, 0.0)
+    pinky = (0.0, 0.1, 0.0)             # knuckle line along +Y
+    thumb_palm = (0.1, 0.0, -0.1)       # thumb on the +X side
+    normal = rigs.palm_normal(forward, index, pinky, thumb_palm)
+    check(normal is not None, "a palm plane got no normal")
+    if normal is not None:
+        check(
+            all(abs(a - b) < 1.0e-9 for a, b in zip(normal, (1.0, 0.0, 0.0))),
+            f"the palm normal is wrong: {normal}",
+        )
+    flipped = rigs.palm_normal(forward, index, pinky, (-0.1, 0.0, -0.1))
+    check(
+        flipped is not None and flipped[0] < 0.0,
+        f"the thumb must pick the palm side: {flipped}",
+    )
+    check(
+        rigs.palm_normal((0.0, 0.0, -1.0), index, index) is None,
+        "a degenerate knuckle line must have no normal",
+    )
+
+
 def test_rest_floor() -> None:
     """The ground plane is the lowest point of the rest skeleton."""
     class _Point:

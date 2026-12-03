@@ -452,13 +452,23 @@ def _source_side(source: str) -> str:
     return ""
 
 
-def _level_bone(armature, pb, floor, threshold, use_rest_pitch, force=False) -> bool:
+def _first_target(targets_of: dict, source: str):
+    """The first target a source drives, or None."""
+    group = targets_of.get(source)
+    return group[0] if group else None
+
+
+def _level_bone(armature, pb, floor, threshold, use_rest_pitch, force=False,
+                palm_world=None) -> bool:
     """Levels one pose bone against the pose floor.
 
     `use_rest_pitch` keeps the pitch the bone has in the rest pose; without it
-    the forward axis is laid horizontal.  `force` skips the height test: the
-    toes/fingers of a grounded limb hang off it and rest on the same floor even
-    when the parent's new pitch carries them below the contact that was judged.
+    the forward axis is laid horizontal.  `palm_world` is the world direction
+    the palm of a hand faces in the rest pose: when it is given the bone's
+    palm normal is turned to point straight down instead of its lateral axis
+    being laid flat.  `force` skips the height test: the toes/fingers of a
+    grounded limb hang off it and rest on the same floor even when the parent's
+    new pitch carries them below the contact that was judged.
     """
     rest_vector = None
     if use_rest_pitch:
@@ -469,7 +479,61 @@ def _level_bone(armature, pb, floor, threshold, use_rest_pitch, force=False) -> 
         direction = rigs.floor_level_direction(
             pb.tail - pb.head, pb.head.z, floor, threshold, rest_vector
         )
-    return direction is not None and _flatten_bone(armature, pb, direction)
+    if direction is None:
+        return False
+    palm_local = None
+    if palm_world is not None:
+        palm_local = pb.bone.matrix_local.to_3x3().inverted() @ palm_world
+    return _flatten_bone(armature, pb, direction, palm_local=palm_local)
+
+
+def _palm_normal_direction(armature, hand_name, index_name, pinky_name, thumb_name):
+    """The world direction the palm faces in the rest pose, or None.
+
+    The palm plane is spanned by the hand's forward axis and the line across
+    the knuckles (pinky base minus index base); its normal is the cross
+    product.  The thumb sticks out of the palm, so its rest direction picks
+    the side that is the palm and not the back of the hand.  Returns None when
+    the rig has no finger controls to read that plane from.
+    """
+    bones = armature.data.bones
+    hand = bones.get(hand_name)
+    index = bones.get(index_name) if index_name else None
+    pinky = bones.get(pinky_name) if pinky_name else None
+    thumb = bones.get(thumb_name) if thumb_name else None
+    if hand is None or index is None or pinky is None:
+        return None
+    thumb_direction = None
+    if thumb is not None:
+        thumb_direction = tuple(thumb.tail_local - thumb.head_local)
+    normal = rigs.palm_normal(
+        tuple(hand.tail_local - hand.head_local),
+        tuple(index.head_local),
+        tuple(pinky.head_local),
+        thumb_direction,
+    )
+    return Vector(normal) if normal is not None else None
+
+
+def _palm_frame(target: Vector, palm_local: Vector):
+    """The world frame of a leveled bone: forward `target`, palm straight down.
+
+    `palm_local` is the palm normal expressed in the bone's own local frame.
+    The frame is built so that the image of ``palm_local`` is ``(0, 0, -1)``
+    and the image of the local Y axis is `target`, which lays the palm - and
+    every finger that follows it - flat on the floor instead of on its edge.
+    """
+    local_y = Vector((0.0, 1.0, 0.0))
+    palm = Vector(palm_local)
+    palm = palm - palm.dot(local_y) * local_y
+    if palm.length < 1.0e-6:
+        return None
+    palm.normalize()
+    local = Matrix((palm, local_y, palm.cross(local_y))).transposed()
+
+    down = Vector((0.0, 0.0, -1.0))
+    world = Matrix((down, target, down.cross(target))).transposed()
+    return world @ local.transposed()
 
 
 def _rest_side_lead(pb) -> float:
@@ -513,13 +577,14 @@ def _level_frame(pb, target: Vector):
     return Matrix((side, target, up)).transposed()
 
 
-def _flatten_bone(armature, pb, direction, level_bank=True) -> bool:
+def _flatten_bone(armature, pb, direction, level_bank=True, palm_local=None) -> bool:
     """Swings one pose bone's forward axis onto `direction`.
 
-    With `level_bank` the bone's lateral axis is laid flat as well, so the
-    sole or palm cannot roll sideways.  Only the bone itself is rotated.  Its
-    parents - the shin of a foot, the forearm and shoulder of a hand - keep
-    the pose the retargeter gave them.
+    With `palm_local` the bone's palm normal is turned straight down so the
+    palm and fingers lie flat; otherwise, with `level_bank`, the bone's
+    lateral axis is laid flat so the sole cannot roll sideways.  Only the bone
+    itself is rotated.  Its parents - the shin of a foot, the forearm and
+    shoulder of a hand - keep the pose the retargeter gave them.
     """
     current = pb.tail - pb.head
     if current.length < 1.0e-6:
@@ -531,7 +596,9 @@ def _flatten_bone(armature, pb, direction, level_bank=True) -> bool:
         return False
     target.normalize()
 
-    desired = _level_frame(pb, target) if level_bank else None
+    desired = _palm_frame(target, palm_local) if palm_local is not None else None
+    if desired is None and level_bank:
+        desired = _level_frame(pb, target)
     if desired is None:
         swing = _swing_between(current, target, current)
         if swing is None:
@@ -594,8 +661,24 @@ def _flatten_to_floor(armature, primary: dict) -> int:
             continue
 
         foot = source in _FOOT_SOURCES
-        if _level_bone(armature, pb, pose_floor, threshold, foot):
-            flattened += 1
+        side = _source_side(source)
+        palm_world = None
+        if foot:
+            # The sole keeps the flat pitch of the rest pose.
+            if _level_bone(armature, pb, pose_floor, threshold, True):
+                flattened += 1
+        else:
+            # A planted palm lies face down, not on its pinky edge.
+            palm_world = _palm_normal_direction(
+                armature,
+                target,
+                _first_target(targets_of, f"finger2-1.{side}"),
+                _first_target(targets_of, f"finger5-1.{side}"),
+                _first_target(targets_of, f"finger1-1.{side}"),
+            )
+            if _level_bone(armature, pb, pose_floor, threshold, False,
+                           palm_world=palm_world):
+                flattened += 1
 
         # The toes/fingers of this limb are the sources with the same prefix
         # and side.  A Rigify finger control is not a child of the hand bone
@@ -603,7 +686,6 @@ def _flatten_to_floor(armature, primary: dict) -> int:
         # hierarchy cannot be used here.  The contact was leveled first, so
         # read the child heights after it moved.
         prefix = _TOE_SOURCE_PREFIX if foot else _FINGER_SOURCE_PREFIX
-        side = _source_side(source)
         child_threshold = (
             rigs.FOOT_FLOOR_THRESHOLD if foot else rigs.HAND_FLOOR_THRESHOLD
         )
@@ -622,7 +704,8 @@ def _flatten_to_floor(armature, primary: dict) -> int:
             if child is None:
                 continue
             if _level_bone(
-                armature, child, pose_floor, child_threshold, foot, force=True
+                armature, child, pose_floor, child_threshold, foot, force=True,
+                palm_world=palm_world,
             ):
                 flattened += 1
     return flattened
