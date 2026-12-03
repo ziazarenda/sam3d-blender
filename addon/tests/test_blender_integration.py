@@ -547,11 +547,6 @@ def _grounded(name, snapshot: dict, floor: float, threshold: float) -> bool:
     return snapshot[name][1].z <= floor + threshold
 
 
-def _grounded(name, snapshot: dict, floor: float, threshold: float) -> bool:
-    """Whether a bone in the snapshot rests within its threshold of the floor."""
-    return snapshot[name][1].z <= floor + threshold
-
-
 def _pitch(direction: Vector) -> float:
     """The angle of a bone's forward axis above the world XY plane, in degrees."""
     d = direction.normalized()
@@ -561,6 +556,34 @@ def _pitch(direction: Vector) -> float:
 def _bank(lateral: Vector) -> float:
     """The angle of a bone's lateral axis out of the world XY plane, in degrees."""
     return math.degrees(math.asin(max(-1.0, min(1.0, lateral.z))))
+
+
+def _posed_palm(armature, hand_name, index_name, pinky_name, thumb_name):
+    """The geometric palm normal of a posed hand, or None."""
+    hand = armature.pose.bones.get(hand_name)
+    index = armature.pose.bones.get(index_name)
+    pinky = armature.pose.bones.get(pinky_name)
+    thumb = armature.pose.bones.get(thumb_name)
+    if hand is None or index is None or pinky is None:
+        return None
+    thumb_direction = None
+    if thumb is not None:
+        thumb_direction = tuple(thumb.tail - thumb.head)
+    normal = rigs.palm_normal(
+        tuple(hand.tail - hand.head),
+        tuple(index.head),
+        tuple(pinky.head),
+        thumb_direction,
+    )
+    return Vector(normal) if normal is not None else None
+
+
+def _mapped_target(mapping: dict, source: str):
+    """The first target a source maps onto, or None."""
+    value = mapping.get(source)
+    if isinstance(value, str):
+        return value
+    return value[0] if value else None
 
 
 def test_flatten_to_floor(pose_path: str) -> None:
@@ -586,6 +609,8 @@ def test_flatten_to_floor(pose_path: str) -> None:
         "forearm.L": ((0.5, 0.0, 0.6), (0.5, 0.0, 0.1)),
         "hand_fk.L": ((0.5, 0.0, 0.1), (0.62, 0.0, 0.03)),
         "f_index.01.L": ((0.62, 0.0, 0.03), (0.72, 0.0, -0.03)),
+        "f_pinky.01.L": ((0.62, 0.06, 0.03), (0.68, 0.12, -0.01)),
+        "thumb.01.L": ((0.60, -0.05, 0.06), (0.55, -0.09, 0.01)),
         "forearm.R": ((-0.5, 0.0, 0.6), (-0.5, 0.0, 0.5)),
         "hand_fk.R": ((-0.5, 0.0, 0.5), (-0.62, 0.0, 0.42)),
     }
@@ -594,7 +619,8 @@ def test_flatten_to_floor(pose_path: str) -> None:
         "shin.L": "root", "foot_fk.L": "shin.L", "toe_fk.L": "foot_fk.L",
         "shin.R": "root", "foot_fk.R": "shin.R", "toe_fk.R": "foot_fk.R",
         "forearm.L": "root", "hand_fk.L": "forearm.L",
-        "f_index.01.L": "hand_fk.L",
+        "f_index.01.L": "hand_fk.L", "f_pinky.01.L": "hand_fk.L",
+        "thumb.01.L": "hand_fk.L",
         "forearm.R": "root", "hand_fk.R": "forearm.R",
     }
     mapping = {
@@ -604,7 +630,9 @@ def test_flatten_to_floor(pose_path: str) -> None:
         "toe2-1.R": "toe_fk.R",
         "wrist.L": "hand_fk.L",
         "wrist.R": "hand_fk.R",
+        "finger1-1.L": "thumb.01.L",
         "finger2-1.L": "f_index.01.L",
+        "finger5-1.L": "f_pinky.01.L",
     }
     pose = {
         "bone_world_rotations": {name: [1.0, 0.0, 0.0, 0.0] for name in mapping},
@@ -615,6 +643,7 @@ def test_flatten_to_floor(pose_path: str) -> None:
     for name, degrees in (
         ("foot.L", 25.0), ("toe2-1.L", 20.0),
         ("wrist.L", -20.0), ("finger2-1.L", 25.0),
+        ("finger5-1.L", 25.0), ("finger1-1.L", 15.0),
     ):
         rotation = Quaternion((0.0, 1.0, 0.0), math.radians(degrees))
         pose["bone_world_rotations"][name] = [
@@ -623,7 +652,8 @@ def test_flatten_to_floor(pose_path: str) -> None:
 
     rig = build_rig("SAM3DFlatten", bones, parents)
     contacts = ("foot_fk.L", "foot_fk.R", "hand_fk.L", "hand_fk.R")
-    names = contacts + ("toe_fk.L", "toe_fk.R", "f_index.01.L",
+    names = contacts + ("toe_fk.L", "toe_fk.R",
+                        "f_index.01.L", "f_pinky.01.L", "thumb.01.L",
                         "shin.L", "shin.R", "forearm.L", "forearm.R")
     try:
         # The default (off) must be byte-for-byte repeatable: applying the
@@ -645,65 +675,74 @@ def test_flatten_to_floor(pose_path: str) -> None:
         floor = _pose_floor(default, contacts)
         check(abs(floor - 0.1) < 1.0e-6, f"unexpected pose floor {floor}")
 
-        # The feet keep their rest pitch (the flat sole), while the hands and
-        # fingers lie horizontal.
-        for name, threshold, use_rest in (
-            ("foot_fk.L", rigs.FOOT_FLOOR_THRESHOLD, True),
-            ("toe_fk.L", rigs.FOOT_FLOOR_THRESHOLD, True),
-            ("hand_fk.L", rigs.HAND_FLOOR_THRESHOLD, False),
-            ("f_index.01.L", rigs.HAND_FLOOR_THRESHOLD, False),
-        ):
+        # The feet keep their rest pitch (the flat sole, no sideways bank).
+        for name in ("foot_fk.L", "toe_fk.L"):
             check(
-                _grounded(name, default, floor, threshold),
+                _grounded(name, default, floor, rigs.FOOT_FLOOR_THRESHOLD),
                 f"the test rig's {name} is not planted",
             )
             rest = rig.data.bones[name]
             rest_pitch = _pitch(rest.tail_local - rest.head_local)
-            expected = rest_pitch if use_rest else 0.0
             check(
-                abs(_pitch(default[name][0]) - expected) > 1.0e-3,
+                abs(_pitch(default[name][0]) - rest_pitch) > 1.0e-3,
                 f"the default pose of {name} already has the expected pitch",
             )
             check(
-                abs(_pitch(flattened[name][0]) - expected) < 1.0e-3,
+                abs(_pitch(flattened[name][0]) - rest_pitch) < 1.0e-3,
                 f"{name} has pitch {_pitch(flattened[name][0]):.3f}, "
-                f"expected {expected:.3f}",
+                f"expected {rest_pitch:.3f}",
             )
             check(
                 abs(_bank(flattened[name][3])) < 1.0e-3,
                 f"{name} banked its lateral axis: "
                 f"{_bank(flattened[name][3]):.6f}°",
             )
-            # The foot and hand keep their own heading.  A toe or finger sits
-            # on a parent that was leveled first, so its heading follows that
-            # parent; only its flatness is meaningful.
-            if name in ("foot_fk.L", "hand_fk.L"):
-                before_heading = Vector(
-                    (default[name][0].x, default[name][0].y, 0.0)
-                )
-                after_heading = Vector(
-                    (flattened[name][0].x, flattened[name][0].y, 0.0)
-                )
-                check(
-                    before_heading.length > 1.0e-6
-                    and after_heading.length > 1.0e-6
-                    and _angle_degrees(before_heading, after_heading) < 1.0e-2,
-                    f"{name} changed its heading while flattening by "
-                    f"{_angle_degrees(before_heading, after_heading):.6f}°",
-                )
+
+        # The hands and fingers lie horizontal with the palm straight down,
+        # not standing on their pinky edge.
+        check(
+            _grounded("hand_fk.L", default, floor, rigs.HAND_FLOOR_THRESHOLD),
+            "the test rig's hand_fk.L is not planted",
+        )
+        for name in ("hand_fk.L", "f_index.01.L", "f_pinky.01.L", "thumb.01.L"):
+            check(
+                abs(_pitch(default[name][0])) > 1.0e-3,
+                f"the default pose of {name} is already level",
+            )
+            check(
+                abs(_pitch(flattened[name][0])) < 1.0e-3,
+                f"{name} has pitch {_pitch(flattened[name][0]):.3f}, expected 0",
+            )
+        palm = _posed_palm(
+            rig, "hand_fk.L", "f_index.01.L", "f_pinky.01.L", "thumb.01.L"
+        )
+        check(palm is not None, "the grounded hand has no palm normal")
+        if palm is not None:
+            check(
+                palm.dot(Vector((0.0, 0.0, -1.0))) > 0.99,
+                f"the grounded hand rests on its edge, palm normal {palm}",
+            )
+        for name in ("hand_fk.L", "foot_fk.L"):
+            before_heading = Vector((default[name][0].x, default[name][0].y, 0.0))
+            after_heading = Vector((flattened[name][0].x, flattened[name][0].y, 0.0))
+            check(
+                before_heading.length > 1.0e-6
+                and after_heading.length > 1.0e-6
+                and _angle_degrees(before_heading, after_heading) < 1.0e-2,
+                f"{name} changed its heading while flattening by "
+                f"{_angle_degrees(before_heading, after_heading):.6f}°",
+            )
 
         # The foot pitches down to its flat sole instead of hovering at the
-        # ankle height, and the toe/hand/finger lie flat.
+        # ankle height, and the toe lies flat.
         check(
             flattened["foot_fk.L"][2].z < flattened["foot_fk.L"][1].z - 0.01,
             "the grounded foot was kept horizontal instead of pitching down",
         )
-        for name in ("toe_fk.L", "hand_fk.L", "f_index.01.L"):
-            check(
-                abs(flattened[name][2].z - flattened[name][1].z) < 1.0e-6,
-                f"{name} is not flat: tail {flattened[name][2].z} != "
-                f"head {flattened[name][1].z}",
-            )
+        check(
+            abs(flattened["toe_fk.L"][2].z - flattened["toe_fk.L"][1].z) < 1.0e-6,
+            "the grounded toe is not flat",
+        )
 
         # The airborne foot, its toe and the airborne hand are untouched.
         for name, threshold in (
@@ -847,7 +886,12 @@ def test_flatten_to_floor(pose_path: str) -> None:
                             f"{_pitch(flattened[target][0]):.3f}, expected "
                             f"{expected:.3f}",
                         )
-                        if not foot:
+                        if foot:
+                            check(
+                                abs(_bank(flattened[target][3])) < 1.0e-3,
+                                f"the {label} {source} target {target} banked",
+                            )
+                        else:
                             check(
                                 abs(
                                     flattened[target][2].z
@@ -855,11 +899,19 @@ def test_flatten_to_floor(pose_path: str) -> None:
                                 ) < 1.0e-4,
                                 f"the {label} hand {target} is not flat",
                             )
-                        check(
-                            abs(_bank(flattened[target][3])) < 1.0e-3,
-                            f"the {label} {source} target {target} banked its "
-                            "lateral axis",
-                        )
+                            side = source[-1]
+                            palm = _posed_palm(
+                                armature, target,
+                                _mapped_target(mapping, f"finger2-1.{side}"),
+                                _mapped_target(mapping, f"finger5-1.{side}"),
+                                _mapped_target(mapping, f"finger1-1.{side}"),
+                            )
+                            check(
+                                palm is not None
+                                and palm.dot(Vector((0.0, 0.0, -1.0))) > 0.99,
+                                f"the {label} hand {target} rests on its edge: "
+                                f"{palm}",
+                            )
                     else:
                         check(
                             _angle_degrees(

@@ -477,6 +477,48 @@ def floor_level_direction(
     return level_direction(vector, rest_vector)
 
 
+def palm_normal(forward, index, pinky, thumb=None):
+    """The unit normal of a palm plane, or None.
+
+    `forward` is the hand's forward axis, `index` and `pinky` are the base
+    points of those fingers and `thumb` the thumb's forward axis.  The palm
+    plane is spanned by the hand's forward axis and the line across the
+    knuckles (pinky base minus index base), so its normal is the cross
+    product.  The thumb sticks out of the palm, so its direction picks the
+    palm side over the back of the hand.
+    """
+    def subtract(a, b):
+        return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+    def cross(a, b):
+        return (
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        )
+
+    def unit(vector):
+        length = math.sqrt(sum(value * value for value in vector))
+        if length < 1.0e-9:
+            return None
+        return tuple(value / length for value in vector)
+
+    hand_forward = unit(forward)
+    spread = unit(subtract(pinky, index))
+    if hand_forward is None or spread is None:
+        return None
+    normal = unit(cross(hand_forward, spread))
+    if normal is None:
+        return None
+    if thumb is not None:
+        thumb_axis = unit(thumb)
+        if thumb_axis is not None and sum(
+            normal[i] * thumb_axis[i] for i in range(3)
+        ) < 0.0:
+            normal = tuple(-value for value in normal)
+    return normal
+
+
 def root_height_reference(bones) -> str | None:
     """The bone whose rest head marks the pelvis height, or None.
 
