@@ -86,8 +86,9 @@ The packaging script:
 
 1. finds the portable build (`build-portable[-cuda]/sam3d-cli`) and rejects a
    stale binary whose `--help` has no `--worker`;
-2. requires an `$ORIGIN` RPATH (patching with `patchelf` when available),
-   otherwise the binary would only run on the build machine;
+2. rewrites the staged binary's RPATH to exactly `$ORIGIN` and scrubs the
+   checkout path from bundled libraries (the Pixi/conda GCC driver always
+   appends `$CONDA_PREFIX/lib`), so the zip runs on any machine;
 3. copies the recursive `ldd` closure into `sam3d_blender/bin/`, plus — for
    the CUDA variant — the libraries ONNX Runtime `dlopen()`s and which `ldd`
    never lists (`libonnxruntime_providers_cuda.so`, cuBLAS, cuDNN, nvRTC).
@@ -335,4 +336,15 @@ world space directions of 42 segments - every limb, every clavicle, both
 parts of the spine and all 30 finger bones - have to agree within 2°, the
 pelvis has to end up at the same height and a masked bone has to keep its
 rest angle against its parent on every rig.
+
+## License
+
+The engine and the Blender extension are free software: you can redistribute
+them and/or modify them under the terms of the GNU General Public License as
+published by the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.  See [`LICENSE`](LICENSE) for the full text.
+
+The downloaded model bundles keep their upstream licenses; the detector and
+face landmarker manifests record Apache-2.0, and the body bundle's license is
+the one published with its upstream weights.
 

@@ -124,7 +124,7 @@ class SAM3D_PG_settings(bpy.types.PropertyGroup):
         name="Flatten hands",
         description=(
             "Level hands and fingers that are planted on the pose floor, "
-            "palms down, keeping their heading; airborne hands keep the "
+            "palms down while keeping their heading. Airborne hands keep the "
             "predicted pitch"
         ),
         default=False,
@@ -133,7 +133,7 @@ class SAM3D_PG_settings(bpy.types.PropertyGroup):
         name="Flatten feet",
         description=(
             "Level feet and toes that are planted on the pose floor, keeping "
-            "the rest sole pitch and their heading; airborne feet keep the "
+            "the rest sole pitch and their heading. Airborne feet keep the "
             "predicted pitch"
         ),
         default=False,

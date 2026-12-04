@@ -44,6 +44,32 @@ def verify_existing(path: Path, expected_bytes: int, expected_sha256: str) -> bo
     return sha256_file(path).lower() == expected_sha256.lower()
 
 
+def safe_target(dest: Path, rel_path: str) -> Path:
+    """Resolves a manifest path and rejects escapes from ``dest``."""
+    candidate = Path(rel_path)
+    if candidate.is_absolute():
+        raise RuntimeError(f"manifest path must be relative: {rel_path!r}")
+    resolved_dest = dest.resolve()
+    target = (resolved_dest / candidate).resolve()
+    try:
+        target.relative_to(resolved_dest)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"manifest path escapes the destination: {rel_path!r}"
+        ) from exc
+    return target
+
+
+def validate_entry(rel_path: str, expected_bytes: int, expected_sha256: str) -> None:
+    if expected_bytes <= 0:
+        raise RuntimeError(f"manifest entry {rel_path!r} has no byte count")
+    if len(expected_sha256) != 64 or any(
+        character not in "0123456789abcdefABCDEF"
+        for character in expected_sha256
+    ):
+        raise RuntimeError(f"manifest entry {rel_path!r} has an invalid SHA-256")
+
+
 def download_file(url: str, dest: Path, expected_bytes: int, expected_sha256: str) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
@@ -56,9 +82,14 @@ def download_file(url: str, dest: Path, expected_bytes: int, expected_sha256: st
     try:
         with urllib.request.urlopen(req, timeout=60) as resp, part.open("wb") as out:
             while chunk := resp.read(1024 * 1024):
+                total += len(chunk)
+                if total > expected_bytes:
+                    raise RuntimeError(
+                        f"Download for {dest.name} exceeded the expected "
+                        f"{expected_bytes} bytes"
+                    )
                 out.write(chunk)
                 hasher.update(chunk)
-                total += len(chunk)
                 if expected_bytes > 0:
                     pct = int((total * 100) // expected_bytes)
                     if pct >= last_pct + 10 or total == expected_bytes:
@@ -67,9 +98,11 @@ def download_file(url: str, dest: Path, expected_bytes: int, expected_sha256: st
                         exp_mb = expected_bytes / (1024 * 1024)
                         print(f"    {pct:3d}% ({mb:.1f} / {exp_mb:.1f} MiB)", flush=True)
     except urllib.error.URLError as exc:
-        if part.exists():
-            part.unlink()
+        part.unlink(missing_ok=True)
         raise RuntimeError(f"Download failed for {url}: {exc}") from exc
+    except Exception:
+        part.unlink(missing_ok=True)
+        raise
 
     if total != expected_bytes:
         part.unlink(missing_ok=True)
@@ -121,7 +154,8 @@ def run(
     )
 
     for rel_path, expected_bytes, expected_sha256, label in items:
-        target = dest / rel_path
+        validate_entry(rel_path, expected_bytes, expected_sha256)
+        target = safe_target(dest, rel_path)
         url = f"https://huggingface.co/{repo}/resolve/{revision}/{subdir}/{rel_path}"
 
         if verify_existing(target, expected_bytes, expected_sha256):

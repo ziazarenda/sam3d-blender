@@ -38,6 +38,7 @@ import os
 import pathlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -156,25 +157,143 @@ def rpath_of(binary: pathlib.Path) -> str:
 
 
 def require_origin_rpath(binary: pathlib.Path) -> None:
+    """Warn when the source build was not configured with SAM3D_PORTABLE.
+
+    The packager rewrites the *staged* copy to exactly ``$ORIGIN`` anyway,
+    but a portable source build keeps ``ldd`` resolution deterministic while
+    the library closure is collected.
+    """
     rpath = rpath_of(binary)
-    if "$ORIGIN" in rpath:
-        return
-    patchelf = shutil.which("patchelf")
-    if patchelf:
-        print(f"Patching {binary.name} RPATH {rpath or '(none)'} -> $ORIGIN")
-        subprocess.run(
-            [patchelf, "--set-rpath", "$ORIGIN", str(binary)],
-            check=True,
-            capture_output=True,
+    if "$ORIGIN" not in rpath:
+        print(
+            f"WARNING: {binary} has no $ORIGIN RPATH (found {rpath or '(none)'}); "
+            "the packaged copy will still be rewritten, but rebuild it with "
+            "`pixi run build-portable` (CMake -DSAM3D_PORTABLE=ON) for a "
+            "reproducible bundle.",
+            file=sys.stderr,
         )
-        if "$ORIGIN" in rpath_of(binary):
-            return
-    raise SystemExit(
-        f"{binary} has no $ORIGIN RPATH (found {rpath or '(none)'}), so it would "
-        "only run on the build machine.\n"
-        "Rebuild it as a portable build: `pixi run build-portable`"
-        " (CMake -DSAM3D_PORTABLE=ON)."
+
+
+def _elf_rpath_offsets(data: bytes) -> list[tuple[int, int]]:
+    """``(offset, length)`` of every DT_RPATH/DT_RUNPATH string in ELF64 LE."""
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return []
+    e_shoff = struct.unpack_from("<Q", data, 0x28)[0]
+    e_shentsize = struct.unpack_from("<H", data, 0x3A)[0]
+    e_shnum = struct.unpack_from("<H", data, 0x3C)[0]
+    e_shstrndx = struct.unpack_from("<H", data, 0x3E)[0]
+    if not e_shoff or not e_shnum or e_shstrndx >= e_shnum:
+        return []
+
+    sections: list[tuple[int, int, int, int, int]] = []
+    for index in range(e_shnum):
+        offset = e_shoff + index * e_shentsize
+        if offset + 64 > len(data):
+            return []
+        name, kind = struct.unpack_from("<II", data, offset)
+        _addr, file_offset, size = struct.unpack_from("<QQQ", data, offset + 0x10)
+        link = struct.unpack_from("<I", data, offset + 0x28)[0]
+        sections.append((name, kind, file_offset, size, link))
+
+    shstr = sections[e_shstrndx][2]
+
+    def section_name(name_offset: int) -> str:
+        end = data.find(b"\0", shstr + name_offset)
+        return data[shstr + name_offset : end].decode("latin1")
+
+    dynamic = next(
+        (section for section in sections
+         if section[1] == 6 and section_name(section[0]) == ".dynamic"),
+        None,
     )
+    if dynamic is None:
+        return []
+    dynstr = sections[dynamic[4]]
+    dynamic_offset, dynamic_size = dynamic[2], dynamic[3]
+    string_offset = dynstr[2]
+
+    found: list[tuple[int, int]] = []
+    for index in range(dynamic_size // 16):
+        tag, value = struct.unpack_from("<qQ", data, dynamic_offset + index * 16)
+        if tag in (15, 29):  # DT_RPATH, DT_RUNPATH
+            start = string_offset + value
+            end = data.find(b"\0", start)
+            if end >= 0:
+                found.append((start, end - start))
+    return found
+
+
+def set_elf_rpath(binary: pathlib.Path, rpath: str = "$ORIGIN") -> None:
+    """Rewrites DT_RPATH/DT_RUNPATH in place, without needing patchelf.
+
+    The Pixi/conda GCC driver appends ``-rpath $CONDA_PREFIX/lib`` to every
+    link, so even a SAM3D_PORTABLE build ends up with an absolute build path
+    after ``$ORIGIN``.  The string table entry is long enough to hold
+    ``$ORIGIN``; the remaining bytes are zeroed.
+    """
+    data = bytearray(binary.read_bytes())
+    entries = _elf_rpath_offsets(bytes(data))
+    if not entries:
+        raise SystemExit(f"{binary} has no DT_RPATH/DT_RUNPATH to rewrite")
+    encoded = rpath.encode()
+    for start, length in entries:
+        if len(encoded) > length:
+            raise SystemExit(
+                f"{binary}: existing RPATH entry is too short to hold {rpath!r}"
+            )
+        data[start : start + len(encoded)] = encoded
+        data[start + len(encoded) : start + length] = b"\0" * (length - len(encoded))
+    binary.write_bytes(bytes(data))
+
+
+def _neutral_prefix(length: int) -> bytes:
+    prefix = b"/opt/conda"
+    return (prefix + b"/" * max(0, length - len(prefix)))[:length]
+
+
+def scrub_local_paths(root: pathlib.Path) -> list[str]:
+    """Removes this checkout's absolute path from every staged file.
+
+    Third-party conda binaries embed the install prefix in ``.rodata``
+    (OpenSSL config dirs, assert include paths).  Replace the prefix with a
+    same-length neutral path so offsets and string terminators stay intact.
+    """
+    markers = [str(ROOT).encode(), b"/run/media/daniel", b"/home/daniel"]
+    replacements = [(marker, _neutral_prefix(len(marker))) for marker in markers]
+    changed: list[str] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        data = path.read_bytes()
+        updated = data
+        for marker, neutral in replacements:
+            if marker in updated:
+                updated = updated.replace(marker, neutral)
+        if updated != data:
+            path.write_bytes(updated)
+            changed.append(str(path.relative_to(root)))
+    return changed
+
+
+def assert_no_local_paths(root: pathlib.Path) -> None:
+    markers = (str(ROOT).encode(), b"/run/media/daniel", b"/home/daniel")
+    hits: list[str] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        data = path.read_bytes()
+        for marker in markers:
+            if marker in data:
+                hits.append(
+                    f"{path.relative_to(root)}: "
+                    f"{marker.decode('utf-8', 'replace')}"
+                )
+                break
+    if hits:
+        raise SystemExit(
+            "Refusing to package: local build paths remain in the staged tree:\n  "
+            + "\n  ".join(hits)
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -412,12 +531,19 @@ def stage_package(
             continue
         relative = path.relative_to(PACKAGE)
         # bin/ is regenerated below from the chosen build; never inherit a
-        # stale manual copy from the source tree.
-        if relative.parts and relative.parts[0] == "bin":
+        # stale manual copy from the source tree.  maps/ is runtime user data
+        # written by the template operators, never part of a release.
+        if relative.parts and relative.parts[0] in {"bin", "maps"}:
             continue
         target = staged / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target)
+
+    # The GPL text lives at the repository root; ship it inside the package so
+    # recipients of the zip receive the license with the binaries.
+    license_file = ROOT / "LICENSE"
+    if license_file.is_file():
+        shutil.copy2(license_file, staged / "LICENSE")
 
     bin_dir = staged / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -592,6 +718,18 @@ def package(args: argparse.Namespace) -> int:
                 include_models=args.include_models,
                 release=args.release,
             )
+            # The conda GCC driver appends $CONDA_PREFIX/lib to the RPATH of
+            # every link, so normalise the staged copy to exactly $ORIGIN and
+            # remove the checkout path from third-party .rodata strings.
+            set_elf_rpath(staged / "bin" / "sam3d-cli")
+            if args.release:
+                changed = scrub_local_paths(staged)
+                if changed:
+                    print(
+                        f"[{variant}] scrubbed local build paths from "
+                        f"{len(changed)} file(s)"
+                    )
+                assert_no_local_paths(staged)
             verify_staged(staged / "bin")
 
             if args.no_blender_build:

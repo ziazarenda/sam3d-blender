@@ -6,6 +6,12 @@ project(sam3d_blender
     LANGUAGES CXX
 )
 
+# Keep the engine and its tests warning-clean.  The tests are compiled with
+# the same flags, so a regression fails CI before it reaches a release.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options(-Wall -Wextra)
+endif()
+
 # The packaged Blender extension ships sam3d-cli next to its shared libraries
 # in sam3d_blender/bin/, so that binary has to find them through $ORIGIN
 # instead of through the absolute Pixi environment path CMake would bake in.
