@@ -11,3 +11,4 @@ __pycache__/
 dist/
 addon/*.zip
 addon/sam3d_blender/bin/
+addon/sam3d_blender/maps/

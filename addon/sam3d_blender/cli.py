@@ -558,6 +558,9 @@ class WorkerHandle:
                         stream.close()
                     except OSError:
                         pass
+        thread = self._stderr_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
         self._proc = None
         self._settings = None
         self._lines = None

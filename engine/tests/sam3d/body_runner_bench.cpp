@@ -212,7 +212,8 @@ int main(int argc, char** argv)
         }
 
         if (iterations > 1)
-            std::cout << "warm_avg_ms " << (rest_sum / (iterations - 1)) << "\n";
+            std::cout << "first_ms " << first_ms << "\n"
+                      << "warm_avg_ms " << (rest_sum / (iterations - 1)) << "\n";
         std::cout << "deterministic " << (hash_mismatch ? "NO" : "YES") << "\n";
         std::cout << "rss_end_kib " << read_status_kib("VmRSS")
                   << " rss_hwm_kib " << read_status_kib("VmHWM") << "\n";

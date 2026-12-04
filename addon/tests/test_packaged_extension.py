@@ -81,6 +81,35 @@ def main() -> int:
             print(f"FAIL: {archive.name} contains no blender_manifest.toml")
             return 1
 
+        # A release zip must not contain the build machine's checkout path.
+        # Development zips intentionally keep repo_root in the config JSON.
+        config = package / "sam3d_blender.json"
+        release = False
+        if config.is_file():
+            release = "repo_root" not in json.loads(config.read_text(encoding="utf-8"))
+        if release:
+            leaks = []
+            for path in root.rglob("*"):
+                if not path.is_file():
+                    continue
+                data = path.read_bytes()
+                for marker in (str(REPO).encode(), b"/run/media/daniel", b"/home/daniel"):
+                    if marker in data:
+                        leaks.append(
+                            f"{path.relative_to(root)}: "
+                            f"{marker.decode('utf-8', 'replace')}"
+                        )
+                        break
+            check(
+                not leaks,
+                "release zip leaks local build paths: " + "; ".join(leaks),
+            )
+
+        check(
+            (package / "LICENSE").is_file(),
+            "the package does not include the license text",
+        )
+
         binary = package / "bin" / "sam3d-cli"
         check(binary.is_file(), f"the bundled engine is missing ({binary})")
         if not binary.is_file():

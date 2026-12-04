@@ -12,6 +12,7 @@ from pathlib import Path
 
 URL = "https://huggingface.co/hr16/yolox-onnx/resolve/main/yolox_s.onnx"
 EXPECTED_SHA256 = "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063"
+MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
 
 
 def sha256_file(path: Path) -> str:
@@ -45,12 +46,20 @@ def run(
         try:
             with urllib.request.urlopen(req, timeout=60) as resp, part.open("wb") as out:
                 while chunk := resp.read(1024 * 1024):
+                    total += len(chunk)
+                    if total > MAX_DOWNLOAD_BYTES:
+                        raise RuntimeError(
+                            f"Download for {dest.name} exceeded "
+                            f"{MAX_DOWNLOAD_BYTES} bytes"
+                        )
                     out.write(chunk)
                     hasher.update(chunk)
-                    total += len(chunk)
         except urllib.error.URLError as exc:
             part.unlink(missing_ok=True)
             raise RuntimeError(f"Download failed: {exc}") from exc
+        except Exception:
+            part.unlink(missing_ok=True)
+            raise
 
         actual = hasher.hexdigest().lower()
         if actual != EXPECTED_SHA256:

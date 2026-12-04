@@ -2120,6 +2120,7 @@ def test_map_templates() -> None:
         {"upperarm01.L": "spine01", "head": "spine01"},
         ["spine01", "upperarm01.L", "head"],
     )
+    armature_name = armature.name
     bpy.context.view_layer.objects.active = armature
 
     settings = bpy.context.scene.sam3d_pose
@@ -2163,6 +2164,7 @@ def test_map_templates() -> None:
     # The shape key template works the same way.
     mesh_data = bpy.data.meshes.new("SAM3DTestTemplateFace")
     mesh = bpy.data.objects.new("SAM3DTestTemplateFace", mesh_data)
+    mesh_name = mesh.name
     bpy.context.collection.objects.link(mesh)
     mesh.shape_key_add(name="Basis")
     mesh.shape_key_add(name="Jaw Open")
@@ -2190,8 +2192,21 @@ def test_map_templates() -> None:
         f"expected {len(face_applier.BLENDSHAPE_NAMES)}",
     )
 
+    # The New Template operators write into the addon maps/ folder; remove
+    # those test artefacts so a later package run never ships them.
+    from sam3d_blender import operators
+
+    maps_dir = pathlib.Path(operators._maps_dir(create=False))
+    for filename in (
+        operators._safe_map_filename("bone_map", armature_name),
+        operators._safe_map_filename("shape_key_map", mesh_name),
+    ):
+        (maps_dir / filename).unlink(missing_ok=True)
+
     settings.custom_bone_map = ""
+    settings.custom_bone_map_path = ""
     settings.custom_face_map = ""
+    settings.custom_face_map_path = ""
     settings.face_mesh = None
     settings.armature = None
     bpy.data.objects.remove(mesh, do_unlink=True)

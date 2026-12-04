@@ -59,7 +59,24 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def fetch(url, dest, expected_bytes):
+def safe_target(dest, name):
+    """Resolves a bundle file name and rejects escapes from ``dest``."""
+    candidate = Path(name)
+    if candidate.is_absolute():
+        raise RuntimeError("bundle path must be relative: " + repr(name))
+    resolved_dest = Path(dest).resolve()
+    target = (resolved_dest / candidate).resolve()
+    try:
+        target.relative_to(resolved_dest)
+    except ValueError as exc:
+        raise RuntimeError("bundle path escapes the destination: " + repr(name)) from exc
+    return target
+
+
+MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
+
+
+def fetch(url, dest, expected_bytes, expected_sha256=None):
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
     req = urllib.request.Request(url, headers={"User-Agent": "sam3d-downloader/1.0"})
@@ -73,21 +90,35 @@ def fetch(url, dest, expected_bytes):
                 chunk = resp.read(1024 * 1024)
                 if not chunk:
                     break
+                total += len(chunk)
+                if total > MAX_DOWNLOAD_BYTES:
+                    raise RuntimeError(
+                        "Download for " + dest.name + " exceeded "
+                        + str(MAX_DOWNLOAD_BYTES) + " bytes"
+                    )
                 out.write(chunk)
                 hasher.update(chunk)
-                total += len(chunk)
                 if expected_bytes > 0:
                     pct = int((total * 100) // expected_bytes)
                     if pct >= last_pct + 25:
                         last_pct = pct
                         print("    " + str(pct) + "% (" + str(total) + " bytes)", flush=True)
     except urllib.error.URLError as exc:
-        if part.exists():
-            part.unlink()
+        part.unlink(missing_ok=True)
         raise RuntimeError(f"Download failed for {url}: {exc}") from exc
+    except Exception:
+        part.unlink(missing_ok=True)
+        raise
 
+    actual = hasher.hexdigest()
+    if expected_sha256 is not None and actual.lower() != expected_sha256.lower():
+        part.unlink(missing_ok=True)
+        raise RuntimeError(
+            "SHA-256 mismatch for " + dest.name + ": expected "
+            + expected_sha256 + ", got " + actual
+        )
     part.replace(dest)
-    return total, hasher.hexdigest()
+    return total, actual
 
 
 def repo_revision():
@@ -117,22 +148,17 @@ def run(
     unpinned = []
 
     for name, pin in PINNED.items():
-        target = dest / name
+        target = safe_target(dest, name)
         url = RESOLVE + name
 
         if target.is_file() and pin is not None and sha256_file(target) == pin:
             print("[OK]   " + name)
         else:
             print("[GET]  " + name)
-            total, actual = fetch(url, target, 0)
+            total, actual = fetch(url, target, 0, pin)
             if pin is None:
                 print("       computed sha256 " + actual)
                 unpinned.append((name, actual, total))
-            elif actual != pin:
-                target.unlink(missing_ok=True)
-                raise RuntimeError(
-                    "SHA-256 mismatch for " + name + ": expected " + pin + ", got " + actual
-                )
 
         size = target.stat().st_size
         digest = pin if pin is not None else sha256_file(target)
