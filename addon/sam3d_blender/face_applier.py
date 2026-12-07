@@ -208,9 +208,11 @@ def _previously_driven(mesh) -> list:
 
 
 def apply_blendshapes(mesh, scores: dict, custom_mapping: str = "", keyframe: bool = False,
-                      frame: int = 0) -> dict:
+                      frame: int = 0, strength: float = 1.0) -> dict:
     """Applies the blendshape scores to the shape keys of `mesh`.
 
+    Every coefficient is multiplied by `strength` before it is written and the
+    result is clamped to the ``slider_min``/``slider_max`` of its shape key.
     The shape keys that a previous run drove are reset first, so a
     coefficient that disappears from the result does not leave a stale value
     behind.
@@ -239,9 +241,10 @@ def apply_blendshapes(mesh, scores: dict, custom_mapping: str = "", keyframe: bo
             unmatched.append(name)
             continue
 
-        value = float(scores.get(name, 0.0))
-        value = max(0.0, min(1.0, value))
-        block.value = value
+        value = float(scores.get(name, 0.0)) * float(strength)
+        low = float(getattr(block, "slider_min", 0.0))
+        high = float(getattr(block, "slider_max", 1.0))
+        block.value = max(low, min(high, value))
         applied[name] = block.name
         matched += 1
 

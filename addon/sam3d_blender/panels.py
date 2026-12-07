@@ -370,6 +370,7 @@ class SAM3D_PT_face_estimation(bpy.types.Panel):
         if opt_open:
             col = opt_box.column()
             col.scale_y = INPUT_SCALE_Y
+            col.prop(settings, "face_strength")
             col.prop(settings, "insert_keyframe")
 
         prefs = _preferences(context)

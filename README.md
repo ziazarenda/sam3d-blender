@@ -139,7 +139,7 @@ shows a **Setup required** box with **Preferences**, **Download Models** and
 
 | Panel | What it does |
 |---|---|
-| SAM 3D Pose | Estimates the pose from a reference image and applies it to the armature |
+| SAM 3D Body | Estimates the pose from a reference image and applies it to the armature |
 | SAM 3D Face | Runs the MediaPipe face pipeline and applies the 52 ARKit blendshapes |
 
 ### The two-step workflow
@@ -157,10 +157,10 @@ The pose panel is split into two deliberate steps:
    keypoints, so it is projected from the 3D joints of the model itself and
    drawn in the same confidence colours along the back.  The **Overlay** switch in the
    preview header turns the drawing off.
-2. **Apply Pose** puts the cached pose - and the face blendshapes - on the
-   selected rig.  It never runs the model again, so another rig or another
-   mapping can be tried without repeating the inference.  **Reset Pose**
-   clears the rig and keeps the cached estimation.
+2. **Apply Pose** puts the cached pose on the selected rig.  It never runs the
+   model again, so another rig or another mapping can be tried without
+   repeating the inference.  **Reset Pose** clears the rig and keeps the
+   cached estimation.
 
 The **SAM 3D Face** panel works the same way: **Estimate Face** runs the
 MediaPipe pipeline on a worker thread and only caches the result - the mesh
@@ -185,7 +185,8 @@ The panel keeps a fixed order:
 
 1. the image picker,
 2. the collapsible **Reference Preview**,
-3. **Options** (hands, face, mask offscreen bones, root height, keyframes),
+3. **Options** (hands, mask offscreen bones, root height, flatten hands and
+   feet, keyframes),
 4. **Detection** (manual box or the detector thresholds),
 5. **Estimate Pose** (with the live status and the **Cancel** button),
 6. the collapsible **Estimation Preview** with the **Overlay** switch in its
@@ -196,6 +197,35 @@ The panel keeps a fixed order:
 Bone names are translated through a rig preset: **Rigify (FK)** (the default)
 or **Custom map** (a JSON object).  Shape key names are matched by name and
 through a table of common aliases; a custom map is available too.
+
+### ARKit shape keys
+
+**Apply Face** drives the 52 ARKit blendshape coefficients that the MediaPipe
+face pipeline emits onto the shape keys of the **Face Target** mesh.  The
+pipeline only produces the coefficients, so any mesh with a matching set of
+shape keys can receive them:
+
+1. Add the ARKit blendshapes to the mesh as shape keys and name them with the
+   ARKit names (`jawOpen`, `mouthSmileLeft`, `browInnerUp`, ...).  The applier
+   matches by name first and then through a table of common aliases
+   (`Jaw Open`, `Smile.L`, `Blink_L`, ...), so the exact spelling is not
+   required.
+2. Pick that mesh as the **Face Target** in the **SAM 3D Face** panel, or leave
+   the field empty to fall back to the active object.
+3. **Estimate Face** caches the coefficients; **Apply Face** writes them to the
+   shape keys.  A coefficient without a matching key is skipped and counted in
+   the report, so a partial set of shape keys still works.
+
+**Face Strength**, in the **Options** box of **Face Estimation**, scales every
+coefficient before it is written: `1.0` applies the estimated expression, lower
+values soften it and higher values exaggerate it.  The scaled weight is clamped
+to the `slider_min` / `slider_max` of each shape key, so an exaggerated value
+never leaves a key outside the range its own slider allows.  **Reset Face**
+sets the driven keys back to zero and returns **Face Strength** to `1.0`.
+
+A mesh whose shape keys use entirely different names does not have to be
+renamed: point the **Shape Key Map** at the names instead (see
+[The custom maps](#the-custom-maps)).
 
 ### The custom maps
 

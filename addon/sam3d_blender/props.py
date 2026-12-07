@@ -64,6 +64,18 @@ class SAM3D_PG_settings(bpy.types.PropertyGroup):
         type=bpy.types.Object,
     )
     face_mesh: PointerProperty(name="Face mesh", type=bpy.types.Object)
+    face_strength: FloatProperty(
+        name="Face Strength",
+        description=(
+            "Multiplier for the applied shape key weights. 1.0 applies the "
+            "estimated expression, lower values soften it and higher values "
+            "exaggerate it; the result is clamped to each shape key's slider"
+        ),
+        default=1.0,
+        min=0.0,
+        soft_min=0.0,
+        soft_max=2.0,
+    )
 
     rig_preset: EnumProperty(
         name="Rig",

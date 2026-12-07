@@ -2056,6 +2056,29 @@ def test_face_application(face_path: str) -> None:
         expected = max(0.0, min(1.0, float(scores.get(name, 0.0))))
         worst = max(worst, abs(block.value - expected))
     check(worst < 1e-6, f"a blendshape value is off by {worst:.8f}")
+
+    # Face Strength scales every weight, and the scaled weight is clamped to
+    # the slider range of its own shape key.
+    block = exact.data.shape_keys.key_blocks["jawOpen"]
+    face_applier.apply_blendshapes(exact, {"jawOpen": 0.4}, strength=2.0)
+    check(
+        abs(block.value - 0.8) < 1e-6,
+        f"Face Strength did not scale the weight: {block.value} != 0.8",
+    )
+
+    block.slider_max = 0.5
+    face_applier.apply_blendshapes(exact, {"jawOpen": 0.4}, strength=2.0)
+    check(
+        abs(block.value - 0.5) < 1e-6,
+        f"the weight is not clamped to slider_max: {block.value} != 0.5",
+    )
+
+    block.slider_min = 0.25
+    face_applier.apply_blendshapes(exact, {"jawOpen": 0.0}, strength=1.0)
+    check(
+        abs(block.value - 0.25) < 1e-6,
+        f"the weight is not clamped to slider_min: {block.value} != 0.25",
+    )
     bpy.data.objects.remove(exact, do_unlink=True)
 
 
@@ -2122,6 +2145,22 @@ def test_face_two_step_workflow(face_path: str) -> None:
     check(
         bpy.ops.sam3d.apply_face.poll(),
         "Apply Face must stay enabled after a reset",
+    )
+
+    # Reset Face also returns Face Strength to its neutral value.
+    settings.face_strength = 1.5
+    result = bpy.ops.sam3d.apply_face()
+    check("FINISHED" in result, f"apply_face (strength) returned {result}")
+    check(
+        abs(settings.face_strength - 1.5) < 1e-6,
+        "Apply Face must not change Face Strength",
+    )
+    result = bpy.ops.sam3d.reset_face()
+    check("FINISHED" in result, f"reset_face (strength) returned {result}")
+    check(
+        abs(settings.face_strength - 1.0) < 1e-6,
+        f"Reset Face must return Face Strength to 1.0, got "
+        f"{settings.face_strength}",
     )
 
     # Reset Face must resolve the target like Apply Face: with no Face mesh
@@ -2950,6 +2989,10 @@ def test_panel_draw() -> None:
     check(
         "face_options_open" in estimation.properties,
         f"Face Estimation misses the Options section: {estimation.properties}",
+    )
+    check(
+        "face_strength" in estimation.properties,
+        f"Face Estimation misses Face Strength: {estimation.properties}",
     )
     check(
         "insert_keyframe" in estimation.properties,

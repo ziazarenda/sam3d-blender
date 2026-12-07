@@ -921,6 +921,7 @@ def _apply_face_result(context, settings, face_result: dict) -> dict:
         face_map_text,
         keyframe=bool(getattr(settings, "insert_keyframe", False)),
         frame=context.scene.frame_current,
+        strength=float(getattr(settings, "face_strength", 1.0)),
     )
     if not report.get("matched"):
         raise ValueError(
@@ -1868,8 +1869,9 @@ class SAM3D_OT_reset_face(bpy.types.Operator):
     bl_idname = "sam3d.reset_face"
     bl_label = "Reset Face"
     bl_description = (
-        "Set every shape key that a previous run drove back to zero. The "
-        "cached estimation is kept, so Apply Face can put it back"
+        "Set every shape key that a previous run drove back to zero and return "
+        "Face Strength to 1.0. The cached estimation is kept, so Apply Face "
+        "can put it back"
     )
     bl_options = {"REGISTER", "UNDO"}
 
@@ -1891,6 +1893,8 @@ class SAM3D_OT_reset_face(bpy.types.Operator):
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
 
+        # A reset also returns the strength multiplier to its neutral value.
+        settings.face_strength = 1.0
         settings.last_face_result = f"{cleared} shape keys cleared"
         self.report({"INFO"}, settings.last_face_result)
         return {"FINISHED"}
