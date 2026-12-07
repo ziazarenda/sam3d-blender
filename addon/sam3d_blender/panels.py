@@ -336,7 +336,7 @@ class SAM3D_PT_face(bpy.types.Panel):
     """The top-level group for the face workflow.
 
     It draws nothing itself: the estimation sub-panel runs the pipeline while
-    the target sub-panel picks the rig or mesh the result is applied to.
+    the target sub-panel picks the mesh the result is applied to.
     """
 
     bl_label = "SAM 3D Face"
@@ -370,10 +370,6 @@ class SAM3D_PT_face_estimation(bpy.types.Panel):
         if opt_open:
             col = opt_box.column()
             col.scale_y = INPUT_SCALE_Y
-            # Face Strength scales the Rigify bone offsets the estimate writes,
-            # so it belongs with the estimation controls; shape keys ignore it.
-            if operators.resolve_face_mode(settings) == "RIGIFY_BONES":
-                col.prop(settings, "face_strength")
             col.prop(settings, "insert_keyframe")
 
         prefs = _preferences(context)
@@ -425,29 +421,18 @@ class SAM3D_PT_face_target(bpy.types.Panel):
         target_box.label(text="Face Target")
         col = target_box.column()
         col.scale_y = INPUT_SCALE_Y
-        # The box header already names the field, so the enum keeps no label
-        # of its own (it would only clip to "Face Ta..." in a narrow sidebar).
-        col.prop(settings, "face_target_mode", text="")
-
-        mode = operators.resolve_face_mode(settings)
-        # Show only the picker of the selected target: the Rig in Rigify mode,
-        # the Mesh in shape key mode.
-        if mode == "RIGIFY_BONES":
-            col.prop(settings, "armature", text="Rig")
-        else:
-            col.prop(settings, "face_mesh", text="Mesh")
+        col.prop(settings, "face_mesh", text="Mesh")
         col.separator(factor=0.3)
 
-        if mode == "SHAPE_KEYS":
-            map_box, map_open = draw_collapsible_box(
-                layout, settings, "face_mapping_open", "Shape Key Map"
+        map_box, map_open = draw_collapsible_box(
+            layout, settings, "face_mapping_open", "Shape Key Map"
+        )
+        if map_open:
+            _draw_map_field(map_box, context, settings, "shape")
+            map_box.label(
+                text=f"{len(face_applier.BLENDSHAPE_NAMES)} ARKit coefficients",
+                icon="INFO",
             )
-            if map_open:
-                _draw_map_field(map_box, context, settings, "shape")
-                map_box.label(
-                    text=f"{len(face_applier.BLENDSHAPE_NAMES)} ARKit coefficients",
-                    icon="INFO",
-                )
 
         warning = operators.face_mode_warning(context, settings)
         if warning:
@@ -457,12 +442,7 @@ class SAM3D_PT_face_target(bpy.types.Panel):
             draw_multiline_message(warn_box, context, warning, width_offset=64)
 
         act_box = layout.box()
-        draw_action_button(
-            act_box,
-            "sam3d.apply_face",
-            "Apply Face",
-            icon="ARMATURE_DATA" if mode == "RIGIFY_BONES" else "SHAPEKEY_DATA",
-        )
+        draw_action_button(act_box, "sam3d.apply_face", "Apply Face", icon="SHAPEKEY_DATA")
         draw_action_button(act_box, "sam3d.reset_face", "Reset Face", icon="LOOP_BACK")
 
         face_cache = estimation.get_face()

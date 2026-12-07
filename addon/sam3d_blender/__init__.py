@@ -37,7 +37,6 @@ from . import (
     preferences,
     previews,
     props,
-    rigify_face,
     rigs,
     ui,
 )
@@ -85,7 +84,6 @@ _MODULES = (
     face_applier,
     image_conversion,
     pose_applier,
-    rigify_face,
     rigs,
     props,
     preferences,

@@ -1,10 +1,8 @@
 """Applies the 52 ARKit blendshape scores to Blender shape keys.
 
-This is the shape key half of the face pipeline; :mod:`rigify_face` drives the
-pose bones of a conventional Rigify face rig instead.  ``sam3d-cli --face``
-returns the standard ARKit coefficient set.  Most meshes name their shape keys
-differently, so the applier matches the keys by name first and then through a
-table of common aliases.
+``sam3d-cli --face`` returns the standard ARKit coefficient set.  Most meshes
+name their shape keys differently, so the applier matches the keys by name
+first and then through a table of common aliases.
 """
 
 from __future__ import annotations
