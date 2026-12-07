@@ -31,7 +31,6 @@ def _load(name: str):
 
 rigs = _load("rigs")
 face_applier = _load("face_applier")
-rigify_face = _load("rigify_face")
 cli = _load("cli")
 estimation = _load("estimation")
 image_formats = _load("image_formats")
@@ -701,10 +700,6 @@ def test_blendshape_aliases() -> None:
     check(len(face_applier.BLENDSHAPE_NAMES) == 52, "expected 52 blendshape names")
     check(face_applier.BLENDSHAPE_NAMES[0] == "_neutral", "_neutral must be first")
     check(face_applier.BLENDSHAPE_NAMES[25] == "jawOpen", "jawOpen must be index 25")
-    check(
-        set(rigify_face.BLENDSHAPE_MAP) == set(face_applier.BLENDSHAPE_NAMES),
-        "the Rigify face map must cover exactly the 52 ARKit blendshapes",
-    )
 
 
 def test_scores_from_result() -> None:
@@ -718,131 +713,6 @@ def test_scores_from_result() -> None:
         {"blendshape_names": ["jawOpen"], "blendshape_scores": [0.75]}
     )
     check(scores.get("jawOpen") == 0.75, "positional blendshape scores not extracted")
-
-
-def test_rigify_face_strength_and_head_reset() -> None:
-    """Face Strength scales the expression, not the head rotation.
-
-    Reset Face has to undo both the expression and the optional head
-    rotation, so the same estimation can be re-applied from a clean pose.
-    """
-
-    class _Bone:
-        def __init__(self, name: str) -> None:
-            self.name = name
-            self.length = 0.2
-            self.head_local = (0.0, 0.0, 0.0)
-            self.tail_local = (0.0, 0.0, self.length)
-            self.matrix_local = (
-                (1.0, 0.0, 0.0),
-                (0.0, 1.0, 0.0),
-                (0.0, 0.0, 1.0),
-            )
-
-    class _PoseBone:
-        def __init__(self, name: str) -> None:
-            self.name = name
-            self.bone = _Bone(name)
-            self.location = [0.0, 0.0, 0.0]
-            self.rotation_mode = "QUATERNION"
-            self.rotation_quaternion = [1.0, 0.0, 0.0, 0.0]
-
-    class _Pose:
-        def __init__(self, names) -> None:
-            self.bones = [_PoseBone(name) for name in names]
-
-    class _Armature:
-        def __init__(self, names) -> None:
-            self.pose = _Pose(names)
-            self.properties = {}
-
-        def get(self, key, default=None):
-            return self.properties.get(key, default)
-
-        def __setitem__(self, key, value) -> None:
-            self.properties[key] = value
-
-    names = (
-        "head",
-        "jaw_master",
-        "lips.L",
-        "brow.T.L",
-        "brow.B.L",
-        "lid.T.L",
-        "lid.B.L",
-        "cheek.T.L",
-        "lip.T.L",
-        "eye.L",
-    )
-    armature = _Armature(names)
-    bones = {bone.name: bone for bone in armature.pose.bones}
-    check(
-        rigify_face.has_face_controls(armature),
-        "the synthetic rig must look like a Rigify face rig",
-    )
-
-    def jaw_angle() -> float:
-        w = bones["jaw_master"].rotation_quaternion[0]
-        return 2.0 * math.acos(max(-1.0, min(1.0, w)))
-
-    head_rotation = (0.98, 0.10, 0.15, 0.05)
-    scores = {"jawOpen": 1.0}
-
-    rigify_face.apply_face(armature, scores, strength=1.0)
-    one = jaw_angle()
-    rigify_face.reset_face(armature)
-    check(
-        abs(one) > 1.0e-3,
-        "jawOpen must rotate the jaw control",
-    )
-
-    rigify_face.apply_face(armature, scores, strength=2.0)
-    two = jaw_angle()
-    rigify_face.reset_face(armature)
-    check(
-        abs(two - 2.0 * one) < 1.0e-6,
-        f"Face Strength did not scale the expression: {two} != {2.0 * one}",
-    )
-
-    rigify_face.apply_face(
-        armature, scores, head_rotation=head_rotation, strength=1.0
-    )
-    head_one = tuple(bones["head"].rotation_quaternion)
-    rigify_face.reset_face(armature)
-    rigify_face.apply_face(
-        armature, scores, head_rotation=head_rotation, strength=2.0
-    )
-    head_two = tuple(bones["head"].rotation_quaternion)
-    check(
-        head_one == head_two,
-        "Face Strength must not scale the head rotation",
-    )
-    check(
-        abs(head_one[0] - 1.0) > 1.0e-3,
-        "the optional head rotation was not applied",
-    )
-
-    rigify_face.clear_state(armature)
-    check(
-        tuple(bones["head"].rotation_quaternion) == head_two,
-        "clearing the state must not touch the controls",
-    )
-    # Reset Pose zeroes the controls after clearing the record; mirror that
-    # here so the next Apply/Reset pair starts from the rest pose.
-    bones["head"].rotation_quaternion = [1.0, 0.0, 0.0, 0.0]
-    rigify_face.apply_face(armature, scores, head_rotation=head_rotation)
-    rigify_face.reset_face(armature)
-    restored = tuple(bones["head"].rotation_quaternion)
-    check(
-        all(abs(value - target) < 1.0e-6 for value, target in zip(
-            restored, (1.0, 0.0, 0.0, 0.0)
-        )),
-        f"Reset Face did not restore the head rotation: {restored}",
-    )
-    check(
-        not rigify_face._read_state(armature),
-        "Reset Face must clear the recorded offsets",
-    )
 
 
 def test_infer_asks_for_the_retargeted_pose() -> None:

@@ -19,7 +19,6 @@ from . import (
     pose_applier,
     preferences as preferences_module,
     previews,
-    rigify_face,
     rigs,
 )
 from .image_formats import IMAGE_FILTER_GLOB
@@ -867,22 +866,6 @@ def _target_mesh(context):
     return None
 
 
-FACE_TARGET_LABELS = {
-    "RIGIFY_BONES": "Rigify face bones",
-    "SHAPE_KEYS": "Mesh shape keys",
-}
-
-
-def resolve_face_mode(settings) -> str:
-    """The face target mode selected in the scene.
-
-    Only ``RIGIFY_BONES`` and ``SHAPE_KEYS`` exist; a value left over from an
-    older scene falls back to the ``RIGIFY_BONES`` default.
-    """
-    requested = getattr(settings, "face_target_mode", "RIGIFY_BONES")
-    return requested if requested in FACE_TARGET_LABELS else "RIGIFY_BONES"
-
-
 def _shape_key_lookup(settings, mesh) -> dict:
     """The ARKit -> shape key lookup of `mesh`, including a custom map."""
     if mesh is None or getattr(mesh, "type", "") != "MESH":
@@ -897,33 +880,11 @@ def _shape_key_lookup(settings, mesh) -> dict:
 def face_mode_warning(context, settings) -> str:
     """A UI warning for a target that cannot receive the face.
 
-    The message is empty when the active target is usable.  It is deliberately
-    specific about the selected mode so a misconfigured panel explains which
-    half of the rig or mesh is missing.
+    The message is empty when the active target is usable.
     """
-    mode = resolve_face_mode(settings)
-
-    if mode == "RIGIFY_BONES":
-        armature = getattr(settings, "armature", None)
-        if armature is None or getattr(armature, "type", "") != "ARMATURE":
-            return (
-                "Rigify Bones mode needs a Target Rig. Choose a generated "
-                "Rigify armature, or switch to Shape Keys."
-            )
-        if not rigify_face.has_face_controls(armature):
-            return (
-                "Rigify Bones mode is selected, but the Target Rig has no "
-                "Rigify face controls. Generate the face rig, pick another "
-                "rig, or switch to Shape Keys."
-            )
-        return ""
-
     mesh = _target_mesh(context)
     if mesh is None or getattr(mesh, "type", "") != "MESH":
-        return (
-            "Shape Keys mode needs a Target Mesh. Choose the mesh that "
-            "carries the ARKit shape keys, or switch to Rigify Bones."
-        )
+        return "Choose the mesh that carries the ARKit shape keys."
 
     try:
         lookup = _shape_key_lookup(settings, mesh)
@@ -936,48 +897,20 @@ def face_mode_warning(context, settings) -> str:
         if name != "_neutral"
     ):
         return (
-            "Shape Keys mode is selected, but the Target Mesh has no matching "
-            "shape keys. Pick a mesh with ARKit shape keys or switch to "
-            "Rigify Bones."
+            "The Target Mesh has no matching shape keys. Pick a mesh with "
+            "ARKit shape keys."
         )
     return ""
 
 
-def _apply_face_scores(context, settings, scores: dict, head_rotation=None):
-    """Applies `scores` to the active face target and returns (mode, report)."""
-    mode = resolve_face_mode(settings)
-
-    if mode == "RIGIFY_BONES":
-        armature = getattr(settings, "armature", None)
-        if armature is None or getattr(armature, "type", "") != "ARMATURE":
-            raise ValueError(
-                "Rigify Bones mode needs a Target Rig. Choose a generated "
-                "Rigify armature"
-            )
-        if not rigify_face.has_face_controls(armature):
-            raise ValueError(
-                "The Target Rig has no Rigify face controls. Generate the "
-                "face rig or switch Face Target to Shape Keys"
-            )
-        report = rigify_face.apply_face(
-            armature,
-            scores,
-            head_rotation=head_rotation,
-            keyframe=bool(getattr(settings, "insert_keyframe", False)),
-            frame=context.scene.frame_current,
-            strength=float(getattr(settings, "face_strength", 1.0)),
-        )
-        if not report.get("matched"):
-            raise ValueError(
-                "No Rigify face controls could be driven by the expression"
-            )
-        return mode, report
-
+def _apply_face_result(context, settings, face_result: dict) -> dict:
+    """Applies one cached face entry to the active mesh and returns the report."""
+    scores = face_applier.scores_from_result(face_result or {})
+    if not scores:
+        raise ValueError("The cached estimation holds no blendshape scores")
     mesh = _target_mesh(context)
     if mesh is None or getattr(mesh, "type", "") != "MESH":
-        raise ValueError(
-            "Shape Keys mode needs a Target Mesh with ARKit shape keys"
-        )
+        raise ValueError("Choose the mesh that carries the ARKit shape keys")
     face_map_text = _resolve_map_text(
         settings.custom_face_map_path,
         settings.custom_face_map,
@@ -993,53 +926,15 @@ def _apply_face_scores(context, settings, scores: dict, head_rotation=None):
         raise ValueError(
             "The Target Mesh has no shape keys that match the ARKit names"
         )
-    return mode, report
+    return report
 
 
-def _apply_face_result(context, settings, face_result: dict):
-    """Applies one cached face entry to the active target."""
-    scores = face_applier.scores_from_result(face_result or {})
-    if not scores:
-        raise ValueError("The cached estimation holds no blendshape scores")
-    head_rotation = rigify_face.head_rotation_from_result(face_result or {})
-    return _apply_face_scores(context, settings, scores, head_rotation)
-
-
-def _reset_face_target(context, settings):
-    """Clears the active face target and returns (mode, cleared count)."""
-    mode = resolve_face_mode(settings)
-
-    if mode == "RIGIFY_BONES":
-        armature = getattr(settings, "armature", None)
-        if armature is None or getattr(armature, "type", "") != "ARMATURE":
-            raise ValueError("Rigify Bones mode needs a Target Rig")
-        if not rigify_face.has_face_controls(armature):
-            raise ValueError("The Target Rig has no Rigify face controls")
-        return mode, rigify_face.reset_face(armature)
-
+def _reset_face_target(context, settings) -> int:
+    """Clears the active face mesh and returns the number of cleared keys."""
     mesh = _target_mesh(context)
     if mesh is None or getattr(mesh, "type", "") != "MESH":
-        raise ValueError(
-            "Shape Keys mode needs a Target Mesh with ARKit shape keys"
-        )
-    return mode, face_applier.reset_blendshapes(mesh)
-
-
-def _format_face_report(mode: str, report: dict) -> str:
-    total = len(face_applier.BLENDSHAPE_NAMES)
-    if mode == "RIGIFY_BONES":
-        controls = report.get("bones") or []
-        return (
-            f"{report.get('matched', 0)}/{total} blendshapes on "
-            f"{len(controls)} Rigify face bones"
-        )
-    return f"{report.get('matched', 0)}/{total} shape keys applied"
-
-
-def _format_face_reset(mode: str, cleared: int) -> str:
-    if mode == "RIGIFY_BONES":
-        return f"{cleared} Rigify face bones cleared"
-    return f"{cleared} shape keys cleared"
+        raise ValueError("Choose the mesh that carries the ARKit shape keys")
+    return face_applier.reset_blendshapes(mesh)
 
 
 def _sanitize_map_filename(raw: str, fallback: str) -> str:
@@ -1931,20 +1826,16 @@ class SAM3D_OT_cancel_face_estimate(bpy.types.Operator):
 
 
 class SAM3D_OT_apply_face(bpy.types.Operator):
-    """Puts the cached face estimation on the active face target.
+    """Puts the cached face estimation on the active face mesh.
 
     The pipeline is not run again: the cached result of the last Estimate
-    Face run is applied, so another mesh, another rig or another mapping can
-    be tried without repeating the inference.  The Target Mode decides
-    whether the expression goes to Rigify face pose bones or to shape keys.
+    Face run is applied, so another mesh or another mapping can be tried
+    without repeating the inference.
     """
 
     bl_idname = "sam3d.apply_face"
     bl_label = "Apply Face"
-    bl_description = (
-        "Apply the cached face estimation to the Rigify face bones or the "
-        "shape keys, depending on the Target Mode"
-    )
+    bl_description = "Apply the cached face estimation to the active face mesh"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -1959,25 +1850,26 @@ class SAM3D_OT_apply_face(bpy.types.Operator):
             return {"CANCELLED"}
 
         try:
-            mode, report = _apply_face_result(context, settings, cache.face)
+            report = _apply_face_result(context, settings, cache.face)
         except ValueError as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
 
-        settings.last_face_result = _format_face_report(mode, report)
+        settings.last_face_result = (
+            f"{report['matched']}/{len(face_applier.BLENDSHAPE_NAMES)} shape keys applied"
+        )
         self.report({"INFO"}, settings.last_face_result)
         return {"FINISHED"}
 
 
 class SAM3D_OT_reset_face(bpy.types.Operator):
-    """Clears the face expression of the active target again."""
+    """Clears the face expression of the mesh again."""
 
     bl_idname = "sam3d.reset_face"
     bl_label = "Reset Face"
     bl_description = (
-        "Remove the offsets Apply Face put on the Rigify face bones, or set "
-        "every driven shape key back to zero. The cached estimation is kept, "
-        "so Apply Face can put it back"
+        "Set every shape key that a previous run drove back to zero. The "
+        "cached estimation is kept, so Apply Face can put it back"
     )
     bl_options = {"REGISTER", "UNDO"}
 
@@ -1986,27 +1878,20 @@ class SAM3D_OT_reset_face(bpy.types.Operator):
         settings = getattr(context.scene, "sam3d_pose", None)
         if settings is None:
             return False
-        if resolve_face_mode(settings) == "RIGIFY_BONES":
-            armature = getattr(settings, "armature", None)
-            return (
-                armature is not None
-                and getattr(armature, "type", "") == "ARMATURE"
-                and rigify_face.has_face_controls(armature)
-            )
-        # Use the same resolution as Apply Face and Reset Face.execute(), so
-        # the button is enabled for the active mesh fallback as well.
+        # Use the same resolution as Apply Face, so the button is enabled for
+        # the active mesh fallback as well.
         mesh = _target_mesh(context)
         return mesh is not None and getattr(mesh, "type", "") == "MESH"
 
     def execute(self, context):
         settings = context.scene.sam3d_pose
         try:
-            mode, cleared = _reset_face_target(context, settings)
+            cleared = _reset_face_target(context, settings)
         except ValueError as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
 
-        settings.last_face_result = _format_face_reset(mode, cleared)
+        settings.last_face_result = f"{cleared} shape keys cleared"
         self.report({"INFO"}, settings.last_face_result)
         return {"FINISHED"}
 
@@ -2032,10 +1917,6 @@ class SAM3D_OT_reset_pose(bpy.types.Operator):
             return {"CANCELLED"}
 
         _select_only(context, armature)
-        # Reset Pose is a full rig reset, so it also zeroes the face controls.
-        # Forget the recorded face offsets: subtracting them in a later Reset
-        # Face would push the already reset controls below their rest pose.
-        rigify_face.clear_state(armature)
         pose_applier.reset_pose(armature)
         settings.last_result = "pose reset"
         self.report({"INFO"}, "Pose reset")

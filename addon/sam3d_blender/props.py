@@ -64,39 +64,6 @@ class SAM3D_PG_settings(bpy.types.PropertyGroup):
         type=bpy.types.Object,
     )
     face_mesh: PointerProperty(name="Face mesh", type=bpy.types.Object)
-    face_target_mode: EnumProperty(
-        name="Face Target",
-        description=(
-            "How the 52 ARKit blendshapes are applied.\n\n"
-            "Rigify Bones: drive the pose bones of a generated Rigify face rig.\n"
-            "Shape Keys: drive the shape keys of the Target Mesh"
-        ),
-        items=(
-            (
-                "RIGIFY_BONES",
-                "Rigify Bones",
-                "Drive the face control bones of a generated Rigify rig",
-            ),
-            (
-                "SHAPE_KEYS",
-                "Shape Keys",
-                "Drive the shape keys of the Target Mesh",
-            ),
-        ),
-        default="RIGIFY_BONES",
-    )
-    face_strength: FloatProperty(
-        name="Face Strength",
-        description=(
-            "Multiplier for the Rigify face bone offsets. 1.0 is the "
-            "calibrated expression, lower values soften it and higher "
-            "values exaggerate it"
-        ),
-        default=1.0,
-        min=0.0,
-        soft_min=0.0,
-        soft_max=2.0,
-    )
 
     rig_preset: EnumProperty(
         name="Rig",
@@ -240,8 +207,7 @@ class SAM3D_PG_settings(bpy.types.PropertyGroup):
     )
 
     # The face panel mirrors the pose panel: Estimate Face caches the
-    # result, Apply Face puts it on the selected rig or mesh and Reset Face
-    # clears it again.
+    # result, Apply Face puts it on the mesh and Reset Face clears it again.
     face_estimate_running: BoolProperty(default=False)
     face_estimate_status: StringProperty(default="")
     face_estimate_source: StringProperty(default="")
