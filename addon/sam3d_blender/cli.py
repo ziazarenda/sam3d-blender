@@ -7,7 +7,6 @@ weights must never be loaded into Blender's Python interpreter.
 from __future__ import annotations
 
 import atexit
-import glob
 import json
 import os
 import queue
@@ -740,7 +739,9 @@ def worker_settings(prefs, *, scene_settings) -> WorkerSettings:
         extra_args=runner.extra_args,
         timeout=runner.timeout,
         hands=bool(getattr(scene_settings, "hands", False)),
-        face=bool(getattr(scene_settings, "face", False)),
+        # Face estimation is a separate pipeline in the Face panel; the pose
+        # worker never requests face data.
+        face=False,
         bundle=bundle,
         manifest=manifest,
         detector_manifest=detector if os.path.isfile(detector) else "",

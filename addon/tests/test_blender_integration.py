@@ -1876,15 +1876,14 @@ def test_root_height(pose_path: str) -> None:
             bpy.data.objects.remove(armature, do_unlink=True)
 
 
-def test_face_is_independent_of_the_rig(pose_path: str, face_path: str) -> None:
-    """The face must not depend on the rig that is driven.
+def test_face_is_independent_of_the_pose(pose_path: str, face_path: str) -> None:
+    """Apply Pose drives the body only; Apply Face is the sole face writer.
 
-    The blendshapes live on the mesh and not on the armature, so the rig
-    that carries the bones cannot change them.  A rig that rolls its bones
-    differently must not twist the face, and the face must not be lost when
-    the pose is applied to a rig driven through a custom map.
+    The pose cache may still carry face data from an older estimate.  Apply
+    Pose must ignore it, while Apply Face must produce the same shape keys
+    no matter which rig carries the body pose.
     """
-    from sam3d_blender import estimation
+    from sam3d_blender import estimation, rigify_face
 
     with open(pose_path, "r", encoding="utf-8") as handle:
         pose_doc = json.load(handle)
@@ -1911,8 +1910,8 @@ def test_face_is_independent_of_the_rig(pose_path: str, face_path: str) -> None:
         keys[name] = key
 
     settings = bpy.context.scene.sam3d_pose
-    settings.face = True
     settings.face_mesh = mesh
+    settings.face_target_mode = "SHAPE_KEYS"
 
     armatures = {
         "reference": (_reference_rig(pose, positions), "custom"),
@@ -1920,7 +1919,10 @@ def test_face_is_independent_of_the_rig(pose_path: str, face_path: str) -> None:
     }
 
     try:
+        # The pose cache deliberately holds face data: Apply Pose has to
+        # ignore it and leave the mesh alone.
         estimation.store({"output": {"face": faces}, "pose": pose_doc}, "")
+        estimation.clear_face()
 
         scores = face_applier.scores_from_result(faces[0])
         results = {}
@@ -1931,9 +1933,29 @@ def test_face_is_independent_of_the_rig(pose_path: str, face_path: str) -> None:
             if preset == "custom":
                 names = [bone.name for bone in armature.pose.bones]
                 settings.custom_bone_map = json.dumps(_identity_mapping(names))
+
             result = bpy.ops.sam3d.apply_pose()
             check("FINISHED" in result, f"apply_pose ({label}) returned {result}")
+            for name, key in keys.items():
+                check(
+                    abs(key.value) < 1e-6,
+                    f"{label}: Apply Pose wrote the face shape key {name}",
+                )
+            check(
+                not rigify_face._read_state(armature),
+                f"{label}: Apply Pose recorded a face expression on the rig",
+            )
+
+            # Applying the cached face is a separate step and must not care
+            # which rig was posed before it.
+            estimation.store_face(face_doc, "")
+            result = bpy.ops.sam3d.apply_face()
+            check("FINISHED" in result, f"apply_face ({label}) returned {result}")
             results[label] = {name: key.value for name, key in keys.items()}
+
+            result = bpy.ops.sam3d.reset_face()
+            check("FINISHED" in result, f"reset_face ({label}) returned {result}")
+            estimation.clear_face()
 
         expected = {
             name: max(0.0, min(1.0, float(scores.get(name, 0.0))))
@@ -1952,22 +1974,23 @@ def test_face_is_independent_of_the_rig(pose_path: str, face_path: str) -> None:
         for label, values in results.items():
             check(
                 values == reference,
-                f"{label}: the face differs from the reference rig: "
+                f"{label}: the face differs from the reference pose: "
                 f"{values} != {reference}",
             )
 
         print(
-            f"face: {len(keys)} shape keys are the same for "
-            f"{len(results)} rigs"
+            f"face: Apply Pose left the face alone; {len(keys)} shape keys "
+            f"are the same for {len(results)} rigs"
         )
     finally:
         settings.armature = None
         settings.face_mesh = None
+        settings.face_target_mode = "RIGIFY_BONES"
         settings.custom_bone_map = ""
         settings.custom_bone_map_path = ""
         settings.rig_preset = "rigify"
-        settings.face = False
         estimation.clear()
+        estimation.clear_face()
         bpy.data.objects.remove(mesh, do_unlink=True)
         for armature, _preset in armatures.values():
             bpy.data.objects.remove(armature, do_unlink=True)
@@ -2063,6 +2086,7 @@ def test_face_two_step_workflow(face_path: str) -> None:
 
     settings = bpy.context.scene.sam3d_pose
     settings.face_mesh = mesh
+    settings.face_target_mode = "SHAPE_KEYS"
 
     estimation.clear_face()
     check(
@@ -2107,9 +2131,292 @@ def test_face_two_step_workflow(face_path: str) -> None:
         "Apply Face must stay enabled after a reset",
     )
 
-    estimation.clear_face()
+    # Reset Face must resolve the target like Apply Face: with no Face mesh
+    # assigned, the selected mesh is the fallback.
+    settings.armature = None
     settings.face_mesh = None
+    bpy.context.view_layer.objects.active = mesh
+    check(
+        bpy.ops.sam3d.reset_face.poll(),
+        "Reset Face must be enabled for the active mesh without a Face mesh",
+    )
+
+    estimation.clear_face()
+    settings.face_target_mode = "RIGIFY_BONES"
     bpy.data.objects.remove(mesh, do_unlink=True)
+
+
+def test_face_rigify_bones(face_path: str) -> None:
+    """The face operators must drive a Rigify face rig end to end.
+
+    Face Strength and the keyframe option are part of the operator path, so
+    they run through ``bpy.ops`` here instead of only through the pure
+    helpers.  The rig is synthetic: it carries the control bone names without
+    requiring the Rigify add-on.
+    """
+    from sam3d_blender import estimation, rigify_face
+
+    with open(face_path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+
+    faces = data.get("faces") or []
+    if not faces:
+        check(False, "the face payload contains no faces")
+        return
+
+    names = (
+        "head",
+        "jaw_master",
+        "brow.T.L",
+        "brow.T.R",
+        "brow.B.L",
+        "brow.B.R",
+        "cheek.T.L",
+        "cheek.T.R",
+        "cheek.B.L",
+        "cheek.B.R",
+        "lid.T.L",
+        "lid.T.R",
+        "lid.B.L",
+        "lid.B.R",
+        "eye.L",
+        "eye.R",
+        "lip.T.L",
+        "lip.T.R",
+        "lip.B.L",
+        "lip.B.R",
+        "lips.L",
+        "lips.R",
+        "nose.L",
+        "nose.R",
+    )
+    parents = {name: ("" if name == "head" else "head") for name in names}
+    rig = build_armature(parents, list(names))
+
+    settings = bpy.context.scene.sam3d_pose
+    settings.armature = rig
+    settings.face_target_mode = "RIGIFY_BONES"
+    settings.face_strength = 1.0
+    settings.insert_keyframe = False
+
+    def jaw_angle() -> float:
+        w = float(rig.pose.bones["jaw_master"].rotation_quaternion[0])
+        return 2.0 * math.acos(max(-1.0, min(1.0, w)))
+
+    def action_fcurves() -> list:
+        """The fcurves of the keyframed action on Blender 4.2 and 5.x."""
+        animation = rig.animation_data
+        action = animation.action if animation is not None else None
+        if action is None:
+            return []
+        curves = []
+        for layer in getattr(action, "layers", ()):
+            for strip in getattr(layer, "strips", ()):
+                for bag in getattr(strip, "channelbags", ()):
+                    curves.extend(bag.fcurves)
+        if not curves:
+            curves = list(getattr(action, "fcurves", ()))
+        return curves
+
+    try:
+        estimation.store_face(data, "")
+        check(
+            bpy.ops.sam3d.apply_face.poll(),
+            "Apply Face must be enabled for the cached Rigify face",
+        )
+        check(
+            bpy.ops.sam3d.reset_face.poll(),
+            "Reset Face must be enabled for a Rigify face rig",
+        )
+
+        result = bpy.ops.sam3d.apply_face()
+        check("FINISHED" in result, f"apply_face (Rigify) returned {result}")
+        check(
+            "Rigify face bones" in settings.last_face_result,
+            f"the Rigify report is missing: {settings.last_face_result!r}",
+        )
+        check(
+            bool(rigify_face._read_state(rig)),
+            "Apply Face did not record the Rigify offsets",
+        )
+        one = jaw_angle()
+        check(abs(one) > 1.0e-4, "Apply Face did not rotate the jaw control")
+
+        result = bpy.ops.sam3d.reset_face()
+        check("FINISHED" in result, f"reset_face (Rigify) returned {result}")
+        check(
+            not rigify_face._read_state(rig),
+            "Reset Face kept the recorded Rigify offsets",
+        )
+        check(
+            abs(jaw_angle()) < 1.0e-5,
+            "Reset Face did not return the jaw control to rest",
+        )
+
+        settings.face_strength = 2.0
+        result = bpy.ops.sam3d.apply_face()
+        check("FINISHED" in result, f"apply_face (strength) returned {result}")
+        two = jaw_angle()
+        check(
+            abs(two - 2.0 * one) < 1.0e-5,
+            f"Face Strength did not scale the operator path: "
+            f"{two} != {2.0 * one}",
+        )
+
+        # Keyframing is part of the same operator call.
+        settings.face_strength = 1.0
+        settings.insert_keyframe = True
+        bpy.context.scene.frame_set(7)
+        result = bpy.ops.sam3d.apply_face()
+        check("FINISHED" in result, f"apply_face (keyframe) returned {result}")
+
+        jaw_curves = [
+            curve
+            for curve in action_fcurves()
+            if curve.data_path
+            == 'pose.bones["jaw_master"].rotation_quaternion'
+        ]
+        check(
+            len(jaw_curves) == 4,
+            "the keyframe did not store all four jaw quaternion channels: "
+            f"{[curve.data_path for curve in jaw_curves]}",
+        )
+        check(
+            any(
+                abs(point.co[0] - 7.0) < 1.0e-6
+                for curve in jaw_curves
+                for point in curve.keyframe_points
+            ),
+            "the jaw keyframe is not on the current frame",
+        )
+
+        result = bpy.ops.sam3d.reset_face()
+        check("FINISHED" in result, f"reset_face (keyframe) returned {result}")
+    finally:
+        animation = rig.animation_data
+        action = animation.action if animation is not None else None
+        settings.armature = None
+        settings.face_mesh = None
+        settings.face_target_mode = "RIGIFY_BONES"
+        settings.face_strength = 1.0
+        settings.insert_keyframe = False
+        settings.last_face_result = ""
+        estimation.clear_face()
+        bpy.data.objects.remove(rig, do_unlink=True)
+        if action is not None:
+            bpy.data.actions.remove(action)
+
+
+def test_face_rigify_variants() -> None:
+    """The face map must drive legacy and modern Rigify face rigs alike.
+
+    Stock Rigify ships the legacy ``super_face`` metarig, while MPFB and
+    Rigify's own face upgrader generate the skin-based face.  The two rigs
+    share most control names but not their local axes, and ``lips.L`` /
+    ``lips.R`` exist only on the legacy rig.  The map must therefore only
+    reference controls that both rigs expose.
+    """
+    from sam3d_blender import rigify_face
+
+    try:
+        bpy.ops.preferences.addon_enable(module="rigify")
+    except Exception as exc:  # noqa: BLE001 - Rigify is optional
+        print(f"skipping the Rigify variant test: Rigify is unavailable ({exc})")
+        return
+
+    def generate(upgrade: bool):
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.ops.object.armature_human_metarig_add()
+        metarig = bpy.context.object
+        bpy.context.view_layer.objects.active = metarig
+        if upgrade:
+            bpy.ops.pose.rigify_upgrade_face()
+        bpy.ops.pose.rigify_generate()
+        return metarig, bpy.context.object
+
+    targets = set()
+    for operations in rigify_face.BLENDSHAPE_MAP.values():
+        for target, _location, _rotation in operations:
+            targets.add(target)
+
+    def corner_z(rig) -> float:
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        evaluated = rig.evaluated_get(depsgraph)
+        pose_bone = evaluated.pose.bones.get("DEF-lip.T.L.001")
+        return float(pose_bone.head.z) if pose_bone is not None else 0.0
+
+    def center_z(rig) -> float:
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        evaluated = rig.evaluated_get(depsgraph)
+        pose_bone = evaluated.pose.bones.get("DEF-lip.T.L")
+        return float(pose_bone.head.z) if pose_bone is not None else 0.0
+
+    def rest(rig) -> None:
+        for pose_bone in rig.pose.bones:
+            pose_bone.location = (0.0, 0.0, 0.0)
+            pose_bone.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+            pose_bone.rotation_euler = (0.0, 0.0, 0.0)
+        rig[rigify_face._STATE_PROPERTY] = '{"bones": {}}'
+        bpy.context.view_layer.update()
+
+    generated = []
+    resolutions = {}
+    try:
+        for label, upgrade in (("legacy", False), ("modern", True)):
+            metarig, rig = generate(upgrade)
+            generated.extend((metarig, rig))
+            check(
+                rigify_face.has_face_controls(rig),
+                f"{label}: the generated rig is not detected as a face rig",
+            )
+            controls = rigify_face.resolve_controls(rig)
+            missing = sorted(target for target in targets if target not in controls)
+            check(
+                not missing,
+                f"{label}: the face map targets controls the rig lacks: {missing}",
+            )
+            resolutions[label] = controls
+
+            # A smile must lift the mouth corner above the centre of the
+            # upper lip the same way on both rigs.
+            rest(rig)
+            corner_before, center_before = corner_z(rig), center_z(rig)
+            rigify_face.apply_face(rig, {"mouthSmileLeft": 1.0, "mouthSmileRight": 1.0})
+            bpy.context.view_layer.update()
+            corner_lift = corner_z(rig) - corner_before
+            center_lift = center_z(rig) - center_before
+            check(
+                corner_lift > 0.0005,
+                f"{label}: the smile did not lift the mouth corners",
+            )
+            check(
+                corner_lift > center_lift,
+                f"{label}: the smile corner ({corner_lift:.4f}) does not rise "
+                f"above the upper lip centre ({center_lift:.4f})",
+            )
+
+        legacy, modern = resolutions["legacy"], resolutions["modern"]
+        # ``corner.L``/``corner.R`` are per-rig aliases: the legacy rig uses
+        # ``lips.L`` while the modern skin-face rig uses ``lip_end.L.001``.
+        per_rig = {"corner.L", "corner.R"}
+        mismatched = sorted(
+            target
+            for target in targets
+            if target not in per_rig
+            and legacy.get(target) != modern.get(target)
+        )
+        check(
+            not mismatched,
+            f"legacy and modern Rigify resolve different controls: {mismatched}",
+        )
+        print(
+            f"face rigify variants: {len(targets)} map targets resolve the same "
+            f"way on the legacy and modern face rigs"
+        )
+    finally:
+        for obj in generated:
+            if obj is not None:
+                bpy.data.objects.remove(obj, do_unlink=True)
 
 
 def test_map_templates() -> None:
@@ -2336,7 +2643,9 @@ def test_inference_job_end_to_end() -> None:
     if prefs is None:
         return
 
-    bundle, manifest, detector, face_models = cli.model_paths(cli.models_dir(prefs))
+    bundle, manifest, detector, _face_models = cli.model_paths(
+        cli.models_dir(prefs)
+    )
     if not os.path.isdir(bundle):
         print("skipping the end-to-end estimate: the model bundle is missing")
         return
@@ -2356,9 +2665,7 @@ def test_inference_job_end_to_end() -> None:
         bundle=bundle,
         manifest=manifest,
         detector=detector,
-        face_models=face_models,
         hands=False,
-        face=False,
         mask_offscreen=False,
     )
 
@@ -2498,7 +2805,9 @@ def test_estimate_uses_the_converted_image() -> None:
     if prefs is None:
         return
 
-    bundle, manifest, detector, face_models = cli.model_paths(cli.models_dir(prefs))
+    bundle, manifest, detector, _face_models = cli.model_paths(
+        cli.models_dir(prefs)
+    )
     if not os.path.isdir(bundle):
         print("skipping the converted-image estimate: the model bundle is missing")
         return
@@ -2529,9 +2838,7 @@ def test_estimate_uses_the_converted_image() -> None:
             bundle=bundle,
             manifest=manifest,
             detector=detector,
-            face_models=face_models,
             hands=False,
-            face=False,
             mask_offscreen=False,
         )
 
@@ -2764,6 +3071,12 @@ def test_panel_draw() -> None:
     settings.image_path = ""
     settings.last_result = "ok"
     settings.last_face_result = "ok"
+    # The face panel draws different sections per mode; pin the shape key
+    # mode so the Shape Key Map section is drawn regardless of any rig left
+    # over from another test in the same Blender session.
+    settings.armature = None
+    settings.face_mesh = None
+    settings.face_target_mode = "SHAPE_KEYS"
 
     # Background Blender has no UI, so its ui_scale and region are zero.
     # The panels need the values a real sidebar has; everything else comes
@@ -2794,14 +3107,53 @@ def test_panel_draw() -> None:
 
     panel_context = _Context(bpy.context)
 
+    # The sidebar groups the workflow into four top-level panels, in order:
+    # Reference, SAM 3D Body, SAM 3D Face and Engine.  The body and face
+    # workflows are carried by sub-panels under their parent.
+    top_level = (
+        sam3d_blender.panels.SAM3D_PT_source,
+        sam3d_blender.panels.SAM3D_PT_body,
+        sam3d_blender.panels.SAM3D_PT_face,
+        sam3d_blender.panels.SAM3D_PT_engine,
+    )
+    check(
+        [panel.bl_label for panel in top_level]
+        == ["Reference", "SAM 3D Body", "SAM 3D Face", "Engine"],
+        f"the top-level panels are not in order: "
+        f"{[panel.bl_label for panel in top_level]}",
+    )
+    check(
+        [panel.bl_order for panel in top_level] == [0, 1, 2, 3],
+        f"the top-level panels are out of order: "
+        f"{[panel.bl_order for panel in top_level]}",
+    )
+
+    sub_panels = (
+        (sam3d_blender.panels.SAM3D_PT_pose, "SAM3D_PT_body", 0, "Pose Estimation"),
+        (sam3d_blender.panels.SAM3D_PT_rig, "SAM3D_PT_body", 1, "Target Rig"),
+        (sam3d_blender.panels.SAM3D_PT_face_estimation, "SAM3D_PT_face", 0, "Face Estimation"),
+        (sam3d_blender.panels.SAM3D_PT_face_target, "SAM3D_PT_face", 1, "Face Target"),
+    )
+    for panel, parent, order, label in sub_panels:
+        check(
+            getattr(panel, "bl_parent_id", "") == parent,
+            f"{panel.__name__} is not a child of {parent}",
+        )
+        check(panel.bl_order == order, f"{panel.__name__} has the wrong bl_order")
+        check(panel.bl_label == label, f"{panel.__name__} has the wrong label")
+
     # The sidebar is split into one panel per workflow step; draw them in
     # their registered order against the mock so an invalid UI call fails
     # here instead of only inside Blender.
     panels = (
         sam3d_blender.panels.SAM3D_PT_source,
+        sam3d_blender.panels.SAM3D_PT_body,
         sam3d_blender.panels.SAM3D_PT_pose,
         sam3d_blender.panels.SAM3D_PT_rig,
         sam3d_blender.panels.SAM3D_PT_face,
+        sam3d_blender.panels.SAM3D_PT_face_estimation,
+        sam3d_blender.panels.SAM3D_PT_face_target,
+        sam3d_blender.panels.SAM3D_PT_engine,
     )
     layout = _MockLayout(icons)
     for panel_class in panels:
@@ -2839,7 +3191,10 @@ def test_panel_draw() -> None:
         "Options",
         "Estimation Preview",
         "Rig Settings",
+        "Face Preview",
+        "Face Target",
         "Shape Key Map",
+        "Last Face Result",
     )
     section_positions = []
     for name in expected_sections:
@@ -2851,6 +3206,80 @@ def test_panel_draw() -> None:
         section_positions == sorted(section_positions),
         f"the panels draw the sections out of order: {layout.sections}",
     )
+
+    def draw_panel(panel_class):
+        """Draw one panel against a fresh mock and return its layout."""
+        panel_layout = _MockLayout(icons)
+        panel = type("_MockPanel", (), {"layout": panel_layout})()
+        panel_class.draw(panel, panel_context)
+        return panel_layout
+
+    # The face workflow is split in two: the estimation panel owns the estimate
+    # controls (the Options box with Face Strength and keyframing, Estimate Face
+    # and the preview), the target panel owns the apply controls (mode, picker,
+    # Apply/Reset Face).  The Options box starts collapsed, like Pose Estimation.
+    settings.face_target_mode = "RIGIFY_BONES"
+    settings.face_options_open = True
+    estimation = draw_panel(sam3d_blender.panels.SAM3D_PT_face_estimation)
+    check(
+        "sam3d.estimate_face" in estimation.operators,
+        f"Face Estimation misses Estimate Face: {estimation.operators}",
+    )
+    check(
+        "sam3d.apply_face" not in estimation.operators
+        and "sam3d.reset_face" not in estimation.operators,
+        f"Face Estimation draws the apply controls: {estimation.operators}",
+    )
+    check(
+        "face_options_open" in estimation.properties,
+        f"Face Estimation misses the Options section: {estimation.properties}",
+    )
+    check(
+        "face_strength" in estimation.properties,
+        f"Face Estimation misses Face Strength in Rigify mode: "
+        f"{estimation.properties}",
+    )
+    check(
+        "insert_keyframe" in estimation.properties,
+        f"Face Estimation misses the keyframe toggle: {estimation.properties}",
+    )
+    check(
+        "face_estimation_preview_open" in estimation.properties,
+        f"Face Estimation misses the Face Preview: {estimation.properties}",
+    )
+
+    settings.face_target_mode = "SHAPE_KEYS"
+    shape_estimation = draw_panel(sam3d_blender.panels.SAM3D_PT_face_estimation)
+    check(
+        "face_strength" not in shape_estimation.properties,
+        f"Face Strength must be hidden in Shape Keys mode: "
+        f"{shape_estimation.properties}",
+    )
+    check(
+        "insert_keyframe" in shape_estimation.properties,
+        f"Face Estimation must keep the keyframe toggle in Shape Keys mode: "
+        f"{shape_estimation.properties}",
+    )
+
+    target = draw_panel(sam3d_blender.panels.SAM3D_PT_face_target)
+    check(
+        "sam3d.apply_face" in target.operators
+        and "sam3d.reset_face" in target.operators,
+        f"Face Target misses the apply controls: {target.operators}",
+    )
+    check(
+        "sam3d.estimate_face" not in target.operators,
+        f"Face Target draws the estimate control: {target.operators}",
+    )
+    check(
+        "face_target_mode" in target.properties,
+        f"Face Target misses the mode selector: {target.properties}",
+    )
+    check(
+        "face_mapping_open" in target.properties,
+        f"Face Target misses the Shape Key Map: {target.properties}",
+    )
+    settings.face_options_open = False
 
     # The preferences page must draw as well.
     class _FakePreferences:
@@ -3046,8 +3475,10 @@ def main() -> int:
     test_root_height(args[0])
     test_face_application(args[1])
     if registered:
-        test_face_is_independent_of_the_rig(args[0], args[1])
+        test_face_is_independent_of_the_pose(args[0], args[1])
         test_face_two_step_workflow(args[1])
+        test_face_rigify_bones(args[1])
+        test_face_rigify_variants()
         test_map_templates()
         test_map_file_picker()
         test_preview_overlay()

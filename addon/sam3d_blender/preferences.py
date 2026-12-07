@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import os
-
 import bpy
 from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
 
 from . import cli
-from .ui import BUTTON_SCALE_Y, INPUT_SCALE_Y, wrapped_labels
+from .ui import BUTTON_SCALE_Y, INPUT_SCALE_Y
 
 
 class SAM3D_AP_preferences(bpy.types.AddonPreferences):
