@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "sam3d_blender"
-version = "0.1.0"
+version = "0.1.1"
 name = "SAM 3D Blender"
 tagline = "Body and face capture from a reference image"
 maintainer = "ziazarenda"
