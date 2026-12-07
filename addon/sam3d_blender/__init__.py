@@ -37,6 +37,7 @@ from . import (
     preferences,
     previews,
     props,
+    rigify_face,
     rigs,
     ui,
 )
@@ -69,9 +70,12 @@ _CLASSES = (
     operators.SAM3D_OT_new_face_map,
     operators.SAM3D_OT_reset_pose,
     panels.SAM3D_PT_source,
+    panels.SAM3D_PT_body,
     panels.SAM3D_PT_pose,
     panels.SAM3D_PT_rig,
     panels.SAM3D_PT_face,
+    panels.SAM3D_PT_face_estimation,
+    panels.SAM3D_PT_face_target,
     panels.SAM3D_PT_engine,
 )
 
@@ -81,6 +85,7 @@ _MODULES = (
     face_applier,
     image_conversion,
     pose_applier,
+    rigify_face,
     rigs,
     props,
     preferences,
