@@ -298,14 +298,23 @@ and not on single bones:
   shoulder01`, the upper arm is `upperarm01 -> upperarm02`).
 * every bone of the segment aims at that chord, so a leader bone and its
   follower bone cannot disagree about where the limb goes.
+* when one target control stands for several source bones, it follows the
+  predicted chord of the posed chain and not only the rotation of the deepest
+  source bone.  This is what lets the Rigify `neck` control follow the full
+  `neck01 -> neck02 -> neck03` chain.
 * the target keeps its own roll convention, so the rest orientation of the
   target rig is never overwritten.
 
 The result is that the same pose produces the same world-space bone
 directions on every rig.  The headless test compares the reference source rig
 and Rigify for the same extreme asymmetric pose and requires every limb,
-clavicle, spine, neck, head and finger segment to agree within 2°.  It
-currently measures a maximum error of 0.42° over 44 segments.
+clavicle, spine, neck, head and finger segment to agree within 0.005°, which
+is the floating-point noise of the comparison.  It currently reports a maximum
+error of 0.00° over 44 segments.  Two more tests run the same comparison on
+rigs the add-on did not build by hand.  One generates a real Rigify control
+rig from Blender's human metarig and drives its 57 mapped controls and 51
+deform bones.  The other drives a Mixamo-style `mixamorig:` skeleton through a
+custom JSON map.
 
 ### What the presets have in common
 
@@ -377,8 +386,23 @@ It also checks the Rigify preset against the reference rig that carries the
 retargeter's own bone names: the same extreme pose is put on both, and the
 world space directions of 44 segments (every limb, every clavicle, both parts
 of the spine, the neck, the head and all 30 finger bones) have to agree within
-2°.  The pelvis has to end up at the same height, and a masked bone has to keep
-its rest angle against its parent on every rig.
+0.005°.  The pelvis has to end up at the same height, and a masked bone has to
+keep its rest angle against its parent on every rig.
+
+The same fixture is put on a genuinely generated Rigify control rig.  The test
+enables Blender's built-in Rigify add-on, spawns a human metarig, generates the
+control rig and drives 57 mapped FK, spine, head and finger controls plus the
+`torso` and `hips` globals.  The 51 resulting deform bones have to follow the
+reference to 0.005°, the two-bone Rigify neck deform chain has to match the
+full `neck01 -> neck02 -> neck03` chain, and no deform constraint may point at
+a missing bone.  The generated objects and data blocks are removed again.
+
+A custom map is audited the same way on a Mixamo-style `mixamorig:` skeleton in
+a horizontal T-pose.  The rig is rebuilt from explicit rest data with
+disconnected spine offsets and distinct bone rolls, and a custom JSON map folds
+each source limb segment onto the single Mixamo bone.  The 3 spine, 1 neck,
+1 head, 16 limb and 30 finger chains have to agree with the reference within
+0.005°, and the hips have to follow the root world rotation.
 
 ## License
 

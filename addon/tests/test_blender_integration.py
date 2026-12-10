@@ -100,13 +100,14 @@ def _identity_mapping(names) -> dict:
 
 
 def _default_source_rig() -> dict:
-    """The reference source rig with the segment chord prediction switched on.
+    """The reference source rig, which follows every posed chain chord.
 
     A target that keeps every source bone of an anatomical segment aims its
     bones at the chord of that segment - the same direction the single
-    control of a Rigify rig follows.
+    control of a Rigify rig follows.  The source data enables that prediction
+    for every consumer, so the reference rig and Rigify use the same chains.
     """
-    return dict(rigs.source_rig_data(), predicted_chord=True)
+    return dict(rigs.source_rig_data())
 
 
 def test_pose_application(pose_path: str) -> None:
@@ -1196,11 +1197,17 @@ CROSS_RIG_SEGMENTS = (
     ),
 )
 
-# The tolerance of the comparison.  The two rigs are different subdivisions
-# of the same skeleton, so their bones cannot be identical - the angle
-# between the bones of one segment is a property of the rig, not of the
+# The tolerance of the general comparisons.  The two rigs are different
+# subdivisions of the same skeleton, so their bones cannot be identical - the
+# angle between the bones of one segment is a property of the rig, not of the
 # pose.  The direction of the segment itself has to agree, though.
 CROSS_RIG_TOLERANCE = 2.0
+
+# The cross-rig comparison requires the same world direction on both rigs.
+# A source chain that is collapsed onto one control must follow the predicted
+# posed chord, so the only error left is float noise.  The value is small
+# enough that the report rounds to 0.00 degrees.
+CROSS_RIG_EXACT_TOLERANCE = 0.005
 
 # The segments whose bones share one rotation.  The MHR skeleton has one
 # joint where the source rig has two bones, so every bone of such a
@@ -1463,14 +1470,110 @@ def _angle_degrees(first: Vector, second: Vector) -> float:
     return math.degrees(first.normalized().angle(second.normalized()))
 
 
+# The control that drives each generated Rigify DEF bone.  Rigify names the
+# deform bones after the segment and the controls after the mode, so the limb
+# stems have to be translated.  The neck deform chain has no one-to-one
+# control, and is compared as a chain below.
+_DEF_CONTROLS = {
+    "shoulder": "shoulder",
+    "upper_arm": "upper_arm_fk",
+    "forearm": "forearm_fk",
+    "hand": "hand_fk",
+    "thigh": "thigh_fk",
+    "shin": "shin_fk",
+    "foot": "foot_fk",
+    "toe": "toe_fk",
+    "spine": "spine_fk",
+}
+
+_RIGIFY_NECK_DEF = ("DEF-spine.004", "DEF-spine.005")
+
+
+def _def_control(def_name: str) -> str:
+    """The control whose direction a generated Rigify DEF bone follows."""
+    stem = def_name[len("DEF-"):]
+    if stem == "spine.006":
+        return "head"
+
+    side = ""
+    if stem.endswith((".L", ".R")):
+        stem, side = stem[:-2], stem[-1]
+    parts = stem.split(".")
+    name = ".".join([_DEF_CONTROLS.get(parts[0], parts[0]), *parts[1:]])
+    return f"{name}.{side}" if side else name
+
+
+def _reverse_mapping(mapping: dict, names) -> dict:
+    """The source bones that drive every target control, in source order."""
+    reverse: dict = {}
+    for source, targets in mapping.items():
+        if source not in names:
+            continue
+        for target in (targets,) if isinstance(targets, str) else targets:
+            reverse.setdefault(target, []).append(source)
+    return reverse
+
+
+def _realistic_pose(base: dict) -> dict:
+    """The real body pose with a curl on every finger.
+
+    The fixture is a real inference result for the body, so it already
+    carries non-zero rotations for the spine, the neck, the head, the arms
+    and the legs.  It has no fingers, so the test adds a moderate curl and
+    spread to every finger segment and leaves the body rotations untouched.
+    """
+    pose = copy.deepcopy(base)
+    rotations = pose["bone_world_rotations"]
+    parents = pose.setdefault("bone_parents", {})
+    x_axis = (1.0, 0.0, 0.0)
+    z_axis = (0.0, 0.0, 1.0)
+
+    for finger in (1, 2, 3, 4, 5):
+        for side in ("L", "R"):
+            for segment in (1, 2, 3):
+                name = f"finger{finger}-{segment}.{side}"
+                parents[name] = (
+                    f"finger{finger}-{segment - 1}.{side}"
+                    if segment > 1
+                    else f"wrist.{side}"
+                )
+                rotation = Quaternion(
+                    x_axis, math.radians(14.0 + 9.0 * segment)
+                )
+                if segment == 1:
+                    rotation = rotation @ Quaternion(
+                        z_axis, math.radians((finger - 3) * 3.0)
+                    )
+                rotations[name] = [rotation.w, rotation.x, rotation.y, rotation.z]
+
+    return pose
+
+
+def _generated_rigify_rig():
+    """Spawns a human metarig and returns the generated Rigify control rig."""
+    bpy.ops.object.select_all(action="DESELECT")
+    bpy.ops.object.armature_human_metarig_add()
+    metarig = bpy.context.object
+    bpy.ops.object.mode_set(mode="OBJECT")
+    bpy.ops.object.select_all(action="DESELECT")
+    metarig.select_set(True)
+    bpy.context.view_layer.objects.active = metarig
+    result = bpy.ops.pose.rigify_generate()
+    return metarig, bpy.context.object, result
+
+
 def test_cross_rig_equivalence(pose_path: str) -> None:
     """The reference rig and Rigify must put the body in the same pose.
 
     A Rigify rig drives a whole limb segment with one control, while the
-    reference source rig splits that segment over two bones.  The
-    comparison therefore uses the *chain* of the bones of a segment: the
-    direction a segment points at has to be the same in both rigs, or the
-    same photograph would produce two different poses.
+    reference source rig splits that segment over two bones.  The comparison
+    therefore uses the *chain* of the bones of a segment: the direction a
+    segment points at has to be the same in both rigs, or the same photograph
+    would produce two different poses.
+
+    The neck collapses three source bones onto one Rigify control.  The
+    predicted posed chord makes that control follow the whole three-bone
+    chain, so every one of the 44 segments has to agree exactly.
     """
     with open(pose_path, "r", encoding="utf-8") as handle:
         data = json.load(handle)
@@ -1548,7 +1651,7 @@ def test_cross_rig_equivalence(pose_path: str) -> None:
                 error = _angle_degrees(reference_vector, target_vector)
                 worst = max(worst, error)
                 check(
-                    error < CROSS_RIG_TOLERANCE,
+                    error < CROSS_RIG_EXACT_TOLERANCE,
                     f"{label}: the {target} chain ({', '.join(names)}) is "
                     f"{error:.3f} degrees away from the reference",
                 )
@@ -1571,7 +1674,7 @@ def test_cross_rig_equivalence(pose_path: str) -> None:
                     error = _angle_degrees(bone_vector, target_vector)
                     worst = max(worst, error)
                     check(
-                        error < CROSS_RIG_TOLERANCE,
+                        error < CROSS_RIG_EXACT_TOLERANCE,
                         f"{label}: the {source} bone is {error:.3f} degrees "
                         f"away from the {target} chain",
                     )
@@ -1595,14 +1698,682 @@ def test_cross_rig_equivalence(pose_path: str) -> None:
             f"the pelvis height differs by {spread:.4f} m between the rigs",
         )
 
+        check(
+            worst < CROSS_RIG_EXACT_TOLERANCE,
+            f"the maximum direction error is {worst:.2f} degrees, expected 0.00",
+        )
         print(
             f"cross rig: {len(segments)} segments, "
-            f"maximum direction error {worst:.4f} degrees, "
+            f"maximum direction error {worst:.2f} degrees, "
             f"pelvis spread {spread * 1000:.1f} mm"
         )
     finally:
         for armature in (reference, rigify):
             bpy.data.objects.remove(armature, do_unlink=True)
+
+
+def test_generated_rigify_rig(pose_path: str) -> None:
+    """A genuinely generated Rigify rig has to accept the same pose.
+
+    The cross rig test uses a stand-in rig with the Rigify control names.
+    This test enables the built-in Rigify add-on, spawns a human metarig,
+    generates the real control rig and applies the pose to it.  The forward
+    kinematics controls and the resulting deform bones have to point along
+    the same anatomical segments as the reference rig.  The generated
+    widgets and armatures are removed again so the rest of the suite is
+    isolated from this test.
+    """
+    import addon_utils
+
+    with open(pose_path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+
+    base = (data.get("people") or [data])[0]
+    pose = _realistic_pose(base)
+    rotations = pose.get("bone_world_rotations") or {}
+    positions = _reference_positions()
+
+    # Every anatomical group has to carry a real rotation, or the checks
+    # below would pass on a rig that never moved.
+    for name, minimum in (
+        ("spine05", 5.0),
+        ("spine01", 5.0),
+        ("neck01", 5.0),
+        ("head", 5.0),
+        ("upperarm01.L", 5.0),
+        ("upperleg01.R", 5.0),
+        ("finger2-1.L", 5.0),
+    ):
+        quat = rotations.get(name)
+        angle = 0.0
+        if quat is not None:
+            angle = math.degrees(
+                2.0 * math.acos(min(1.0, max(-1.0, abs(float(quat[0])))))
+            )
+        check(angle > minimum, f"{name} carries only {angle:.2f} degrees")
+
+    was_enabled = addon_utils.check("rigify")[0]
+    addon_utils.enable("rigify", default_set=True, persistent=False)
+    if not addon_utils.check("rigify")[0]:
+        check(False, "the built-in Rigify add-on is not available")
+        if not was_enabled:
+            try:
+                addon_utils.disable("rigify", default_set=True)
+            except Exception:  # noqa: BLE001
+                pass
+        return
+
+    # The add-on is enabled before the snapshot, so only the rig this test
+    # generates is removed again.
+    before_objects = set(bpy.data.objects)
+    before_armatures = set(bpy.data.armatures)
+    before_meshes = set(bpy.data.meshes)
+    before_materials = set(bpy.data.materials)
+    before_collections = set(bpy.data.collections)
+
+    reference = None
+    metarig = None
+    rig = None
+    try:
+        reference = _reference_rig(pose, positions)
+        try:
+            metarig, rig, result = _generated_rigify_rig()
+        except Exception as exc:  # noqa: BLE001
+            check(False, f"the Rigify generation failed: {exc}")
+            return
+        check(
+            "FINISHED" in result,
+            f"the metarig did not generate a Rigify rig: {result}",
+        )
+        check(
+            rig is not None and rig.type == "ARMATURE",
+            "the metarig did not produce a control rig",
+        )
+        if rig is None or rig.type != "ARMATURE":
+            return
+
+        mapping = rigs.resolve(
+            "rigify", rigs.SOURCE_BONES, [bone.name for bone in rig.pose.bones], ""
+        )
+        check(
+            len(mapping) >= 60,
+            f"the generated rig only mapped {len(mapping)} source bones",
+        )
+
+        # A source bone the pose carries has to be mapped, and every mapped
+        # control has to exist on the generated rig.
+        unmapped = sorted(
+            name for name in rotations
+            if name in rigs.SOURCE_BONES and name not in mapping
+        )
+        check(not unmapped, f"the generated rig did not map {unmapped}")
+
+        missing_targets = []
+        for source, targets in mapping.items():
+            for target in (targets,) if isinstance(targets, str) else targets:
+                if rig.pose.bones.get(target) is None:
+                    missing_targets.append((source, target))
+        check(
+            not missing_targets,
+            f"the mapping points at missing bones: {missing_targets}",
+        )
+
+        reference_mapping = _identity_mapping(
+            [bone.name for bone in reference.pose.bones]
+        )
+        pose_applier.apply_pose(
+            reference,
+            pose,
+            reference_mapping,
+            apply_root_height=True,
+            source_rig=_default_source_rig(),
+        )
+        rigs.enable_fk(rig)
+
+        applied = 0
+        try:
+            applied = pose_applier.apply_pose(
+                rig,
+                pose,
+                mapping,
+                apply_root_height=True,
+                source_rig=rigs.source_rig_data(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            check(False, f"the pose application failed: {exc}")
+        bpy.context.view_layer.update()
+
+        reverse = _reverse_mapping(mapping, rotations)
+        check(
+            applied == len(reverse),
+            f"the pose application drove {applied} of {len(reverse)} controls",
+        )
+
+        global_sources = {"root", "pelvis.L", "pelvis.R"}
+        deltas = pose_applier._world_rotations(pose)
+        primary = pose_applier._pick_primary_sources(mapping, pose)
+
+        control_worst = 0.0
+        control_count = 0
+        global_count = 0
+        for target, sources in reverse.items():
+            pose_bone = rig.pose.bones.get(target)
+            if pose_bone is None:
+                continue
+
+            if set(sources) & global_sources:
+                # The torso and hips follow a world rotation, not an
+                # anatomical direction, so their full orientation is the
+                # expected result.
+                source = primary.get(target)
+                check(source is not None, f"{target} has no driving source")
+                if source is None or source not in deltas:
+                    continue
+                expected = deltas[source] @ pose_bone.bone.matrix_local.to_3x3()
+                error = _world_error(pose_bone.matrix.to_3x3(), expected)
+                check(
+                    error < 1.0e-5,
+                    f"the {target} control turned by {error:.6f} instead of "
+                    f"the {source} world rotation",
+                )
+                global_count += 1
+                continue
+
+            expected_names = tuple(
+                name for name in sources
+                if reference.pose.bones.get(name) is not None
+            )
+            if not expected_names:
+                check(False, f"the {target} control has no reference source")
+                continue
+            expected = _chain_vector(reference, expected_names)
+            got = _chain_vector(rig, (target,))
+            check(
+                expected.length > 1.0e-6 and got.length > 1.0e-6,
+                f"the {target} control or its reference chain is degenerate",
+            )
+            if expected.length <= 1.0e-6 or got.length <= 1.0e-6:
+                continue
+            error = _angle_degrees(got, expected)
+            control_worst = max(control_worst, error)
+            control_count += 1
+            check(
+                error < CROSS_RIG_EXACT_TOLERANCE,
+                f"the generated {target} control is {error:.3f} degrees away "
+                f"from {', '.join(expected_names)}",
+            )
+
+        check(
+            control_count >= 50,
+            f"only {control_count} generated controls were compared",
+        )
+        check(
+            global_count >= 2,
+            f"only {global_count} global controls were compared",
+        )
+        check(
+            control_worst < CROSS_RIG_EXACT_TOLERANCE,
+            f"the maximum generated control error is {control_worst:.2f} degrees",
+        )
+
+        # The deform bones follow their controls.  The spine and the limbs
+        # use the control of the same name, the neck is split over two
+        # deform bones and is compared as one chain.
+        def_worst = 0.0
+        def_count = 0
+        for pose_bone in rig.pose.bones:
+            if not pose_bone.name.startswith("DEF-"):
+                continue
+            if pose_bone.name in _RIGIFY_NECK_DEF:
+                continue
+            control = _def_control(pose_bone.name)
+            if control not in reverse:
+                continue
+            expected_names = tuple(
+                name for name in reverse[control]
+                if reference.pose.bones.get(name) is not None
+            )
+            if not expected_names:
+                continue
+            expected = _chain_vector(reference, expected_names)
+            got = pose_bone.tail - pose_bone.head
+            check(
+                expected.length > 1.0e-6 and got.length > 1.0e-6,
+                f"the {pose_bone.name} deform bone or its chain is degenerate",
+            )
+            if expected.length <= 1.0e-6 or got.length <= 1.0e-6:
+                continue
+            error = _angle_degrees(got, expected)
+            def_worst = max(def_worst, error)
+            def_count += 1
+            check(
+                error < CROSS_RIG_EXACT_TOLERANCE,
+                f"the {pose_bone.name} deform bone is {error:.3f} degrees away "
+                f"from {', '.join(expected_names)}",
+            )
+
+        neck_vector = _chain_vector(rig, _RIGIFY_NECK_DEF)
+        neck_reference = _chain_vector(
+            reference, ("neck01", "neck02", "neck03")
+        )
+        check(
+            neck_vector.length > 1.0e-6 and neck_reference.length > 1.0e-6,
+            "the generated neck deform chain is degenerate",
+        )
+        neck_error = 0.0
+        if neck_vector.length > 1.0e-6 and neck_reference.length > 1.0e-6:
+            neck_error = _angle_degrees(neck_vector, neck_reference)
+            def_worst = max(def_worst, neck_error)
+            check(
+                neck_error < CROSS_RIG_EXACT_TOLERANCE,
+                f"the generated neck deform chain is {neck_error:.3f} degrees "
+                "away from the reference neck",
+            )
+
+        check(
+            def_count >= 50,
+            f"only {def_count} deform bones were compared",
+        )
+        check(
+            def_worst < CROSS_RIG_EXACT_TOLERANCE,
+            f"the maximum deform bone error is {def_worst:.2f} degrees",
+        )
+
+        # A broken constraint would silently leave a deform bone behind.
+        broken = []
+        for pose_bone in rig.pose.bones:
+            if not pose_bone.name.startswith("DEF-"):
+                continue
+            for constraint in pose_bone.constraints:
+                target = getattr(constraint, "target", None)
+                subtarget = getattr(constraint, "subtarget", "")
+                if target is None or not subtarget:
+                    continue
+                if rig.pose.bones.get(subtarget) is None:
+                    broken.append(
+                        (pose_bone.name, constraint.name, subtarget)
+                    )
+        check(not broken, f"the generated rig has broken constraints: {broken}")
+
+        print(
+            f"generated rigify rig: {control_count} controls, "
+            f"{global_count} global controls, {def_count} DEF bones, "
+            f"maximum control error {control_worst:.2f} degrees, "
+            f"maximum DEF error {def_worst:.2f} degrees, "
+            f"neck chain {neck_error:.2f} degrees"
+        )
+    finally:
+        # Remove the whole generated rig, its metarig and the widget meshes,
+        # so the rest of the suite sees the same Blender state as before.
+        try:
+            if bpy.context.object is not None:
+                bpy.ops.object.mode_set(mode="OBJECT")
+        except RuntimeError:
+            pass
+        bpy.ops.object.select_all(action="DESELECT")
+
+        for obj in list(bpy.data.objects):
+            if obj not in before_objects:
+                bpy.data.objects.remove(obj, do_unlink=True)
+        for collection in list(bpy.data.collections):
+            if collection not in before_collections:
+                bpy.data.collections.remove(collection)
+        for mesh in list(bpy.data.meshes):
+            if mesh not in before_meshes:
+                bpy.data.meshes.remove(mesh)
+        for material in list(bpy.data.materials):
+            if material not in before_materials:
+                bpy.data.materials.remove(material)
+        for armature in list(bpy.data.armatures):
+            if armature not in before_armatures:
+                bpy.data.armatures.remove(armature)
+
+        bpy.context.view_layer.objects.active = None
+        if not was_enabled:
+            try:
+                addon_utils.disable("rigify", default_set=True)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+_MIXAMO_PREFIX = "mixamorig:"
+_MIXAMO_FINGERS = {
+    1: "Thumb",
+    2: "Index",
+    3: "Middle",
+    4: "Ring",
+    5: "Pinky",
+}
+
+
+def _mixamo_skeleton():
+    """A standard Mixamo-style skeleton in a horizontal T-pose.
+
+    The bones use the ``mixamorig:`` namespace, the Mixamo spine and limb
+    hierarchy, disconnected rest offsets and a different roll on every
+    anatomical group.  Mixamo has one bone where the source splits a limb
+    segment over two bones, just like Rigify, so the custom map has to fold
+    the source chain onto the single target bone.
+    """
+    bones = {}
+    parents = {}
+    rolls = {}
+
+    def add(name, head, tail, parent, roll=0.0):
+        name = _MIXAMO_PREFIX + name
+        parent = _MIXAMO_PREFIX + parent if parent else ""
+        bones[name] = (head, tail)
+        parents[name] = parent
+        rolls[name] = math.radians(roll)
+
+    # The spine has small gaps between its disconnected bones, which is how
+    # a Mixamo skeleton rests.
+    add("Hips", (0.0, 0.0, 1.02), (0.0, 0.0, 1.08), "")
+    add("Spine", (0.0, 0.0, 1.09), (0.0, 0.0, 1.19), "Hips", 3.0)
+    add("Spine1", (0.0, 0.0, 1.20), (0.0, 0.0, 1.30), "Spine", 6.0)
+    add("Spine2", (0.0, 0.0, 1.31), (0.0, 0.0, 1.41), "Spine1", 9.0)
+    add("Neck", (0.0, 0.0, 1.42), (0.0, 0.0, 1.50), "Spine2", 12.0)
+    add("Head", (0.0, 0.0, 1.51), (0.0, 0.0, 1.70), "Neck", 15.0)
+
+    for side, sign in (("Left", 1.0), ("Right", -1.0)):
+        # The shoulder and the arm rest horizontally, like a Mixamo T-pose.
+        add(f"{side}Shoulder", (0.02 * sign, 0.0, 1.38),
+            (0.17 * sign, 0.0, 1.38), "Spine2", 18.0 * sign)
+        add(f"{side}Arm", (0.18 * sign, 0.0, 1.38),
+            (0.45 * sign, 0.0, 1.38), f"{side}Shoulder", -72.0 * sign)
+        add(f"{side}ForeArm", (0.46 * sign, 0.0, 1.38),
+            (0.72 * sign, 0.0, 1.38), f"{side}Arm", -54.0 * sign)
+        add(f"{side}Hand", (0.73 * sign, 0.0, 1.38),
+            (0.82 * sign, 0.0, 1.38), f"{side}ForeArm", -36.0 * sign)
+
+        # The feet point forward and the toes continue the sole.
+        add(f"{side}UpLeg", (0.09 * sign, 0.0, 1.00),
+            (0.09 * sign, 0.0, 0.55), "Hips", 21.0 * sign)
+        add(f"{side}Leg", (0.09 * sign, 0.0, 0.54),
+            (0.09 * sign, 0.0, 0.08), f"{side}UpLeg", 7.0 * sign)
+        add(f"{side}Foot", (0.09 * sign, 0.0, 0.07),
+            (0.09 * sign, -0.13, 0.01), f"{side}Leg", -11.0 * sign)
+        add(f"{side}ToeBase", (0.09 * sign, -0.14, 0.01),
+            (0.09 * sign, -0.24, 0.01), f"{side}Foot", -3.0 * sign)
+
+        # Every finger is a chain of three bones with a small rest gap.
+        for finger, name in _MIXAMO_FINGERS.items():
+            spread = (finger - 3) * 0.015
+            start = 0.80 if finger != 1 else 0.78
+            z = 1.38 if finger != 1 else 1.365
+            parent = f"{side}Hand"
+            for segment in (1, 2, 3):
+                head = (start * sign, spread, z)
+                length = 0.035 if finger != 5 else 0.028
+                tail = ((start + length) * sign, spread, z)
+                bone = f"{side}Hand{name}{segment}"
+                add(bone, head, tail, parent, (finger * 4 + segment * 3) * sign)
+                parent = bone
+                start += length + 0.002
+
+    return bones, parents, rolls
+
+
+def _mixamo_rig(bones, parents, rolls):
+    """Builds the Mixamo-style armature from explicit rest data."""
+    armature_data = bpy.data.armatures.new("SAM3DMixamoRig")
+    obj = bpy.data.objects.new("SAM3DMixamoRig", armature_data)
+    bpy.context.collection.objects.link(obj)
+
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.mode_set(mode="EDIT")
+
+    for bone_name, (head, tail) in bones.items():
+        bone = armature_data.edit_bones.new(bone_name)
+        bone.head = head
+        bone.tail = tail
+        bone.roll = rolls[bone_name]
+        bone.use_connect = False
+
+    for bone_name, parent in parents.items():
+        if parent:
+            armature_data.edit_bones[bone_name].parent = (
+                armature_data.edit_bones[parent]
+            )
+
+    bpy.ops.object.mode_set(mode="OBJECT")
+    return obj
+
+
+def _mixamo_custom_map() -> dict:
+    """The custom JSON map from source bones onto the Mixamo skeleton."""
+    mapping = {
+        "root": f"{_MIXAMO_PREFIX}Hips",
+        "spine05": f"{_MIXAMO_PREFIX}Spine",
+        "spine04": f"{_MIXAMO_PREFIX}Spine",
+        "spine03": f"{_MIXAMO_PREFIX}Spine",
+        "spine02": f"{_MIXAMO_PREFIX}Spine1",
+        "spine01": f"{_MIXAMO_PREFIX}Spine2",
+        "neck01": f"{_MIXAMO_PREFIX}Neck",
+        "neck02": f"{_MIXAMO_PREFIX}Neck",
+        "neck03": f"{_MIXAMO_PREFIX}Head",
+        "head": f"{_MIXAMO_PREFIX}Head",
+    }
+
+    for side, mixamo_side in (("L", "Left"), ("R", "Right")):
+        prefix = f"{_MIXAMO_PREFIX}{mixamo_side}"
+        mapping[f"clavicle.{side}"] = f"{prefix}Shoulder"
+        mapping[f"shoulder01.{side}"] = f"{prefix}Shoulder"
+        mapping[f"upperarm01.{side}"] = f"{prefix}Arm"
+        mapping[f"upperarm02.{side}"] = f"{prefix}Arm"
+        mapping[f"lowerarm01.{side}"] = f"{prefix}ForeArm"
+        mapping[f"lowerarm02.{side}"] = f"{prefix}ForeArm"
+        mapping[f"wrist.{side}"] = f"{prefix}Hand"
+        mapping[f"upperleg01.{side}"] = f"{prefix}UpLeg"
+        mapping[f"upperleg02.{side}"] = f"{prefix}UpLeg"
+        mapping[f"lowerleg01.{side}"] = f"{prefix}Leg"
+        mapping[f"lowerleg02.{side}"] = f"{prefix}Leg"
+        mapping[f"foot.{side}"] = f"{prefix}Foot"
+        mapping[f"toe2-1.{side}"] = f"{prefix}ToeBase"
+
+        for finger, name in _MIXAMO_FINGERS.items():
+            for segment in (1, 2, 3):
+                mapping[f"finger{finger}-{segment}.{side}"] = (
+                    f"{prefix}Hand{name}{segment}"
+                )
+
+    return mapping
+
+
+def _mixamo_group(target: str) -> str:
+    """The anatomical group a Mixamo target bone belongs to."""
+    stem = target[len(_MIXAMO_PREFIX):]
+    if stem in ("Spine", "Spine1", "Spine2"):
+        return "spine"
+    if stem == "Neck":
+        return "neck"
+    if stem == "Head":
+        return "head"
+    if "Hand" in stem and stem[-1].isdigit():
+        return "fingers"
+    if stem == "Hips":
+        return "hips"
+    return "limbs"
+
+
+def test_mixamo_custom_rig(pose_path: str) -> None:
+    """A custom map has to drive a Mixamo-style T-pose rig exactly.
+
+    The rig is a standard ``mixamorig:`` skeleton with disconnected rest
+    offsets and its own bone rolls.  A custom JSON map folds the two source
+    bones of each limb segment onto the single Mixamo bone.  The custom map
+    pipeline has to put every mapped spine, neck, head, limb and finger
+    chain in the same world direction as the reference source rig.  The
+    generated armature and its data are removed again.
+    """
+    with open(pose_path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+
+    base = (data.get("people") or [data])[0]
+    pose = _realistic_pose(base)
+    positions = _reference_positions()
+
+    before_objects = set(bpy.data.objects)
+    before_armatures = set(bpy.data.armatures)
+    before_meshes = set(bpy.data.meshes)
+    before_materials = set(bpy.data.materials)
+    before_collections = set(bpy.data.collections)
+
+    reference = None
+    target = None
+    try:
+        reference = _reference_rig(pose, positions)
+        bones, parents, rolls = _mixamo_skeleton()
+        target = _mixamo_rig(bones, parents, rolls)
+
+        target_names = [bone.name for bone in target.pose.bones]
+        check(
+            len(target_names) == 52,
+            f"the Mixamo-style rig has {len(target_names)} bones, expected 52",
+        )
+
+        # The skeleton has to be a real T-pose with disconnected bones and
+        # different rolls, not a copy of the reference rest pose.
+        left_arm = target.data.bones[f"{_MIXAMO_PREFIX}LeftArm"]
+        check(
+            abs(left_arm.tail_local.z - left_arm.head_local.z) < 0.01,
+            "the Mixamo-style arm is not in the horizontal T-pose",
+        )
+        hips = target.data.bones[f"{_MIXAMO_PREFIX}Hips"]
+        spine = target.data.bones[f"{_MIXAMO_PREFIX}Spine"]
+        check(
+            (spine.head_local - hips.tail_local).length > 0.001,
+            "the Mixamo-style spine is not a disconnected rest offset",
+        )
+        check(
+            len({round(roll, 6) for roll in rolls.values()}) >= 5,
+            "the Mixamo-style rig does not carry distinct bone rolls",
+        )
+
+        custom_text = json.dumps(_mixamo_custom_map())
+        mapping = rigs.resolve(
+            "custom", rigs.SOURCE_BONES, target_names, custom_text
+        )
+        check(
+            len(mapping) >= 60,
+            f"the custom map only resolved {len(mapping)} source bones",
+        )
+        mapped_targets = {
+            target_name
+            for targets in mapping.values()
+            for target_name in (
+                (targets,) if isinstance(targets, str) else targets
+            )
+        }
+        check(
+            len(mapped_targets) == 52,
+            f"the custom map drives {len(mapped_targets)} targets, expected 52",
+        )
+        missing_targets = sorted(mapped_targets - set(target_names))
+        check(
+            not missing_targets,
+            f"the custom map points at missing bones: {missing_targets}",
+        )
+
+        pose_applier.apply_pose(
+            reference,
+            pose,
+            _identity_mapping([bone.name for bone in reference.pose.bones]),
+            source_rig=_default_source_rig(),
+        )
+        applied = pose_applier.apply_pose(
+            target,
+            pose,
+            mapping,
+            source_rig=rigs.source_rig_data(),
+        )
+        bpy.context.view_layer.update()
+        check(
+            applied == 52,
+            f"the custom map drove {applied} bones, expected 52",
+        )
+
+        source = dict(rigs.source_rig_data())
+        source["mapping"] = mapping
+        source["depths"] = pose_applier._source_depths(pose)
+        chains = pose_applier._source_chains(source)
+
+        group_counts = {"spine": 0, "neck": 0, "head": 0, "limbs": 0,
+                        "fingers": 0}
+        worst = 0.0
+        for target_name, chain in sorted(chains.items()):
+            if target_name == f"{_MIXAMO_PREFIX}Hips":
+                continue
+
+            expected = _chain_vector(reference, chain)
+            got = _chain_vector(target, (target_name,))
+            check(
+                expected.length > 1.0e-6 and got.length > 1.0e-6,
+                f"{target_name}: the mapped chain is degenerate",
+            )
+            if expected.length <= 1.0e-6 or got.length <= 1.0e-6:
+                continue
+
+            error = _angle_degrees(got, expected)
+            worst = max(worst, error)
+            group_counts[_mixamo_group(target_name)] += 1
+            check(
+                error < CROSS_RIG_EXACT_TOLERANCE,
+                f"{target_name} ({', '.join(chain)}) is {error:.3f} degrees "
+                "away from the reference chain",
+            )
+
+        check(
+            group_counts == {"spine": 3, "neck": 1, "head": 1, "limbs": 16,
+                             "fingers": 30},
+            f"the custom map covered the wrong chains: {group_counts}",
+        )
+        check(
+            worst < CROSS_RIG_EXACT_TOLERANCE,
+            f"the maximum custom map error is {worst:.2f} degrees",
+        )
+
+        # The hips are a global control: the root delta is a world rotation
+        # about the pelvis, not an anatomical direction.
+        hips_bone = target.pose.bones[f"{_MIXAMO_PREFIX}Hips"]
+        delta = pose_applier._world_rotations(pose)["root"]
+        expected = delta @ hips_bone.bone.matrix_local.to_3x3()
+        hips_error = _world_error(hips_bone.matrix.to_3x3(), expected)
+        check(
+            hips_error < 1.0e-5,
+            f"the Mixamo hips turned by {hips_error:.6f} instead of the "
+            "root world rotation",
+        )
+
+        print(
+            f"mixamo custom rig: {group_counts['spine']} spine, "
+            f"{group_counts['neck']} neck, {group_counts['head']} head, "
+            f"{group_counts['limbs']} limb and {group_counts['fingers']} "
+            f"finger chains, maximum error {worst:.2f} degrees, "
+            f"hips {hips_error:.1e}"
+        )
+    finally:
+        for obj in (reference, target):
+            if obj is not None:
+                bpy.data.objects.remove(obj, do_unlink=True)
+
+        for obj in list(bpy.data.objects):
+            if obj not in before_objects:
+                bpy.data.objects.remove(obj, do_unlink=True)
+        for collection in list(bpy.data.collections):
+            if collection not in before_collections:
+                bpy.data.collections.remove(collection)
+        for mesh in list(bpy.data.meshes):
+            if mesh not in before_meshes:
+                bpy.data.meshes.remove(mesh)
+        for material in list(bpy.data.materials):
+            if material not in before_materials:
+                bpy.data.materials.remove(material)
+        for armature in list(bpy.data.armatures):
+            if armature not in before_armatures:
+                bpy.data.armatures.remove(armature)
+
+        bpy.context.view_layer.objects.active = None
 
 
 def _relative_angle(armature, name: str):
@@ -3213,6 +3984,8 @@ def main() -> int:
     test_finger_directions(args[0])
     test_flatten_to_floor(args[0])
     test_cross_rig_equivalence(args[0])
+    test_generated_rigify_rig(args[0])
+    test_mixamo_custom_rig(args[0])
     test_offscreen_mask(args[0])
     test_root_height(args[0])
     test_face_application(args[1])

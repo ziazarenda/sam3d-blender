@@ -1531,8 +1531,10 @@ class SAM3D_OT_apply_pose(bpy.types.Operator):
         # of the source bones.  A target rig that does not rest in the same
         # pose as the source rig - a Rigify human in the T-pose - uses the
         # source rig's bone directions, while the target rig keeps its own
-        # roll convention.  A custom map targets a rig of unknown origin, so
-        # it is driven by its own rest pose.
+        # roll convention.  The source data predicts the posed chord of every
+        # chain, so a control that stands for several source bones follows the
+        # whole chain.  A custom map targets a rig of unknown origin, so it is
+        # driven by its own rest pose.
         if preset == "rigify":
             source_rig = rigs.source_rig_data()
         else:
