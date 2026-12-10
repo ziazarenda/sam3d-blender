@@ -1,6 +1,6 @@
 {
- "description": "Toe positions from MPFB2's default rig with toes, merged into the shared source data so the Rigify toe_fk control aims along the same forefoot direction. The shared reference rig is default_no_toes and therefore does not contain these bones.",
- "rig": "MPFB2 default rig with toes",
+ "description": "Toe positions from the reference source rig with toes, merged into the shared source data so the Rigify toe_fk control aims along the same forefoot direction. The shared reference rig has no toes and therefore does not contain these bones.",
+ "rig": "reference rig with toes",
  "positions": {
   "toe2-1.L": [
    [0.179158, -0.155793, 0.026043],

@@ -606,6 +606,10 @@ def test_source_rig_data() -> None:
 
     check(len(orientations) > 60, f"expected the source rest orientations, got {len(orientations)}")
     check(len(positions) > 60, f"expected the source bone positions, got {len(positions)}")
+    check(
+        data.get("predicted_chord") is True,
+        "the source rig must follow the predicted chord of a posed chain",
+    )
 
     for bone in ("upperarm01.L", "lowerarm02.R", "spine05", "finger1-1.L"):
         check(bone in orientations, f"missing rest orientation for {bone}")

@@ -54,7 +54,7 @@ SOURCE_BONES = (
 
 # Rigify prefixes the bones it generates.  Blender 5.x uses "DEF-" for the
 # deforming bones, "ORG-" for the original metarig bones and "MCH-" for the
-# mechanism bones; MPFB2's Rigify rig and Blender 4.x use plain names.
+# mechanism bones; Blender 4.x Rigify rigs use plain names.
 _RIGIFY_PREFIXES = ("DEF-", "ORG-", "MCH-")
 
 # The source torso from the pelvis up: the root, the five spine bones
@@ -152,11 +152,10 @@ _RIGIFY_SPINE_CHAINS = ("tweak_spine", "spine_fk", "spine")
 # bone positions to follow the source directions while keeping its own roll.
 _REST_DATA = pathlib.Path(__file__).with_name("data") / "source_rest.json"
 
-# The reference rig above is MPFB2's default_no_toes rig, which does not have
-# the two toe bones emitted by the retargeter.  Their rest positions live in
-# this overlay and are merged into the shared source data, so the Rigify
-# ``toe_fk`` control aims along the same forefoot direction as the source
-# toes.
+# The reference rig above has no toe bones, but the retargeter emits two.
+# Their rest positions live in this overlay and are merged into the shared
+# source data, so the Rigify ``toe_fk`` control aims along the same forefoot
+# direction as the source toes.
 _TOE_REST_DATA = (
     pathlib.Path(__file__).with_name("data") / "source_toes.json"
 )
@@ -627,11 +626,18 @@ def source_rig_data() -> dict:
 
     Returns ``{"orientations": {bone: (w, x, y, z)},
     "positions": {bone: ((hx, hy, hz), (tx, ty, tz))},
-    "segments": {segment: (source bone, ...)}}``.  The deltas of the
-    retargeter are relative to the rest orientations of that rig.  A rig that
-    rests in a different pose than the source rig - a Rigify human in the T-pose
-    for example - uses the source bone positions to follow the source
-    directions while preserving the target rig's roll convention.
+    "segments": {segment: (source bone, ...)},
+    "predicted_chord": True}``.  The deltas of the retargeter are relative to
+    the rest orientations of that rig.  A rig that rests in a different pose
+    than the source rig - a Rigify human in the T-pose for example - uses the
+    source bone positions to follow the source directions while preserving the
+    target rig's roll convention.
+
+    The predicted chord is what a source chain actually points at once every
+    bone of it carries its own delta.  A target that collapses several source
+    bones onto one control, the neck chain onto the Rigify ``neck`` control for
+    example, has to follow that posed chord instead of the deepest bone's delta
+    alone.
 
     The bones listed in ``_GLOBAL_SOURCE_BONES`` are left out, because their
     rest orientation is a convention of the rig and not an anatomical
@@ -660,6 +666,7 @@ def source_rig_data() -> dict:
             "orientations": orientations,
             "positions": positions,
             "segments": dict(SEGMENT_CHAINS),
+            "predicted_chord": True,
         }
 
     return _source_rest_cache

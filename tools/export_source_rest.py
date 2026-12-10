@@ -10,10 +10,11 @@ source one, the rest orientation of the source bone is needed as well::
     world_pose = delta * source_rest
 
 This script writes those rest orientations to
-``addon/sam3d_blender/data/source_rest.json``.  The reference rig is the
-default rig of MPFB2, which is the source rig this project retargets to.
+``addon/sam3d_blender/data/source_rest.json``.  The reference rig is a
+standard human rig that carries the source bone names; the script builds it
+through the extension that provides it.
 
-The script needs Blender and the MPFB2 extension::
+The script needs Blender and that extension::
 
     blender --background --factory-startup \
         --python tools/export_source_rest.py
@@ -52,7 +53,7 @@ def main() -> int:
             armature = obj
             break
     if armature is None:
-        print("Could not find the MPFB2 standard rig")
+        print("Could not find the reference standard rig")
         return 1
 
     bones = {}
@@ -72,8 +73,8 @@ def main() -> int:
 
     payload = {
         "description": (
-            "Armature space rest orientations of the reference source rig "
-            "(MPFB2 standard rig), as w,x,y,z quaternions, and the head and "
+            "Armature space rest orientations of the reference source rig, "
+            "as w,x,y,z quaternions, and the head and "
             "tail of every bone."
         ),
         "rig": armature.name,

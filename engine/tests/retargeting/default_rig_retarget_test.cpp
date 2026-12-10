@@ -151,7 +151,7 @@ int main(int argc, char** argv)
         if (json_pose.at("skeleton_type") != "default" ||
             json_pose.at("bone_rotations").size() != 38)
         {
-            throw std::runtime_error("Unexpected MPFB pose JSON structure");
+            throw std::runtime_error("Unexpected default rig pose JSON structure");
         }
 
         // 4. Full-hand retargeting: neutral -> 76 bones identity; rotating l_index1 (92) by +90 deg X
