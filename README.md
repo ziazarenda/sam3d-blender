@@ -58,8 +58,9 @@ pixi run infer <image> --mhr-obj scene.obj        # export the MHR mesh
 pixi run infer <image> --profile            # print timings
 ```
 
-`pixi run verify` checks the SHA-256 integrity of the downloaded model bundle
-and `pixi run providers` lists the available ONNX Runtime execution providers.
+`pixi run verify-body` checks the SHA-256 integrity of the body bundle.
+`verify-full` verifies the full bundle including the hands, and `pixi run
+providers` lists the available ONNX Runtime execution providers.
 
 Run `sam3d-cli --help` for the full option list.
 
@@ -85,16 +86,16 @@ Artifacts (each validated with `blender --command extension validate`):
 The packaging script:
 
 1. finds the portable build (`build-portable[-cuda]/sam3d-cli`) and rejects a
-   stale binary whose `--help` has no `--worker`;
+   stale binary whose `--help` has no `--worker`.
 2. rewrites the staged binary's RPATH to exactly `$ORIGIN` and scrubs the
    checkout path from bundled libraries (the Pixi/conda GCC driver always
-   appends `$CONDA_PREFIX/lib`), so the zip runs on any machine;
-3. copies the recursive `ldd` closure into `sam3d_blender/bin/`, plus — for
-   the CUDA variant — the libraries ONNX Runtime `dlopen()`s and which `ldd`
-   never lists (`libonnxruntime_providers_cuda.so`, cuBLAS, cuDNN, nvRTC).
-   `libcuda.so.1` stays out: it comes from the NVIDIA driver;
+   appends `$CONDA_PREFIX/lib`), so the zip runs on any machine.
+3. copies the recursive `ldd` closure into `sam3d_blender/bin/`, plus, for the
+   CUDA variant, the libraries ONNX Runtime `dlopen()`s and which `ldd` never
+   lists (`libonnxruntime_providers_cuda.so`, cuBLAS, cuDNN, nvRTC).
+   `libcuda.so.1` stays out because it comes from the NVIDIA driver.
 4. proves the staged bundle with `env -i`: no `LD_LIBRARY_PATH`, no Pixi, and
-   every non-system library must resolve *inside* `bin/`;
+   every non-system library must resolve *inside* `bin/`.
 5. builds the zip with `blender --command extension build` and validates it.
 
 Install the zip through **Edit > Preferences > Add-ons > Install from Disk**,
@@ -107,67 +108,71 @@ subprocess and applies the JSON result.
 
 1. Install the zip (CPU or CUDA) via **Install from Disk**.
 2. Open **Edit > Preferences > Add-ons > SAM 3D Blender**.
-3. The status box shows the engine (bundled, ~green checkmark) and the models.
-4. Press **Download Models** (~1.8 GB, resumable and SHA-256 verified, runs
-   inside Blender — no terminal, no Pixi), or **Find Models** to point the
-   **Models folder** at models you already have.
+3. The **Models** box lists the body models, the face models and the detector,
+   each with a **Ready** or **Missing** icon.  In a bundled install the engine
+   line is omitted because the bundled engine is always found first.
+4. Press **Download Missing Models** (~1.8 GB, resumable and SHA-256 verified,
+   runs inside Blender with no terminal and no Pixi), or set the **Models
+   folder** field to a models directory you already have.
 
 The preferences page is the single place to look:
 
-* **Status** — engine, models folder, body bundle and face models, each with a
-  checkmark or error icon and the resolved path.
-* **Models folder** — a file browser field, plus **Find Models**,
-  **Download Models** and a button to open the folder.  While a download runs,
-  a progress line is shown and **Esc** leaves it running in the background.
-* **Execution provider** — *Auto* (default) probes `--providers` and looks for
-  an NVIDIA GPU, so a CPU zip on a GPU-less machine and a CUDA zip on a GPU
-  machine both work with zero configuration.
-* **Worker** — shows whether the models are still resident (*Loaded*) or were
-  released (*Unloaded*) and lets the artist free them with **Unload Model**.
-* **▸ Advanced / Developer** — a collapsed section with the settings that are
-  only needed for development: the **Developer checkout** (the baked
-  repository root plus **Auto-detect**), the **Binary** (*Automatic* by
-  default uses the bundled engine and only falls back to a checkout build;
-  `build-cuda`, `build` and *Custom* are still there), **Verify model hashes
-  on every run**, the **Timeout**, **Unload worker when idle** and the
-  **Extra CLI arguments**.
+* **Models**: the **Models folder** field, the three model rows and the
+  **Download Missing Models** button.  While a download runs, a progress line
+  shows the current phase and **Esc** leaves the download running in the
+  background.
+* **Runtime**: the **Execution provider** (*Auto* by default, which probes
+  `--providers` and looks for an NVIDIA GPU, so a CPU zip on a GPU-less
+  machine and a CUDA zip on a GPU machine both work without configuration)
+  and the **Worker** row that shows whether the models are still resident
+  (*Loaded*) or were released (*Unloaded*).  The button next to it loads or
+  unloads the models.
+* **▸ Advanced / Developer**: a collapsed section with the settings that only
+  matter during development.  It holds the **Repository root** of a developer
+  checkout, the **Binary** (*Automatic* by default, which prefers the bundled
+  engine and falls back to a checkout build, plus `build-cuda`, `build` and
+  *Custom*), **Verify model hashes on every run**, the **Timeout**, the
+  **Idle unload** minutes and the **Extra CLI args**.
 
-The viewport panel repeats the same status: when something is missing it
-shows a **Setup required** box with **Preferences**, **Download Models** and
-**Find Models** buttons instead of failing silently when you press
-*Estimate pose*.
+The viewport panel repeats the same status.  When something is missing it
+shows a **Setup required** box with **Models Folder**, **Download Models** and
+**Preferences** buttons instead of failing silently when you press **Estimate
+Pose**.
 
 | Panel | What it does |
 |---|---|
-| SAM 3D Body | Estimates the pose from a reference image and applies it to the armature |
-| SAM 3D Face | Runs the MediaPipe face pipeline and applies the 52 ARKit blendshapes |
+| Reference | Picks the reference image, draws the **Reference Preview** and holds the **Person Detection** settings.  Open by default. |
+| SAM 3D Body | Groups **Pose Estimation** and **Target Rig** for the body workflow.  Closed by default. |
+| SAM 3D Face | Groups **Face Estimation** and **Face Target** for the face workflow.  Closed by default. |
+| Engine | Shows the model worker status and opens the preferences.  Closed by default. |
 
 ### The two-step workflow
 
-The pose panel is split into two deliberate steps:
+The body workflow lives in the **SAM 3D Body** group and is split into two
+deliberate steps:
 
-1. **Estimate Pose** runs SAM 3D Body on the reference image.  The inference
-   happens on a worker thread, so Blender keeps running and the panel shows a
-   live status with a **Cancel** button.  The result is *only cached* - the
-   armature is not touched.  The **Estimation Preview** then shows the
-   reference image with the 2D skeleton, the joint dots and the person box
-   drawn on top; the limbs are coloured green, yellow or red by the
-   confidence the engine derived for every joint (depth, frame and box
-   margins, scaled by the detector score).  The spine is not part of the 2D
-   keypoints, so it is projected from the 3D joints of the model itself and
-   drawn in the same confidence colours along the back.  The **Overlay** switch in the
-   preview header turns the drawing off.
-2. **Apply Pose** puts the cached pose on the selected rig.  It never runs the
-   model again, so another rig or another mapping can be tried without
-   repeating the inference.  **Reset Pose** clears the rig and keeps the
-   cached estimation.
+1. **Estimate Pose**, in **Pose Estimation**, runs SAM 3D Body on the
+   reference image.  The inference happens on a worker thread, so Blender
+   keeps running and the panel shows a live status with a **Cancel** button.
+   The result is *only cached*.  The armature is not touched.  The
+   **Estimation Preview** then shows the reference image with the 2D skeleton,
+   the joint dots and the person box drawn on top.  The limbs are coloured
+   green, yellow or red by the confidence the engine derived for every joint
+   (depth, frame and box margins, scaled by the detector score).  The spine is
+   not part of the 2D keypoints, so it is projected from the 3D joints of the
+   model itself and drawn in the same confidence colours along the back.  The
+   **Overlay** switch in the preview header turns the drawing off.
+2. **Apply Pose**, in **Target Rig**, puts the cached pose on the selected
+   rig.  It never runs the model again, so another rig or another mapping can
+   be tried without repeating the inference.  **Reset Pose** clears the rig
+   and keeps the cached estimation.
 
-The **SAM 3D Face** panel works the same way: **Estimate Face** runs the
-MediaPipe pipeline on a worker thread and only caches the result - the mesh
-is not touched - and the **Estimation Preview** shows the face box and the 478
-face landmarks on the reference image.  **Apply Face** puts the 52 ARKit
-coefficients on the shape keys of the mesh, **Reset Face** clears them again
-and keeps the cached estimation.
+The **SAM 3D Face** group works the same way.  **Estimate Face**, in **Face
+Estimation**, runs the MediaPipe pipeline on a worker thread and only caches
+the result: the mesh is not touched, and the **Face Preview** shows the face
+box and the 478 face landmarks on the reference image.  **Apply Face**, in
+**Face Target**, puts the 52 ARKit coefficients on the shape keys of the mesh.
+**Reset Face** clears them again and keeps the cached estimation.
 
 The previews are padded into a square canvas with a fully transparent
 background, so the photograph is never framed by an opaque border, and they
@@ -176,27 +181,37 @@ are drawn large (the icon view is scaled up to 10 and 12 button widths).
 The file browser of the image picker offers the formats the engine decodes
 (JPEG, PNG, BMP, Targa and Netpbm) plus the formats Blender reads but the
 engine does not (WebP, TIFF, OpenEXR and Radiance HDR).  Those are converted
-to an 8-bit PNG before the inference - on the main thread, because the
-conversion needs Blender - and the temporary PNG is removed as soon as the
+to an 8-bit PNG before the inference, on the main thread because the
+conversion needs Blender, and the temporary PNG is removed as soon as the
 engine is done with it.  The scene keeps the original file: the previews
 show it and the estimation remembers it.
 
-The panel keeps a fixed order:
+The sidebar keeps a fixed order:
 
-1. the image picker,
-2. the collapsible **Reference Preview**,
-3. **Options** (hands, mask offscreen bones, root height, flatten hands and
-   feet, keyframes),
-4. **Detection** (manual box or the detector thresholds),
-5. **Estimate Pose** (with the live status and the **Cancel** button),
-6. the collapsible **Estimation Preview** with the **Overlay** switch in its
-   header and the confidence legend below it,
-7. **Target Rig & Mapping**,
-8. **Apply Pose** and **Reset Pose**.
+1. **Reference** (open by default): the image picker, the collapsible
+   **Reference Preview**, and the collapsible **Person Detection** settings
+   (a manual box or the detector thresholds).
+2. **SAM 3D Body** (closed by default), with two sub-panels:
+   * **Pose Estimation**: the collapsible **Options** (hands, mask offscreen
+     bones, root height, flatten hands and feet, keyframes), **Estimate Pose**
+     with the live status and **Cancel**, the collapsible **Estimation
+     Preview** with its **Overlay** switch and confidence legend, and the
+     **Last Estimation Result** card.
+   * **Target Rig** (closed by default): **Rig Settings** (armature and
+     preset), the custom bone map, **Apply Pose** and **Reset Pose**.
+3. **SAM 3D Face** (closed by default), with two sub-panels:
+   * **Face Estimation**: the collapsible **Options** (Face Strength and
+     keyframes), **Estimate Face** with **Cancel**, and the collapsible
+     **Face Preview** with its **Overlay** switch.
+   * **Face Target** (closed by default): the mesh picker, the collapsible
+     **Shape Key Map**, the ARKit coefficient count, target warnings, **Apply
+     Face**, **Reset Face** and the **Last Face Result** card.
+4. **Engine** (closed by default): the model worker status with **Load
+   Worker** and **Unload Worker**, and the **Preferences** shortcut.
 
 Bone names are translated through a rig preset: **Rigify (FK)** (the default)
 or **Custom map** (a JSON object).  Shape key names are matched by name and
-through a table of common aliases; a custom map is available too.
+through a table of common aliases, and a custom map is available too.
 
 ### ARKit shape keys
 
@@ -212,9 +227,9 @@ shape keys can receive them:
    required.
 2. Pick that mesh as the **Face Target** in the **SAM 3D Face** panel, or leave
    the field empty to fall back to the active object.
-3. **Estimate Face** caches the coefficients; **Apply Face** writes them to the
-   shape keys.  A coefficient without a matching key is skipped and counted in
-   the report, so a partial set of shape keys still works.
+3. **Estimate Face** caches the coefficients.  **Apply Face** writes them to
+   the shape keys.  A coefficient without a matching key is skipped and
+   counted in the report, so a partial set of shape keys still works.
 
 **Face Strength**, in the **Options** box of **Face Estimation**, scales every
 coefficient before it is written: `1.0` applies the estimated expression, lower
@@ -241,13 +256,15 @@ names when several target names follow one source name:
 }
 ```
 
-The tooltip of the field shows the schema, **Browse** opens a file browser
-that only shows JSON files, and **New Template** writes a pre-filled template
-into a text block - it lists every source bone and the target bone that most
-likely belongs to it - and assigns it to the field at the same time.  The
-template is derived from the bones of the selected armature and from the shape
-keys of the selected mesh, so it is a good starting point for a rig the
-Rigify preset does not know.
+**Open Map** opens a file browser that only shows JSON files.  Once a map is
+selected, **Edit File** opens it in your text editor and **Remove** deletes it
+from disk after a confirmation.  **New Template** writes a pre-filled JSON
+file into the addon maps folder and opens it in Blender's text editor: it
+lists every source bone together with the target bone that most likely belongs
+to it, and assigns the template to the field at the same time.  The template
+is derived from the bones of the selected armature and the shape keys of the
+selected mesh, so it is a good starting point for a rig the Rigify preset does
+not know.
 
 ### The Rigify preset
 
@@ -260,14 +277,14 @@ by the mechanism.  The preset therefore drives the controls in front of them.
   hip to ankle).  `IK_FK` is set to 1.0 on `upper_arm_parent` and
   `thigh_parent`, otherwise the inverse kinematics swallows the pose.
 * The spine is driven through both of its layers: the `tweak_spine` controls
-  twist the individual bones, the `spine_fk` controls give the spine its
+  twist the individual bones and the `spine_fk` controls give the spine its
   shape.
 * The deltas of the retargeter are relative to the rest orientation of the
-  source bones, so the extension ships the rest orientations of a
-  reference source rig (`addon/sam3d_blender/data/source_rest.json`).
-  A rig that rests in another pose than the source rig - a Rigify human in the
-  T-pose - then ends up in the same world orientation as the source rig.
-  The reference data is written by `tools/export_source_rest.py`.
+  source bones, so the extension ships the rest orientations of a reference
+  source rig (`addon/sam3d_blender/data/source_rest.json`).  A rig that rests
+  in a different pose than the source rig (a Rigify human in the T-pose) then
+  ends up in the same world orientation as the source rig.  The reference
+  data is written by `tools/export_source_rest.py`.
 
 ### One segment, one direction
 
@@ -277,60 +294,56 @@ single `upper_arm_fk` control.  The retargeter therefore works on *segments*
 and not on single bones:
 
 * the source supplies the direction: the chord from the first joint of the
-  segment to the last one (the clavicle is the chain
-  `clavicle -> shoulder01`, the upper arm is `upperarm01 -> upperarm02`);
+  segment to the last one (the clavicle is the chain `clavicle ->
+  shoulder01`, the upper arm is `upperarm01 -> upperarm02`).
 * every bone of the segment aims at that chord, so a leader bone and its
-  follower bone cannot disagree about where the limb goes;
+  follower bone cannot disagree about where the limb goes.
 * the target keeps its own roll convention, so the rest orientation of the
   target rig is never overwritten.
 
 The result is that the same pose produces the same world-space bone
-directions on every rig.  The headless test compares the reference source
-rig and Rigify for the same extreme asymmetric pose and requires every limb,
-clavicle, spine and finger segment to agree within 2° - it currently
-measures 0.00° over 42 segments.  The same check against a real, generated
-Rigify rig and the real MPFB2 default rig also measures 0.00° per bone
-(it was off by 23.6° before).
+directions on every rig.  The headless test compares the reference source rig
+and Rigify for the same extreme asymmetric pose and requires every limb,
+clavicle, spine, neck, head and finger segment to agree within 2°.  It
+currently measures a maximum error of 0.42° over 44 segments.
 
 ### What the presets have in common
 
-The preset was audited against the reference rig, on the captured rigs as
-well as on the real ones:
+The preset was audited against the reference rig:
 
-* **Root height** - the height is measured from the bone whose head *is* the
+* **Root height**: the height is measured from the bone whose head *is* the
   pelvis (the source `root`, the Rigify `torso` control, whose head is the
   hip joint) and written into the global control of the rig.  The offset is a
   world space vector: it is rotated into the rest frame of the control and
-  through the transform of the armature, so the roll of the control - a
-  convention of its rig - never ends up in the offset, and the rig does not
+  through the transform of the armature, so the roll of the control, a
+  convention of its rig, never ends up in the offset, and the rig does not
   have to stand on the origin of the file.  A rig built around its hips still
   has a pelvis: the floor of a rig is its own lowest point, not z=0.
 
   The correction that keeps the character on the floor wins over the height
-  when the two disagree: Blender's Rigify human is 1.8 m tall with its pelvis
+  when the two disagree.  Blender's Rigify human is 1.8 m tall with its pelvis
   at 1.08 m, so putting its pelvis at the predicted 0.92 m would sink its
-  feet 16 cm into the ground.  That character keeps standing on the floor
-  and keeps the pelvis height of its own rig.
-* **Mask offscreen bones** - the retargeter masks a bone that falls out of
-  the frame by writing the rotation of its parent into it.  The add-on
-  leaves such a bone alone: it keeps the rest angle it has against its
-  parent on every rig.  A rig that splits a segment over several bones
-  falls back to the bones of the segment that *were* seen, so a masked shin
-  does not drag the thigh with it.
-* **Hands** - every finger is a chain of three bones, and the curl and the
-  spread of the chains survive the mapping: the world space direction of
-  every one of the 30 finger bones is the same on the reference source rig
-  and on Rigify.
-* **Face** - the blendshapes live on the mesh and not on the armature, so
-  the bone preset cannot change them: the same face comes out of every
-  preset.
+  feet 16 cm into the ground.  That character keeps standing on the floor and
+  keeps the pelvis height of its own rig.
+* **Mask offscreen bones**: the retargeter masks a bone that falls out of the
+  frame by writing the rotation of its parent into it.  The add-on leaves such
+  a bone alone: it keeps the rest angle it has against its parent on every
+  rig.  A rig that splits a segment over several bones falls back to the bones
+  of the segment that *were* seen, so a masked shin does not drag the thigh
+  with it.
+* **Hands**: every finger is a chain of three bones, and the curl and the
+  spread of the chains survive the mapping: the world space direction of every
+  one of the 30 finger bones is the same on the reference source rig and on
+  Rigify.
+* **Face**: the blendshapes live on the mesh and not on the armature, so the
+  bone preset cannot change them: the same face comes out of every preset.
 
 ## Model download
 
 The downloaders live inside the extension
-(`addon/sam3d_blender/model_download/`) so the **Download Models** button can
-run them without a checkout.  They are standard library only, SHA-256
-verified and resumable, and they keep their command line interface:
+(`addon/sam3d_blender/model_download/`) so the download button can run them
+without a checkout.  They are standard library only, SHA-256 verified and
+resumable, and they keep their command line interface:
 
 ```fish
 pixi run download-detector   # models/detectors/yolox_s.onnx
@@ -341,17 +354,17 @@ pixi run download-full       # models/sam3d-body-vith/ (body + hands)
 
 ## Contracts
 
-* [`docs/FACE_PIPELINE.md`](docs/FACE_PIPELINE.md) — the MediaPipe face
-  pipeline: letterbox, SSD anchors, box decoding, RoI rotation, landmark
-  projection and the blendshape subset.  Validated against the official
+* [`docs/FACE_PIPELINE.md`](docs/FACE_PIPELINE.md) documents the MediaPipe
+  face pipeline: letterbox, SSD anchors, box decoding, RoI rotation, landmark
+  projection and the blendshape subset.  It is validated against the official
   MediaPipe runtime to 0.14 px / 0.005 blendshape error.
 
 ## Tests
 
 ```fish
 pixi run test          # 25 ctest suites: engine, CLI and extension
-pixi run test-extension   # rig presets and the blendshape alias table
-pixi run test-blender     # applies a real pose to a rig inside Blender
+pixi run test-extension   # rig presets, retargeting maths, image filters and the worker protocol
+pixi run test-blender     # pose and face application, previews, panels, operators and preferences in Blender
 python3 addon/tests/test_packaged_extension.py   # the built zip (skips if none)
 ```
 
@@ -361,11 +374,11 @@ reproduce the ones the retargeter produced.  It runs against the captured
 fixtures in `addon/tests/assets/`, so it does not need the model bundle.
 
 It also checks the Rigify preset against the reference rig that carries the
-retargeter's own bone names: the same extreme pose is put on both and the
-world space directions of 42 segments - every limb, every clavicle, both
-parts of the spine and all 30 finger bones - have to agree within 2°, the
-pelvis has to end up at the same height and a masked bone has to keep its
-rest angle against its parent on every rig.
+retargeter's own bone names: the same extreme pose is put on both, and the
+world space directions of 44 segments (every limb, every clavicle, both parts
+of the spine, the neck, the head and all 30 finger bones) have to agree within
+2°.  The pelvis has to end up at the same height, and a masked bone has to keep
+its rest angle against its parent on every rig.
 
 ## License
 
@@ -374,7 +387,7 @@ them and/or modify them under the terms of the GNU General Public License as
 published by the Free Software Foundation, either version 3 of the License, or
 (at your option) any later version.  See [`LICENSE`](LICENSE) for the full text.
 
-The downloaded model bundles keep their upstream licenses; the detector and
+The downloaded model bundles keep their upstream licenses.  The detector and
 face landmarker manifests record Apache-2.0, and the body bundle's license is
 the one published with its upstream weights.
 
