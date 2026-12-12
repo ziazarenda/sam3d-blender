@@ -5,6 +5,8 @@ face capture.  The engine is a separate process (`sam3d-cli`) that the Blender
 Extension talks to over a subprocess pipe, so no ONNX Runtime, CUDA or Python
 ABI ever lands inside Blender's own interpreter.
 
+[sam3d-blender-demo.webm](https://github.com/user-attachments/assets/d0ac7241-3419-4946-9669-a69da5f0e33b)
+
 ```
 engine/     C++20 engine: inference, SAM 3D Body, MediaPipe face pipeline
 addon/      Blender Extension (runtime Python, lives entirely inside addon/)
