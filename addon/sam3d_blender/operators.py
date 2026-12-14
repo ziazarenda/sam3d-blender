@@ -1597,22 +1597,47 @@ class SAM3D_OT_apply_pose(bpy.types.Operator):
         return {"FINISHED"}
 
 
-def _face_job(runner, image: str, face_models: str):
+def _face_job(
+    worker_settings,
+    runner,
+    image: str,
+    face_models: str,
+    generation=None,
+):
     """Builds the callable that runs the face pipeline off the main thread.
 
-    The result is the face document of the engine; the temporary folder it
-    was written to is removed again as soon as it was read, and a converted
-    copy of the reference image is released with it.
+    The persistent worker is preferred: it loads the face landmarker sessions
+    once and keeps them resident across Estimate Face clicks.  A binary that
+    predates the ``face`` worker op falls back to the one-shot command, whose
+    JSON is written into a temporary folder.  The converted reference image
+    is released when either path is done with it.
     """
 
     def job():
-        work_dir = tempfile.mkdtemp(prefix="sam3d_face_")
         try:
-            data = runner.face(image, os.path.join(work_dir, "face.json"), face_models)
-            return {"faces": data.get("faces") or []}, "cli"
+            try:
+                response = cli.WORKER.face(
+                    worker_settings,
+                    image=image,
+                    generation=generation,
+                )
+            except cli.Sam3dError:
+                # A worker that predates the face op, or one that cannot
+                # start in this environment, must not break Estimate Face:
+                # the one-shot command is the reference implementation.
+                pass
+            else:
+                data = response.get("result") or {}
+                return {"faces": data.get("faces") or []}, "worker"
+
+            work_dir = tempfile.mkdtemp(prefix="sam3d_face_")
+            try:
+                data = runner.face(image, os.path.join(work_dir, "face.json"), face_models)
+                return {"faces": data.get("faces") or []}, "cli"
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)
         finally:
             image_conversion.release(image)
-            shutil.rmtree(work_dir, ignore_errors=True)
 
     return job
 
@@ -1691,6 +1716,12 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
             self.report({"ERROR"}, "Face models missing: " + face_models)
             return {"CANCELLED"}
 
+        try:
+            worker_settings = cli.worker_settings(prefs, scene_settings=settings)
+        except Exception as exc:  # noqa: BLE001 - report anything the user can fix
+            self.report({"ERROR"}, "Cannot start the engine: " + str(exc))
+            return {"CANCELLED"}
+
         # A format the engine cannot decode is converted here, on the main
         # thread: the conversion needs Blender and the worker thread must
         # not touch bpy.  The scene keeps the original file.
@@ -1715,18 +1746,32 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
 
         def cancel():
             state["cancelled"] = True
+            # The worker path and the one-shot fallback each need their own
+            # cancellation; stopping both is harmless when only one runs.
+            cli.WORKER.cancel()
             runner.cancel()
 
         _ACTIVE_JOBS["face"] = {"state": state, "cancel": cancel}
 
-        job = _face_job(runner, inference_image, face_models)
+        # Capture the generation before the thread starts, so a cancel that
+        # arrives before the worker sees the request is not lost.
+        generation = cli.WORKER.generation()
+
+        job = _face_job(
+            worker_settings,
+            runner,
+            inference_image,
+            face_models,
+            generation=generation,
+        )
         threading.Thread(
             target=_run_inference_job, args=(job, state), daemon=True
         ).start()
 
         self._start_time = time.monotonic()
+        phase = "Starting worker..." if not cli.WORKER.running else "Running face pipeline..."
         settings.face_estimate_running = True
-        settings.face_estimate_status = "Running face pipeline... (0.0s)"
+        settings.face_estimate_status = f"{phase} (0.0s)"
         window_manager = context.window_manager
         self._timer = window_manager.event_timer_add(0.2, window=context.window)
         window_manager.modal_handler_add(self)
@@ -1764,7 +1809,12 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
         if not state.get("done"):
             if not self._cancel_requested:
                 elapsed = time.monotonic() - self._start_time
-                settings.face_estimate_status = f"Running face pipeline... ({elapsed:.1f}s)"
+                phase = (
+                    "Starting worker..."
+                    if not cli.WORKER.running
+                    else "Running face pipeline..."
+                )
+                settings.face_estimate_status = f"{phase} ({elapsed:.1f}s)"
                 _redraw(context)
             return {"PASS_THROUGH"}
 

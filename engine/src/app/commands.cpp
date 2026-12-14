@@ -13,6 +13,7 @@
 #include <nlohmann/json.hpp>
 #include <onnxruntime_cxx_api.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -253,18 +254,48 @@ namespace app
             InferTimings timings;
         };
 
+        struct FaceTimings
+        {
+            double image_load_ms = 0.0;
+            double pipeline_load_ms = 0.0;
+            double infer_ms = 0.0;
+        };
+
+        struct FaceOutcome
+        {
+            nlohmann::json document;  // same schema as the one-shot --face
+            FaceTimings timings;
+        };
+
         class InferEngine
         {
         public:
             explicit InferEngine(const Options& options) : options_(options) {}
 
-            // Idempotent: the worker calls this before its request loop,
-            // the one-shot command relies on infer() calling it.
-            void load()
+            // The body and face models are loaded on demand, so the worker
+            // can start instantly and serve a face-only workflow without
+            // ever touching the ViT-H body runner.  A worker that was
+            // started for pose inference can serve the first face request by
+            // loading only these three ONNX sessions; every later request
+            // reuses them.
+            void load_face()
             {
-                if (loaded_)
+                if (face_pipeline_)
                     return;
-                loaded_ = true;
+
+                face::FacePipelineConfig face_config;
+                face_config.preferred_provider = options_.provider;
+                face_config.allow_cpu_fallback = !options_.strict_provider;
+                face_config.min_detection_confidence = options_.face_min_confidence;
+                face_pipeline_.emplace(
+                    face::FacePipeline::load(options_.face_models, face_config)
+                );
+            }
+
+            void load_body()
+            {
+                if (body_loaded_)
+                    return;
 
                 if (options_.use_detector && options_.bboxes.empty())
                 {
@@ -308,16 +339,10 @@ namespace app
                               << " -> falling back to CPU\n";
                 }
 
-                if (options_.run_face)
-                {
-                    face::FacePipelineConfig face_config;
-                    face_config.preferred_provider = options_.provider;
-                    face_config.allow_cpu_fallback = !options_.strict_provider;
-                    face_config.min_detection_confidence = options_.face_min_confidence;
-                    face_pipeline_.emplace(
-                        face::FacePipeline::load(options_.face_models, face_config)
-                    );
-                }
+                // Only reached when every session loaded, so a failed load
+                // can be retried by the next request instead of leaving the
+                // engine half-initialised.
+                body_loaded_ = true;
             }
 
             inference::ExecutionProvider active_provider() const noexcept
@@ -342,7 +367,14 @@ namespace app
 
                 // Reached on the first call by the one-shot command, which
                 // keeps its original ordering: image first, models second.
-                load();
+                load_body();
+
+                // A worker started for pose inference can still serve a
+                // request that asks for the face branch; the face sessions
+                // load here on first use.
+                const bool want_face = request.face.value_or(options_.run_face);
+                if (want_face)
+                    load_face();
 
                 InferOutcome outcome;
                 outcome.timings.image_load_ms = image_load_ms;
@@ -524,14 +556,8 @@ namespace app
                     outcome.timings.retarget_ms = elapsed_ms(t_rt0);
                 }
 
-                const bool want_face = request.face.value_or(options_.run_face);
                 if (want_face)
                 {
-                    if (!face_pipeline_)
-                        throw std::runtime_error(
-                            "face pipeline is not loaded (run sam3d-cli with --face)"
-                        );
-
                     const auto faces =
                         face_pipeline_->process(image.pixels, image.height, image.width);
                     output["face"] = face_results_to_json(faces, options_.include_landmarks);
@@ -552,9 +578,43 @@ namespace app
                 return outcome;
             }
 
+            FaceOutcome face(const std::filesystem::path& image_path)
+            {
+                const auto t_img = Clock::now();
+                const inference::RgbImage image = inference::load_image(image_path);
+                FaceOutcome outcome;
+                outcome.timings.image_load_ms = elapsed_ms(t_img);
+
+                const bool already_loaded = face_pipeline_.has_value();
+                const auto t_load = Clock::now();
+                load_face();
+                if (!already_loaded)
+                    outcome.timings.pipeline_load_ms = elapsed_ms(t_load);
+
+                const auto t_infer = Clock::now();
+                const auto faces =
+                    face_pipeline_->process(image.pixels, image.height, image.width);
+                outcome.timings.infer_ms = elapsed_ms(t_infer);
+
+                // Exactly the document `sam3d-cli --face --out` writes, so
+                // the one-shot fallback and the worker are interchangeable.
+                nlohmann::json& payload = outcome.document;
+                payload["image"] = image_path.string();
+                payload["width"] = image.width;
+                payload["height"] = image.height;
+                payload["provider"] = inference::provider_name(
+                    face_pipeline_->active_provider()
+                );
+                payload["fell_back_to_cpu"] = face_pipeline_->fell_back_to_cpu();
+                payload["faces"] = face_results_to_json(
+                    faces, options_.include_landmarks
+                );
+                return outcome;
+            }
+
         private:
             Options options_;
-            bool loaded_ = false;
+            bool body_loaded_ = false;
             InferTimings load_timings_{};
             std::optional<sam3d::BodyRunner> runner_;
             std::optional<inference::PersonDetector> detector_;
@@ -751,20 +811,17 @@ namespace app
         return 0;
     }
 
-    // Persistent JSON-lines worker: loads the models once, then serves one
-    // request per line on stdin with one response per line on stdout
-    // ({"op": "ping" | "infer" | "shutdown"}).  Every request is answered
-    // individually: a malformed or failing request produces an error
-    // response and leaves the worker alive.
+    // Persistent JSON-lines worker: serves one request per line on stdin
+    // with one response per line on stdout ({"op": "ping" | "preload" |
+    // "infer" | "face" | "shutdown"}).  ``preload`` loads the body model (the
+    // Engine panel's Load button); ``face`` keeps the face landmarker sessions
+    // resident across calls and never loads or runs the ViT-H body model.
+    // Models are loaded on first use, so a face-only worker starts without
+    // touching the body bundle.  Every request is answered individually: a
+    // malformed or failing request produces an error response and leaves the
+    // worker alive.
     int run_worker(const Options& options)
     {
-        if (!std::filesystem::exists(options.bundle_root))
-        {
-            std::cerr << "sam3d-cli: model bundle not found: " << options.bundle_root
-                      << " (run `pixi run download-body` to fetch it)\n";
-            return 77;
-        }
-
         // The JSON protocol gets a dedicated stream duplicated from the
         // original stdout; fd 1 itself is redirected to stderr so stray
         // library writes cannot corrupt the protocol.
@@ -774,6 +831,7 @@ namespace app
             std::cerr << "sam3d-cli: cannot open the worker JSON stream\n";
             return 1;
         }
+        const auto t_start = Clock::now();
 
         const auto emit = [json_out](const nlohmann::json& document)
         {
@@ -787,25 +845,15 @@ namespace app
 
         InferEngine engine(options);
 
-        const auto t_load = Clock::now();
-        try
-        {
-            engine.load();
-        }
-        catch (const std::exception& error)
-        {
-            emit(error_response(nlohmann::json(nullptr), "RuntimeError", error.what()));
-            std::fclose(json_out);
-            std::cerr << "sam3d-cli: worker startup failed: " << error.what() << "\n";
-            return 1;
-        }
-        const double cold_load_ms = elapsed_ms(t_load);
-
+        // Nothing loads eagerly: the face sessions arrive with the first
+        // `face` request and the body runner with the first `infer`, so the
+        // worker is ready immediately and a face-only session never pays for
+        // the ViT-H model.  Startup failures are reported per request.
         nlohmann::json ready;
         ready["ok"] = true;
         ready["op"] = "ready";
-        ready["provider"] = inference::provider_name(engine.active_provider());
-        ready["cold_load_ms"] = cold_load_ms;
+        ready["provider"] = inference::provider_name(options.provider);
+        ready["cold_load_ms"] = std::max(elapsed_ms(t_start), 0.001);
         emit(ready);
 
         std::string line;
@@ -842,6 +890,54 @@ namespace app
                 {
                     emit({{"id", id}, {"ok", true}, {"op", "bye"}});
                     break;
+                }
+
+                if (op == "preload")
+                {
+                    const auto t_load = Clock::now();
+                    engine.load_body();
+                    if (options.run_face)
+                        engine.load_face();
+
+                    emit({
+                        {"id", id},
+                        {"ok", true},
+                        {"op", "preloaded"},
+                        {"provider", inference::provider_name(engine.active_provider())},
+                        {"cold_load_ms", std::max(elapsed_ms(t_load), 0.001)},
+                    });
+                    continue;
+                }
+
+                if (op == "face")
+                {
+                    if (!request.contains("image_path") ||
+                        !request["image_path"].is_string())
+                    {
+                        throw std::runtime_error(
+                            "face request requires \"image_path\""
+                        );
+                    }
+
+                    const FaceOutcome outcome = engine.face(
+                        request["image_path"].get<std::string>()
+                    );
+
+                    nlohmann::json response;
+                    response["id"] = id;
+                    response["ok"] = true;
+                    response["result"] = outcome.document;
+                    response["timing_ms"] = {
+                        {"image_load", outcome.timings.image_load_ms},
+                        {"pipeline_load", outcome.timings.pipeline_load_ms},
+                        {"infer", outcome.timings.infer_ms},
+                        {"total",
+                         outcome.timings.image_load_ms +
+                             outcome.timings.pipeline_load_ms +
+                             outcome.timings.infer_ms}
+                    };
+                    emit(response);
+                    continue;
                 }
 
                 if (op != "infer")

@@ -240,6 +240,7 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/models/sam3d-body-vith/weights
             ${CMAKE_CURRENT_SOURCE_DIR}/models/sam3d-body-vith/metadata/manifest.json
             ${CMAKE_CURRENT_SOURCE_DIR}/engine/tests/assets/portrait.jpg
+            ${CMAKE_CURRENT_SOURCE_DIR}/models/face-landmarker
     )
     set_tests_properties(worker_protocol PROPERTIES
         SKIP_RETURN_CODE 77

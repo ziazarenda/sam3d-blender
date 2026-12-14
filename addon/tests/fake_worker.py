@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Fake ``sam3d-cli --worker`` used by the extension logic tests.
 
-It speaks the same JSON-lines protocol (ready, ping, infer, shutdown) so
-the WorkerHandle can be tested without the model bundle.  Behaviour is
-selected with environment variables:
+It speaks the same JSON-lines protocol
+(ready, ping, preload, infer, face, shutdown) so the WorkerHandle can be
+tested without the model bundle.  Behaviour is selected with environment
+variables:
 
-    FAKE_WORKER_MODE    normal | die_once | hang_once | unsupported
+    FAKE_WORKER_MODE    normal | die_once | hang_once | no_preload | no_face
+                        | unsupported
     FAKE_WORKER_MARKER  marker file for the *_once modes (crash or hang
                         only on the first start, so the retry succeeds)
     FAKE_WORKER_LOG     append one "start" line per process launch
@@ -69,6 +71,28 @@ def main() -> int:
         elif op == "shutdown":
             _emit({"id": request_id, "ok": True, "op": "bye"})
             return 0
+        elif op == "preload":
+            if MODE == "no_preload":
+                _emit(
+                    {
+                        "id": request_id,
+                        "ok": False,
+                        "error": {
+                            "type": "RuntimeError",
+                            "message": "unknown op: preload",
+                        },
+                    }
+                )
+                continue
+            _emit(
+                {
+                    "id": request_id,
+                    "ok": True,
+                    "op": "preloaded",
+                    "provider": "CPU",
+                    "cold_load_ms": 42.0,
+                }
+            )
         elif op == "infer":
             if MODE == "die_once" and not _has_marker():
                 _touch_marker()
@@ -83,6 +107,48 @@ def main() -> int:
                     "result": {"batch_size": 1, "active_provider": "CPU"},
                     "pose": {"people": [{"root": []}]},
                     "timing_ms": {"total": 12.5, "backbone": 7.0, "mhr_fwd": 1.0},
+                }
+            )
+        elif op == "face":
+            if MODE == "no_face":
+                # What a binary built before the face op answers.
+                _emit(
+                    {
+                        "id": request_id,
+                        "ok": False,
+                        "error": {
+                            "type": "RuntimeError",
+                            "message": "unknown op: face",
+                        },
+                    }
+                )
+                continue
+            _emit(
+                {
+                    "id": request_id,
+                    "ok": True,
+                    "result": {
+                        "image": request.get("image_path", ""),
+                        "width": 2,
+                        "height": 2,
+                        "provider": "CPU",
+                        "fell_back_to_cpu": False,
+                        "faces": [
+                            {
+                                "score": 0.9,
+                                "presence": 0.8,
+                                "bbox": [0.0, 0.0, 2.0, 2.0],
+                                "landmarks": [[0.0, 0.0, 0.0]],
+                                "blendshapes": {"mouthSmileLeft": 0.5},
+                            }
+                        ],
+                    },
+                    "timing_ms": {
+                        "image_load": 1.0,
+                        "pipeline_load": 0.0,
+                        "infer": 2.0,
+                        "total": 3.0,
+                    },
                 }
             )
         else:

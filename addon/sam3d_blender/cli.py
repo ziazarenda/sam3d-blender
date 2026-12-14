@@ -337,7 +337,7 @@ class WorkerHandle:
 
     @property
     def cold_load_ms(self) -> float:
-        """How long the models took to load when the worker started."""
+        """How long the last cold model load (or worker startup) took."""
         with self._lock:
             return self._cold_load_ms
 
@@ -347,20 +347,43 @@ class WorkerHandle:
             return self._loading
 
     def status(self) -> str:
-        """``"Loaded"`` while the models are resident, ``"Loading..."`` or ``"Unloaded"`` otherwise."""
+        """``"Loaded"`` while the worker runs, ``"Loading..."`` or ``"Unloaded"``."""
         if self.loading:
             return "Loading..."
         return "Loaded" if self.running else "Unloaded"
 
     def load(self, settings: WorkerSettings) -> float:
-        """Start the worker and preload the models without running inference."""
+        """Start the worker and preload the models without running inference.
+
+        The worker starts with nothing loaded; the ``preload`` op loads the
+        body model (and the face sessions when the worker was configured for
+        them) and reports how long it took, which the Engine panel shows.
+        """
         with self._lock:
             if self._loading:
                 return self._cold_load_ms
             self._loading = True
         try:
             self._ensure_running(settings)
-            return self._cold_load_ms
+            try:
+                response = self._request({"op": "preload"}, settings.timeout)
+            except _WorkerFailure as exc:
+                self._kill()
+                raise Sam3dError("model preload failed: " + str(exc)) from exc
+
+            if response.get("ok") is not True:
+                message = self._error_text(response, "model preload failed")
+                # A binary from before the preload op loaded its models as
+                # part of ``--worker`` startup, so starting it was enough.
+                if "unknown op" in message:
+                    return self._cold_load_ms
+                raise Sam3dError(message)
+
+            cold_ms = float(response.get("cold_load_ms") or 0.0)
+            with self._lock:
+                self._cold_load_ms = cold_ms
+                self._last_activity = time.monotonic()
+            return cold_ms
         finally:
             with self._lock:
                 self._loading = False
@@ -384,8 +407,14 @@ class WorkerHandle:
             args.append("--no-verify")
         if settings.hands:
             args.append("--hands")
+        if settings.face_models:
+            # The worker can serve a face request lazily, so it needs the
+            # model directory even when the body workflow did not ask for
+            # face data at startup.  The add-on always wants the landmarks
+            # for the preview, exactly like the one-shot face command.
+            args += ["--face-models", settings.face_models, "--landmarks"]
         if settings.face:
-            args += ["--face", "--face-models", settings.face_models]
+            args.append("--face")
         if settings.detector_manifest:
             args += [
                 "--detect",
@@ -703,6 +732,63 @@ class WorkerHandle:
             with self._lock:
                 self._in_flight -= 1
 
+    def face(
+        self,
+        settings: WorkerSettings,
+        *,
+        image: str,
+        generation: int | None = None,
+    ) -> dict:
+        """Runs one face inference on the worker, restarting at most once.
+
+        The face pipeline is loaded by the worker on the first call and kept
+        resident afterwards.  A binary that predates the ``face`` op raises
+        :class:`WorkerUnsupported`, so the caller can fall back to the
+        one-shot ``--face`` command.
+        """
+        with self._lock:
+            if self._unsupported:
+                raise WorkerUnsupported("the sam3d-cli binary does not support --worker")
+            if generation is None:
+                generation = self._cancel_generation
+            self._in_flight += 1
+
+        try:
+            payload = {"op": "face", "image_path": image}
+
+            failure: _WorkerFailure | None = None
+            for _attempt in range(2):
+                if self.generation() != generation:
+                    raise WorkerCancelled("the request was cancelled")
+
+                try:
+                    self._ensure_running(settings)
+                    response = self._request(payload, settings.timeout)
+                except _WorkerFailure as exc:
+                    failure = exc
+                    self._kill()
+                    if self.generation() != generation:
+                        raise WorkerCancelled("the request was cancelled") from exc
+                    continue
+
+                if self.generation() != generation:
+                    raise WorkerCancelled("the request was cancelled")
+
+                if response.get("ok") is not True:
+                    message = self._error_text(response, "face inference failed")
+                    if "unknown op: face" in message:
+                        raise WorkerUnsupported(message)
+                    raise Sam3dError(message)
+
+                with self._lock:
+                    self._last_activity = time.monotonic()
+                return response
+
+            raise Sam3dError(f"face inference failed twice: {failure}")
+        finally:
+            with self._lock:
+                self._in_flight -= 1
+
 
 # The one worker per Blender session; stopped at exit so the model memory
 # is released when Blender closes.
@@ -781,6 +867,25 @@ def worker_infer(
         "pose": response.get("pose") or {},
         "timing": response.get("timing_ms") or {},
     }
+
+
+def worker_face(
+    prefs,
+    *,
+    scene_settings,
+    image: str,
+    handle: WorkerHandle | None = None,
+) -> dict:
+    """Face inference through the persistent worker.
+
+    Returns the same document as :meth:`Sam3dCli.face` (``image``, ``width``,
+    ``height``, ``provider``, ``fell_back_to_cpu`` and ``faces``).  Raises
+    :class:`WorkerUnsupported` when the binary predates the ``face`` op.
+    """
+    worker = WORKER if handle is None else handle
+    settings = worker_settings(prefs, scene_settings=scene_settings)
+    response = worker.face(settings, image=image)
+    return response.get("result") or {}
 
 
 def looks_like_repo(path: str) -> bool:

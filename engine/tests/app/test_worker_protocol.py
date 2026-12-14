@@ -3,15 +3,16 @@
 
 Drives the persistent worker over its stdin/stdout pipes:
 
-    ready -> ping -> infer -> malformed line -> failing infer
-          -> infer (base64 + pose) -> shutdown
+    ready -> ping -> preload -> infer -> face (cold + warm) -> malformed
+    line -> failing infer -> infer (base64 + pose) -> shutdown
 
 and asserts that every request is answered, that failures come back as
-error responses instead of killing the worker, and that the worker exits
+error responses instead of killing the worker, that a warm face request
+does not reload the landmarker sessions, and that the worker exits
 cleanly.  Exit code 77 skips the test when the model bundle is absent.
 
 Usage:
-    test_worker_protocol.py <sam3d-cli> <bundle> <manifest> <image>
+    test_worker_protocol.py <sam3d-cli> <bundle> <manifest> <image> [face_models]
 """
 
 from __future__ import annotations
@@ -63,17 +64,30 @@ class LineReader:
         return line
 
 
-def run_scenario(binary: str, bundle: str, manifest: str, image: str, log) -> None:
+def run_scenario(
+    binary: str,
+    bundle: str,
+    manifest: str,
+    image: str,
+    face_models: str,
+    log,
+) -> None:
     with open(image, "rb") as handle:
         image_bytes = handle.read()
 
+    command = [
+        binary,
+        "--worker",
+        "--model-dir", bundle,
+        "--manifest", manifest,
+    ]
+    if os.path.isdir(face_models):
+        # The face pipeline is loaded lazily by the first `face` request, so
+        # the worker must still be told where its models live.
+        command += ["--face-models", face_models, "--landmarks"]
+
     proc = subprocess.Popen(
-        [
-            binary,
-            "--worker",
-            "--model-dir", bundle,
-            "--manifest", manifest,
-        ],
+        command,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=log,
@@ -98,7 +112,8 @@ def run_scenario(binary: str, bundle: str, manifest: str, image: str, log) -> No
             raise TestFailure(f"non-JSON response for {what}: {line[:200]!r} ({exc})") from exc
 
     try:
-        # 1. The worker announces readiness once the models are loaded.
+        # 1. The worker announces readiness immediately; the models load on
+        #    the first request that needs them.
         ready = exchange(READY_TIMEOUT, "the ready line")
         if ready.get("ok") is not True or ready.get("op") != "ready":
             raise TestFailure(f"bad ready line: {ready}")
@@ -113,7 +128,17 @@ def run_scenario(binary: str, bundle: str, manifest: str, image: str, log) -> No
         if pong != {"id": 1, "ok": True, "op": "pong"}:
             raise TestFailure(f"bad pong: {pong}")
 
-        # 3. infer from an image path
+        # 3. preload: the Engine panel's Load button, on-demand body load
+        send({"id": 20, "op": "preload"})
+        preloaded = exchange(REQUEST_TIMEOUT, "the preload request")
+        if preloaded.get("ok") is not True or preloaded.get("op") != "preloaded":
+            raise TestFailure(f"preload failed: {preloaded}")
+        if preloaded.get("cold_load_ms", 0) <= 0:
+            raise TestFailure(f"preload did not report a load time: {preloaded}")
+        if not preloaded.get("provider"):
+            raise TestFailure(f"preload lacks a provider: {preloaded}")
+
+        # 4. infer from an image path
         send({"id": 2, "op": "infer", "image_path": image})
         first = exchange(REQUEST_TIMEOUT, "the first infer")
         if first.get("ok") is not True or first.get("id") != 2:
@@ -152,7 +177,31 @@ def run_scenario(binary: str, bundle: str, manifest: str, image: str, log) -> No
         if "backbone" not in timing or "total" not in timing:
             raise TestFailure(f"timing_ms lacks frame phases: {sorted(timing)}")
 
-        # 4. a malformed line must not kill the worker
+        # 5. face inference on the same resident worker, then a warm repeat
+        #    that must not reload the landmarker sessions.
+        if os.path.isdir(face_models):
+            send({"id": 3, "op": "face", "image_path": image})
+            face = exchange(REQUEST_TIMEOUT, "the first face request")
+            if face.get("ok") is not True or face.get("id") != 3:
+                raise TestFailure(f"face failed: {face}")
+            document = face.get("result") or {}
+            if document.get("image") != image:
+                raise TestFailure(f"face document has the wrong image: {document.get('image')}")
+            if "provider" not in document or not isinstance(document.get("faces"), list):
+                raise TestFailure(f"face document is missing its schema: {sorted(document)}")
+            if face.get("timing_ms", {}).get("total", 0) <= 0:
+                raise TestFailure("face response lacks timing_ms")
+
+            send({"id": 4, "op": "face", "image_path": image})
+            warm = exchange(REQUEST_TIMEOUT, "the warm face request")
+            if warm.get("ok") is not True or warm.get("id") != 4:
+                raise TestFailure(f"warm face failed: {warm}")
+            if (warm.get("result") or {}) != document:
+                raise TestFailure("the warm face document differs from the cold one")
+            if (warm.get("timing_ms") or {}).get("pipeline_load") != 0:
+                raise TestFailure("the warm face request reloaded the models")
+
+        # 6. a malformed line must not kill the worker
         send(b"this is not json")
         malformed = exchange(CONTROL_TIMEOUT, "the malformed-line error")
         if malformed.get("ok") is not False or malformed.get("id") is not None:
@@ -160,7 +209,7 @@ def run_scenario(binary: str, bundle: str, manifest: str, image: str, log) -> No
         if (malformed.get("error") or {}).get("type") != "ParseError":
             raise TestFailure(f"expected a ParseError: {malformed}")
 
-        # 5. a failing request must not kill the worker either
+        # 7. a failing request must not kill the worker either
         send({"id": 5, "op": "infer", "image_path": "/nonexistent/missing-image.png"})
         failed = exchange(REQUEST_TIMEOUT, "the failing infer")
         if failed.get("ok") is not False or failed.get("id") != 5:
@@ -168,7 +217,7 @@ def run_scenario(binary: str, bundle: str, manifest: str, image: str, log) -> No
         if not (failed.get("error") or {}).get("message"):
             raise TestFailure(f"failing infer lacks an error message: {failed}")
 
-        # 6. infer from a base64 payload, requesting the default-rig pose document
+        # 8. infer from a base64 payload, requesting the default-rig pose document
         send({
             "id": 6,
             "op": "infer",
@@ -182,7 +231,7 @@ def run_scenario(binary: str, bundle: str, manifest: str, image: str, log) -> No
         if not isinstance(pose, dict) or not pose.get("people"):
             raise TestFailure(f"pose document missing or empty: {type(pose).__name__}")
 
-        # 7. graceful shutdown
+        # 9. graceful shutdown
         send({"id": 7, "op": "shutdown"})
         bye = exchange(CONTROL_TIMEOUT, "the shutdown ack")
         if bye != {"id": 7, "ok": True, "op": "bye"}:
@@ -200,12 +249,21 @@ def run_scenario(binary: str, bundle: str, manifest: str, image: str, log) -> No
 def main(argv) -> int:
     if len(argv) < 5:
         print(
-            "usage: test_worker_protocol.py <sam3d-cli> <bundle> <manifest> <image>",
+            "usage: test_worker_protocol.py <sam3d-cli> <bundle> <manifest> <image> [face_models]",
             file=sys.stderr,
         )
         return 2
 
     binary, bundle, manifest, image = argv[1:5]
+    if len(argv) >= 6:
+        face_models = argv[5]
+    else:
+        # engine/tests/assets/portrait.jpg -> models/face-landmarker
+        repo_root = os.path.dirname(
+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(image))))
+        )
+        face_models = os.path.join(repo_root, "models", "face-landmarker")
+
     if not os.path.isfile(binary):
         print(f"sam3d-cli not found at {binary}; skipping", file=sys.stderr)
         return 77
@@ -215,7 +273,7 @@ def main(argv) -> int:
 
     with tempfile.TemporaryFile("w+t", encoding="utf-8", errors="replace") as log:
         try:
-            run_scenario(binary, bundle, manifest, image, log)
+            run_scenario(binary, bundle, manifest, image, face_models, log)
         except TestFailure as exc:
             print(f"worker protocol test failed: {exc}", file=sys.stderr)
             log.seek(0)

@@ -864,6 +864,7 @@ def test_worker_startup_args() -> None:
     check("--no-verify" in args, "verify_hashes=False must map to --no-verify")
     check("--hands" in args, "the hands flag must be forwarded")
     check("--face" in args and "/models/face" in args, "the face models must be forwarded")
+    check("--landmarks" in args, "the face landmarks must always be requested")
     check("--detect" in args and "/models/detectors.json" in args, "the detector must be forwarded")
     check("--det-score" in args and "--max-people" in args, "detector tuning must be forwarded")
 
@@ -871,6 +872,10 @@ def test_worker_startup_args() -> None:
     check("--no-verify" not in plain, "verify_hashes=True must not add --no-verify")
     check("--detect" not in plain, "no detector flag without a detector manifest")
     check("--hands" not in plain and "--face" not in plain, "no hands/face by default")
+    check(
+        "--face-models" in plain and "/models/face" in plain,
+        "the worker needs the face models to serve a face request lazily",
+    )
 
 
 def test_pose_worker_never_requests_face() -> None:
@@ -901,6 +906,37 @@ def test_pose_worker_never_requests_face() -> None:
     settings = cli.worker_settings(prefs, scene_settings=scene)
     check(settings.hands, "the hands flag must still come from the pose options")
     check(not settings.face, "the pose worker must never request face data")
+
+
+def test_worker_preload() -> None:
+    """The Engine panel's Load button must actually load the body model."""
+    with tempfile.TemporaryDirectory() as work:
+        log_path = os.path.join(work, "starts.log")
+        handle = cli.WorkerHandle(command_builder=_fake_command)
+        with _fake_worker_env("normal", log=log_path):
+            try:
+                cold_ms = handle.load(_worker_settings(timeout=10))
+                check(cold_ms > 0, "load() must report the model load time")
+                check(handle.cold_load_ms == cold_ms, "cold_load_ms must be updated")
+                check(handle.status() == "Loaded", "the worker must be loaded")
+                check(_starts(log_path) == 1, "load() must start exactly one worker")
+            finally:
+                handle.stop()
+
+
+def test_worker_preload_fallbacks_for_old_binaries() -> None:
+    """A worker without the preload op already loaded its models at startup."""
+    with tempfile.TemporaryDirectory() as work:
+        log_path = os.path.join(work, "starts.log")
+        handle = cli.WorkerHandle(command_builder=_fake_command)
+        with _fake_worker_env("no_preload", log=log_path):
+            try:
+                cold_ms = handle.load(_worker_settings(timeout=10))
+                check(cold_ms > 0, "an old binary must still report a load time")
+                check(handle.status() == "Loaded", "the worker must stay loaded")
+                check(_starts(log_path) == 1, "the fallback must not restart the worker")
+            finally:
+                handle.stop()
 
 
 def test_worker_infer_roundtrip() -> None:
@@ -1087,6 +1123,90 @@ def test_worker_infer_normalizes_the_response() -> None:
             check("output" in result, "worker_infer must expose the output document")
             check(bool(result.get("pose")), "worker_infer must expose the pose document")
             check(result.get("timing", {}).get("total", 0) > 0, "worker_infer must expose timings")
+        finally:
+            handle.stop()
+
+
+def test_worker_face_roundtrip() -> None:
+    """Face inference must run on the resident worker, warm on the second call."""
+    with tempfile.TemporaryDirectory() as work:
+        log_path = os.path.join(work, "starts.log")
+        handle = cli.WorkerHandle(command_builder=_fake_command)
+        with _fake_worker_env("normal", log=log_path):
+            try:
+                first = handle.face(_worker_settings(timeout=10), image="portrait.jpg")
+                second = handle.face(_worker_settings(timeout=10), image="portrait.jpg")
+
+                faces = first.get("result", {}).get("faces") or []
+                check(len(faces) == 1, "the face document must carry the detected face")
+                check(faces[0].get("bbox") == [0.0, 0.0, 2.0, 2.0], "bad face bbox")
+                check(
+                    first.get("result", {}).get("image") == "portrait.jpg",
+                    "the worker must report the image it read",
+                )
+                check(
+                    second.get("result") == first.get("result"),
+                    "a warm face call must return the same document",
+                )
+                check(
+                    first.get("timing_ms", {}).get("total", 0) > 0,
+                    "timing_ms is missing from the face response",
+                )
+                check(
+                    _starts(log_path) == 1,
+                    "the second face call must reuse the running worker",
+                )
+            finally:
+                handle.stop()
+
+
+def test_worker_face_reports_unsupported_op() -> None:
+    """A binary that predates the face op must raise WorkerUnsupported."""
+    handle = cli.WorkerHandle(command_builder=_fake_command)
+    with _fake_worker_env("no_face"):
+        try:
+            raised = None
+            try:
+                handle.face(_worker_settings(timeout=5), image="a.png")
+            except cli.WorkerUnsupported as exc:
+                raised = exc
+            check(raised is not None, "an unknown face op must raise WorkerUnsupported")
+        finally:
+            handle.stop()
+
+
+def test_worker_face_normalizes_the_response() -> None:
+    """worker_face() must return the one-shot face document itself."""
+    from types import SimpleNamespace
+
+    prefs = SimpleNamespace(
+        repo_root=str(REPO),
+        executable="cpu",
+        timeout=10,
+        extra_args="",
+        provider="cpu",
+        verify_hashes=False,
+    )
+    scene = SimpleNamespace(
+        hands=False,
+        face=False,
+        mask_offscreen=False,
+        det_score=0.35,
+        det_nms=0.45,
+        max_people=16,
+    )
+    handle = cli.WorkerHandle(command_builder=_fake_command)
+    with _fake_worker_env("normal"):
+        try:
+            document = cli.worker_face(
+                prefs,
+                scene_settings=scene,
+                image="a.png",
+                handle=handle,
+            )
+            check("faces" in document, "worker_face must expose the face list")
+            check(document.get("provider") == "CPU", "worker_face must expose the provider")
+            check(document.get("image") == "a.png", "worker_face must expose the image path")
         finally:
             handle.stop()
 
