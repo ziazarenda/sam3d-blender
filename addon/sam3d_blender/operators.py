@@ -35,6 +35,20 @@ def _active_job(kind: str) -> dict | None:
         return None
     return job
 
+def _any_active_job() -> bool:
+    """True while a pose or face estimate is running in this session.
+
+    Pose and face share the single persistent worker, so a running estimate
+    of either kind must block starting the other.
+    """
+    return any(_active_job(kind) is not None for kind in ("pose", "face"))
+
+# The last ARKit -> shape key lookup, keyed by the mesh and the map identity.
+# The face panel asks for it on every redraw, so it is built once per
+# (mesh, map) instead of rebuilding the alias table and scanning the blocks
+# each frame.
+_SHAPE_KEY_LOOKUP_CACHE: dict = {}
+
 def _cancel_job(kind: str) -> None:
     job = _active_job(kind)
     if job is not None:
@@ -398,7 +412,7 @@ class SAM3D_OT_worker_start(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return not cli.WORKER.running and not cli.WORKER.loading
+        return not cli.WORKER.running and not cli.WORKER.busy
 
     def execute(self, context):
         prefs = _preferences(context)
@@ -867,14 +881,40 @@ def _target_mesh(context):
 
 
 def _shape_key_lookup(settings, mesh) -> dict:
-    """The ARKit -> shape key lookup of `mesh`, including a custom map."""
+    """The ARKit -> shape key lookup of `mesh`, including a custom map.
+
+    The lookup is cached against the mesh name and the map's path, mtime and
+    text so that the face panel, which calls this on every redraw, does not
+    rebuild the alias table and rescan the shape key blocks each frame.
+    """
     if mesh is None or getattr(mesh, "type", "") != "MESH":
         return {}
+
+    map_path = getattr(settings, "custom_face_map_path", "")
     face_map_text = _resolve_map_text(
-        getattr(settings, "custom_face_map_path", ""),
+        map_path,
         getattr(settings, "custom_face_map", ""),
     )
-    return face_applier.build_key_lookup(mesh, face_map_text)
+
+    resolved = bpy.path.abspath(map_path or "") if map_path else ""
+    try:
+        mtime = (
+            os.path.getmtime(resolved)
+            if resolved and os.path.isfile(resolved)
+            else None
+        )
+    except OSError:
+        mtime = None
+
+    key = (mesh.name, map_path, mtime, face_map_text)
+    cached = _SHAPE_KEY_LOOKUP_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    lookup = face_applier.build_key_lookup(mesh, face_map_text)
+    _SHAPE_KEY_LOOKUP_CACHE.clear()
+    _SHAPE_KEY_LOOKUP_CACHE[key] = lookup
+    return lookup
 
 
 def face_mode_warning(context, settings) -> str:
@@ -960,9 +1000,13 @@ def _apply_map_template(
     label: str,
 ) -> None:
     content = json.dumps(template, indent=2, sort_keys=False) + chr(10)
-    filepath = os.path.join(_maps_dir(create=True), filename)
-    with open(filepath, "w", encoding="utf-8") as handle:
-        handle.write(content)
+    try:
+        filepath = os.path.join(_maps_dir(create=True), filename)
+        with open(filepath, "w", encoding="utf-8") as handle:
+            handle.write(content)
+    except OSError as exc:
+        operator.report({"ERROR"}, f"Cannot write the {label.lower()} file: {exc}")
+        return
 
     settings = context.scene.sam3d_pose
     setattr(settings, path_prop_name, filepath)
@@ -1219,7 +1263,7 @@ class SAM3D_OT_estimate_pose(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        if _active_job("pose") is not None:
+        if _any_active_job() or cli.WORKER.busy:
             return False
         settings = getattr(context.scene, "sam3d_pose", None)
         if settings is None:
@@ -1621,10 +1665,11 @@ def _face_job(
                     image=image,
                     generation=generation,
                 )
-            except cli.Sam3dError:
-                # A worker that predates the face op, or one that cannot
-                # start in this environment, must not break Estimate Face:
-                # the one-shot command is the reference implementation.
+            except cli.WorkerUnsupported:
+                # Only a binary that predates the ``face`` worker op falls
+                # back to the one-shot command, which is the reference
+                # implementation.  A genuine worker failure is reported
+                # instead of being masked by a second, equally failing run.
                 pass
             else:
                 data = response.get("result") or {}
@@ -1667,7 +1712,7 @@ class SAM3D_OT_estimate_face(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        if _active_job("face") is not None:
+        if _any_active_job() or cli.WORKER.busy:
             return False
         settings = getattr(context.scene, "sam3d_pose", None)
         if settings is None:

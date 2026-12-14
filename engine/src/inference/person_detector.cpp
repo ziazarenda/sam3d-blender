@@ -14,6 +14,25 @@ namespace inference
 {
     namespace
     {
+        // The detector manifest names its model with a relative path; the
+        // path must not escape the manifest folder through an absolute path
+        // or a `..` component.
+        std::filesystem::path checked_relative_path(const std::string& value)
+        {
+            const std::filesystem::path path(value);
+
+            if (path.empty() || path.is_absolute())
+                throw std::runtime_error("Detector manifest path must be relative");
+
+            for (const auto& part : path)
+            {
+                if (part == "..")
+                    throw std::runtime_error("Detector manifest path cannot contain ..");
+            }
+
+            return path;
+        }
+
         float compute_iou(const PersonDetection& a, const PersonDetection& b) noexcept
         {
             const float xx1 = std::max(a.x1, b.x1);
@@ -269,7 +288,9 @@ namespace inference
         nlohmann::json root;
         f >> root;
 
-        const std::filesystem::path rel = root.at("path").get<std::string>();
+        const std::filesystem::path rel = checked_relative_path(
+            root.at("path").get<std::string>()
+        );
         config.expected_bytes = root.at("bytes").get<std::uint64_t>();
         config.expected_sha256 = root.at("sha256").get<std::string>();
         if (root.contains("person_class_id"))

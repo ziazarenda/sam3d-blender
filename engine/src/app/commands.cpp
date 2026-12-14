@@ -45,6 +45,12 @@ namespace app
             return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         }
 
+        // Hard caps for the worker protocol.  A request line and the image it
+        // carries may not exceed these, so a malformed or hostile client
+        // cannot make the worker buffer or allocate without bound.
+        constexpr std::size_t kMaxRequestLineBytes = 16u * 1024u * 1024u;  // 16 MiB
+        constexpr std::size_t kMaxImageB64Chars = 12u * 1024u * 1024u;     // 12 MiB of base64
+
         void write_text_file(const std::filesystem::path& path, const std::string& text)
         {
             if (path == "-")
@@ -179,6 +185,68 @@ namespace app
         // request path afterwards.
         // -----------------------------------------------------------------
 
+        // Rejects embedded NUL bytes (which would truncate the path a native
+        // open() sees) and canonicalizes the path so that `.` / `..` and
+        // symlink components cannot smuggle a different file past validation.
+        std::filesystem::path validated_image_path(const std::string& raw)
+        {
+            if (raw.find('\0') != std::string::npos)
+                throw std::runtime_error("image_path contains an embedded NUL byte");
+            if (raw.empty())
+                return {};
+
+            const std::filesystem::path path(raw);
+            std::error_code error;
+            const std::filesystem::path canonical =
+                std::filesystem::weakly_canonical(path, error);
+            return error ? path : canonical;
+        }
+
+        // Copies the pinned byte sizes and SHA-256 digests of the face bundle
+        // from ``<model_dir>/manifest.json`` into the pipeline config, so the
+        // landmarker sessions are integrity checked like the body models.
+        void apply_face_manifest_expectations(
+            face::FacePipelineConfig& config,
+            const std::filesystem::path& model_dir
+        )
+        {
+            const std::filesystem::path manifest_path = model_dir / "manifest.json";
+            std::ifstream file(manifest_path);
+            if (!file)
+                throw std::runtime_error(
+                    "Cannot open face manifest: " + manifest_path.string()
+                );
+
+            nlohmann::json root;
+            file >> root;
+
+            if (!root.contains("files") || !root["files"].is_array())
+                throw std::runtime_error("Face manifest has no files array");
+
+            for (const auto& item : root["files"])
+            {
+                const std::string role = item.at("role").get<std::string>();
+                const std::uint64_t bytes = item.at("bytes").get<std::uint64_t>();
+                const std::string sha256 = item.at("sha256").get<std::string>();
+
+                if (role == "face_detector")
+                {
+                    config.expected_detector_bytes = bytes;
+                    config.expected_detector_sha256 = sha256;
+                }
+                else if (role == "face_landmarks")
+                {
+                    config.expected_landmark_bytes = bytes;
+                    config.expected_landmark_sha256 = sha256;
+                }
+                else if (role == "face_blendshapes")
+                {
+                    config.expected_blendshape_bytes = bytes;
+                    config.expected_blendshape_sha256 = sha256;
+                }
+            }
+        }
+
         std::vector<std::uint8_t> decode_base64(const std::string& text)
         {
             static const char* kAlphabet =
@@ -188,6 +256,12 @@ namespace app
             table.fill(-1);
             for (int i = 0; i < 64; ++i)
                 table[static_cast<unsigned char>(kAlphabet[i])] = i;
+
+            if (text.size() > kMaxImageB64Chars)
+                throw std::runtime_error(
+                    "image_b64 exceeds the " + std::to_string(kMaxImageB64Chars) +
+                    " byte limit"
+                );
 
             std::vector<std::uint8_t> out;
             out.reserve(text.size() / 4 * 3 + 3);
@@ -287,6 +361,8 @@ namespace app
                 face_config.preferred_provider = options_.provider;
                 face_config.allow_cpu_fallback = !options_.strict_provider;
                 face_config.min_detection_confidence = options_.face_min_confidence;
+                if (options_.verify_integrity)
+                    apply_face_manifest_expectations(face_config, options_.face_models);
                 face_pipeline_.emplace(
                     face::FacePipeline::load(options_.face_models, face_config)
                 );
@@ -691,6 +767,41 @@ namespace app
             return stream;
 #endif
         }
+
+        enum class LineStatus
+        {
+            Ok,
+            TooLong,
+            Eof
+        };
+
+        // Reads one newline-terminated line, never buffering more than
+        // kMaxRequestLineBytes.  An oversized line is drained and reported as
+        // TooLong instead of being read into memory.
+        LineStatus read_request_line(std::istream& input, std::string& line)
+        {
+            line.clear();
+
+            int ch = input.get();
+            if (ch == std::char_traits<char>::eof())
+                return LineStatus::Eof;
+
+            while (ch != std::char_traits<char>::eof() && ch != '\n')
+            {
+                if (line.size() >= kMaxRequestLineBytes)
+                {
+                    while ((ch = input.get()) != std::char_traits<char>::eof() && ch != '\n')
+                    {
+                    }
+                    return LineStatus::TooLong;
+                }
+
+                line.push_back(static_cast<char>(ch));
+                ch = input.get();
+            }
+
+            return LineStatus::Ok;
+        }
     }
 
     int run_providers()
@@ -715,14 +826,20 @@ namespace app
 
     int run_face(const Options& options)
     {
+        const std::filesystem::path image_path = validated_image_path(
+            options.image_path.string()
+        );
+
         const auto t0 = Clock::now();
-        const inference::RgbImage image = inference::load_image(options.image_path);
+        const inference::RgbImage image = inference::load_image(image_path);
         const double image_load_ms = elapsed_ms(t0);
 
         face::FacePipelineConfig config;
         config.preferred_provider = options.provider;
         config.allow_cpu_fallback = !options.strict_provider;
         config.min_detection_confidence = options.face_min_confidence;
+        if (options.verify_integrity)
+            apply_face_manifest_expectations(config, options.face_models);
 
         const auto t1 = Clock::now();
         const face::FacePipeline pipeline = face::FacePipeline::load(options.face_models, config);
@@ -733,7 +850,7 @@ namespace app
         const double infer_ms = elapsed_ms(t2);
 
         nlohmann::json payload;
-        payload["image"] = options.image_path.string();
+        payload["image"] = image_path.string();
         payload["width"] = image.width;
         payload["height"] = image.height;
         payload["provider"] = inference::provider_name(pipeline.active_provider());
@@ -768,7 +885,7 @@ namespace app
         }
 
         InferRequest request;
-        request.image_path = options.image_path;
+        request.image_path = validated_image_path(options.image_path.string());
         request.bboxes = options.bboxes;
         request.face = options.run_face;
         request.mask_offscreen = options.mask_offscreen;
@@ -857,8 +974,22 @@ namespace app
         emit(ready);
 
         std::string line;
-        while (std::getline(std::cin, line))
+        for (;;)
         {
+            const LineStatus line_status = read_request_line(std::cin, line);
+            if (line_status == LineStatus::Eof)
+                break;
+            if (line_status == LineStatus::TooLong)
+            {
+                emit(error_response(
+                    nullptr,
+                    "RequestTooLarge",
+                    "request line exceeds the " +
+                        std::to_string(kMaxRequestLineBytes) + " byte limit"
+                ));
+                continue;
+            }
+
             if (line.find_first_not_of(" \t\r") == std::string::npos)
                 continue;
 
@@ -920,7 +1051,7 @@ namespace app
                     }
 
                     const FaceOutcome outcome = engine.face(
-                        request["image_path"].get<std::string>()
+                        validated_image_path(request["image_path"].get<std::string>())
                     );
 
                     nlohmann::json response;
@@ -949,7 +1080,8 @@ namespace app
 
                 InferRequest infer_request;
                 if (request.contains("image_path") && request["image_path"].is_string())
-                    infer_request.image_path = request["image_path"].get<std::string>();
+                    infer_request.image_path =
+                        validated_image_path(request["image_path"].get<std::string>());
 
                 if (infer_request.image_path.empty() &&
                     request.contains("image_b64") && request["image_b64"].is_string())

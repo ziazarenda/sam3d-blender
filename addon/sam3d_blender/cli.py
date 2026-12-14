@@ -315,6 +315,10 @@ class WorkerHandle:
     def __init__(self, command_builder=None):
         self._command_builder = command_builder
         self._lock = threading.RLock()
+        # Serializes the write/read of one request.  It is separate from
+        # ``_lock`` so that cancel()/kill() can still take ``_lock`` (and the
+        # process) while a request thread is blocked waiting for a response.
+        self._io_lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
         self._settings: WorkerSettings | None = None
         self._lines: queue.Queue | None = None
@@ -345,6 +349,17 @@ class WorkerHandle:
     def loading(self) -> bool:
         with self._lock:
             return self._loading
+
+    @property
+    def busy(self) -> bool:
+        """True while a load or a request runs on the worker.
+
+        The operator polls read it so that a pose estimate, a face estimate
+        and the Engine panel's Load button can never drive the single worker
+        at the same time.
+        """
+        with self._lock:
+            return self._loading or self._in_flight > 0
 
     def status(self) -> str:
         """``"Loaded"`` while the worker runs, ``"Loading..."`` or ``"Unloaded"``."""
@@ -534,18 +549,27 @@ class WorkerHandle:
         if proc is None:
             return
         if proc.poll() is None:
-            try:
-                proc.stdin.write(json.dumps({"op": "shutdown"}) + "\n")
-                proc.stdin.flush()
-                proc.wait(timeout=5)
-            except (OSError, ValueError, subprocess.TimeoutExpired):
-                pass
+            # Only write the shutdown op when no request is in flight, so the
+            # two writers cannot interleave on the pipe.  A request that is
+            # already running is killed below instead.
+            if self._io_lock.acquire(timeout=0.5):
+                try:
+                    proc.stdin.write(json.dumps({"op": "shutdown"}) + "\n")
+                    proc.stdin.flush()
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    self._io_lock.release()
+                try:
+                    proc.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
         if proc.poll() is None:
             try:
                 proc.kill()
-                proc.wait(timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
+            except OSError:
                 pass
+            self._reap(proc)
         with self._lock:
             if self._proc is proc:
                 self._forget_locked()
@@ -560,6 +584,25 @@ class WorkerHandle:
         with self._lock:
             return self._cancel_generation
 
+    @staticmethod
+    def _reap(proc) -> None:
+        """Reaps a freshly killed process without blocking the caller.
+
+        ``proc.wait()`` after ``proc.kill()`` normally returns at once, but a
+        child stuck in an uninterruptible state can hold it for seconds.  The
+        wait runs on a daemon thread so the Blender main thread never stalls.
+        """
+        if proc is None:
+            return
+        try:
+            proc.wait(timeout=0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        except (OSError, ValueError):
+            return
+        threading.Thread(target=proc.wait, daemon=True).start()
+
     def _kill(self) -> None:
         with self._lock:
             proc = self._proc
@@ -569,10 +612,7 @@ class WorkerHandle:
                     proc.kill()
                 except OSError:
                     pass
-            try:
-                proc.wait(timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+                self._reap(proc)
         with self._lock:
             if self._proc is proc:
                 self._forget_locked()
@@ -646,32 +686,37 @@ class WorkerHandle:
         return fallback
 
     def _request(self, payload: dict, timeout: int) -> dict:
-        with self._lock:
-            proc = self._proc
-            lines = self._lines
-            if proc is None or lines is None:
-                raise _WorkerFailure("the worker is not running")
+        # The id assignment, the stdin write and the matching read must be
+        # atomic: two threads that interleaved them would consume each
+        # other's responses.  ``_io_lock`` is held across the blocking read,
+        # so cancel()/kill() (which only need ``_lock``) stay responsive.
+        with self._io_lock:
+            with self._lock:
+                proc = self._proc
+                lines = self._lines
+                if proc is None or lines is None:
+                    raise _WorkerFailure("the worker is not running")
 
-            self._next_id += 1
-            request_id = self._next_id
+                self._next_id += 1
+                request_id = self._next_id
             payload = dict(payload, id=request_id)
 
-        try:
-            proc.stdin.write(json.dumps(payload) + "\n")
-            proc.stdin.flush()
-        except (OSError, ValueError) as exc:
-            raise _WorkerFailure(f"cannot write to the worker: {exc}") from exc
+            try:
+                proc.stdin.write(json.dumps(payload) + "\n")
+                proc.stdin.flush()
+            except (OSError, ValueError) as exc:
+                raise _WorkerFailure(f"cannot write to the worker: {exc}") from exc
 
-        line = self._next_line(lines, float(timeout), "a response")
-        if line is None:
-            raise _WorkerFailure("the worker closed its output")
+            line = self._next_line(lines, float(timeout), "a response")
+            if line is None:
+                raise _WorkerFailure("the worker closed its output")
 
-        response = self._parse(line, "a response")
-        if response.get("id") != request_id:
-            raise _WorkerFailure(
-                f"response id mismatch: {response.get('id')!r} != {request_id}"
-            )
-        return response
+            response = self._parse(line, "a response")
+            if response.get("id") != request_id:
+                raise _WorkerFailure(
+                    f"response id mismatch: {response.get('id')!r} != {request_id}"
+                )
+            return response
 
     def infer(
         self,

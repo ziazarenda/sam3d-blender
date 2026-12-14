@@ -205,6 +205,17 @@ if(BUILD_TESTING)
             --out ${CMAKE_CURRENT_BINARY_DIR}/cli_face_output.json
     )
 
+    # The face manifest hashes must be enforced by the one-shot command: a
+    # tampered digest is rejected, while --no-verify loads the same files.
+    add_test(
+        NAME face_integrity
+        COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/engine/tests/app/test_face_integrity.py
+            $<TARGET_FILE:sam3d-cli>
+            ${CMAKE_CURRENT_SOURCE_DIR}/models/face-landmarker
+            ${CMAKE_CURRENT_SOURCE_DIR}/engine/tests/assets/portrait.jpg
+    )
+    set_tests_properties(face_integrity PROPERTIES SKIP_RETURN_CODE 77)
+
     # The SAM 3D Body bundle is a large optional download; the CLI reports
     # "missing bundle" with exit code 77 so that ctest can skip the test.
     add_test(

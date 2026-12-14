@@ -963,6 +963,60 @@ def test_worker_infer_roundtrip() -> None:
         check(handle.idle_seconds() is None, "a stopped worker has no idle time")
 
 
+def test_worker_serializes_concurrent_requests() -> None:
+    """Two threads on one worker must not swap each other's responses.
+
+    The ``pipeline`` fake answers the first request last, so a client that
+    let two requests be in flight at once would read the answers out of
+    order and either match the wrong id or restart the worker.
+    """
+    with tempfile.TemporaryDirectory() as work:
+        log_path = os.path.join(work, "starts.log")
+        handle = cli.WorkerHandle(command_builder=_fake_command)
+        results: dict = {}
+        errors: list = []
+        with _fake_worker_env("pipeline", log=log_path):
+            try:
+                def request(label):
+                    try:
+                        results[label] = handle.infer(
+                            _worker_settings(timeout=10), image="a.png"
+                        )
+                    except Exception as exc:  # noqa: BLE001 - reported below
+                        errors.append((label, str(exc)))
+
+                first = threading.Thread(target=request, args=("first",))
+                first.start()
+                # Let the first request reach the worker before the second
+                # one starts, so the two really do overlap.
+                deadline = time.monotonic() + 10.0
+                while _starts(log_path) == 0 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                time.sleep(0.2)
+
+                second = threading.Thread(target=request, args=("second",))
+                second.start()
+                first.join(timeout=15)
+                second.join(timeout=15)
+            finally:
+                handle.stop()
+
+        check(not errors, f"a concurrent request failed: {errors}")
+        check(not first.is_alive() and not second.is_alive(), "a request thread hung")
+        check(
+            (results.get("first") or {}).get("result", {}).get("batch_size") == 1,
+            f"the first response was swapped: {results.get('first')}",
+        )
+        check(
+            (results.get("second") or {}).get("result", {}).get("batch_size") == 2,
+            f"the second response was swapped: {results.get('second')}",
+        )
+        check(
+            _starts(log_path) == 1,
+            "concurrent requests must reuse one worker, not restart it",
+        )
+
+
 def test_worker_restarts_when_settings_change() -> None:
     """Changing a startup setting must restart the worker with it."""
     with tempfile.TemporaryDirectory() as work:

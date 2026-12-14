@@ -4,7 +4,8 @@
 Drives the persistent worker over its stdin/stdout pipes:
 
     ready -> ping -> preload -> infer -> face (cold + warm) -> malformed
-    line -> failing infer -> infer (base64 + pose) -> shutdown
+    line -> failing infer -> infer (base64 + pose) -> oversized line ->
+    ping -> shutdown
 
 and asserts that every request is answered, that failures come back as
 error responses instead of killing the worker, that a warm face request
@@ -97,7 +98,13 @@ def run_scenario(
 
     def send(payload) -> None:
         data = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
-        proc.stdin.write(data + b"\n")
+        data += b"\n"
+        view = memoryview(data)
+        while view:
+            written = proc.stdin.write(view)
+            if written is None:  # pragma: no cover - non-blocking pipe
+                break
+            view = view[written:]
         proc.stdin.flush()
 
     def exchange(timeout: float, what: str) -> dict:
@@ -230,6 +237,20 @@ def run_scenario(
         pose = second.get("pose")
         if not isinstance(pose, dict) or not pose.get("people"):
             raise TestFailure(f"pose document missing or empty: {type(pose).__name__}")
+
+        # 8b. an oversized request line is rejected without killing the worker
+        send(b"x" * (16 * 1024 * 1024 + 1))
+        too_large = exchange(CONTROL_TIMEOUT, "the oversized-line error")
+        if too_large.get("ok") is not False or too_large.get("id") is not None:
+            raise TestFailure(f"bad oversized-line response: {too_large}")
+        if (too_large.get("error") or {}).get("type") != "RequestTooLarge":
+            raise TestFailure(f"expected a RequestTooLarge error: {too_large}")
+
+        # 8c. the worker survived the oversized line and still answers
+        send({"id": 60, "op": "ping"})
+        pong2 = exchange(CONTROL_TIMEOUT, "the post-oversize ping")
+        if pong2 != {"id": 60, "ok": True, "op": "pong"}:
+            raise TestFailure(f"the worker died after an oversized line: {pong2}")
 
         # 9. graceful shutdown
         send({"id": 7, "op": "shutdown"})

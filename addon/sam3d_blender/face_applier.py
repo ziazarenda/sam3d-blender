@@ -86,17 +86,27 @@ def normalize(name: str) -> str:
     return _NON_ALNUM.sub("", name.strip().lower())
 
 
+_ALIAS_TABLE: dict | None = None
+
+
 def _alias_table() -> dict:
-    """Maps the normalized ARKit name onto the normalized target names."""
-    table: dict[str, set] = {}
-    for name in BLENDSHAPE_NAMES:
-        key = normalize(name)
-        candidates = table.setdefault(key, set())
-        candidates.add(key)
-        for alias in _ALIASES.get(name, ()):  # pragma: no branch
-            candidates.add(normalize(alias))
-            candidates.update(_side_variants(normalize(alias)))
-    return table
+    """Maps the normalized ARKit name onto the normalized target names.
+
+    The table is derived from the static constants above, so it is built
+    once and reused; the face panel asks for it on every redraw.
+    """
+    global _ALIAS_TABLE
+    if _ALIAS_TABLE is None:
+        table: dict[str, set] = {}
+        for name in BLENDSHAPE_NAMES:
+            key = normalize(name)
+            candidates = table.setdefault(key, set())
+            candidates.add(key)
+            for alias in _ALIASES.get(name, ()):  # pragma: no branch
+                candidates.add(normalize(alias))
+                candidates.update(_side_variants(normalize(alias)))
+        _ALIAS_TABLE = table
+    return _ALIAS_TABLE
 
 
 def _side_variants(name: str) -> set:

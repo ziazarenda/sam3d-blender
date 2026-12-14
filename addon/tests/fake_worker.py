@@ -7,10 +7,14 @@ tested without the model bundle.  Behaviour is selected with environment
 variables:
 
     FAKE_WORKER_MODE    normal | die_once | hang_once | no_preload | no_face
-                        | unsupported
+                        | unsupported | pipeline
     FAKE_WORKER_MARKER  marker file for the *_once modes (crash or hang
                         only on the first start, so the retry succeeds)
     FAKE_WORKER_LOG     append one "start" line per process launch
+
+The ``pipeline`` mode answers every request from its own thread and makes the
+first request wait before it answers, so a client that allowed two requests
+in flight at once would read the responses out of order.
 """
 
 from __future__ import annotations
@@ -18,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import time
 
 MODE = os.environ.get("FAKE_WORKER_MODE", "normal")
@@ -45,6 +50,56 @@ def _emit(payload: dict) -> None:
     print(json.dumps(payload), flush=True)
 
 
+def _run_pipelined() -> int:
+    """Reads requests without blocking on their answers.
+
+    Every request is answered from its own thread and the first request
+    sleeps before it answers, so two requests that overlapped would come back
+    in the wrong order.
+    """
+    counter = {"value": 0}
+    lock = threading.Lock()
+    workers: list = []
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            request = json.loads(line)
+        except ValueError:
+            continue
+
+        request_id = request.get("id")
+        if request.get("op") == "shutdown":
+            _emit({"id": request_id, "ok": True, "op": "bye"})
+            break
+
+        with lock:
+            counter["value"] += 1
+            index = counter["value"]
+
+        def respond(req=request, idx=index):
+            time.sleep(0.8 if idx == 1 else 0.0)
+            _emit(
+                {
+                    "id": req.get("id"),
+                    "ok": True,
+                    "result": {"batch_size": idx, "active_provider": "CPU"},
+                    "pose": {"people": []},
+                    "timing_ms": {"total": 1.0},
+                }
+            )
+
+        worker = threading.Thread(target=respond)
+        worker.start()
+        workers.append(worker)
+
+    for worker in workers:
+        worker.join()
+    return 0
+
+
 def main() -> int:
     if MODE == "unsupported":
         # What a binary built before --worker prints for `--worker`.
@@ -53,6 +108,9 @@ def main() -> int:
 
     _log_start()
     _emit({"ok": True, "op": "ready", "provider": "CPU", "cold_load_ms": 1.0})
+
+    if MODE == "pipeline":
+        return _run_pipelined()
 
     for line in sys.stdin:
         line = line.strip()
