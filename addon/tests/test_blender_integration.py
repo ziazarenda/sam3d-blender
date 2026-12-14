@@ -6,6 +6,13 @@ applies the pose with the extension's pose applier and checks the resulting
 world rotations against the ones the retargeter produced.  It also applies the
 52 ARKit blendshapes to a mesh with shape keys.
 
+The last section is an exhaustive A/B regression matrix: it loads the add-on
+modules as they were before the pose refactor (``aec128c~1``) straight out of
+git and drives every option combination on both a MakeHuman/MPFB-style rig and
+a Rigify-style rig, comparing every pose matrix, rotation, location, mesh
+minimum and keyframe - and every face shape key, f-curve and panel warning.
+It is the guard that the batched-evaluation optimisation stays transparent.
+
 Run with:
     blender --background --factory-startup \
         --python addon/tests/test_blender_integration.py -- pose.json face.json
@@ -3935,6 +3942,616 @@ def test_detect_repo_operator() -> None:
     prefs.repo_root = before
 
 
+# ---------------------------------------------------------------------------
+# Pre-refactor A/B regression matrix
+#
+# ``aec128c`` ("eliminate per-bone depsgraph updates in apply_pose") rewrote the
+# way the pose applier batches its evaluations.  This suite loads the modules
+# exactly as they were one commit earlier, straight out of git, and drives
+# every option combination on both a MakeHuman/MPFB-style full rig (connected
+# bones, roll, metacarpals + three-joint finger chains) and a Rigify-style rig.
+# Every pose matrix, rotation, location, mesh minimum and keyframe of the two
+# versions has to agree, and the face applier is audited the same way.  It is
+# the guard that the optimisation is transparent.
+# ---------------------------------------------------------------------------
+
+OLD_COMMIT = "aec128c~1"
+# The applier math is float32 in Blender, so the two operation orders agree
+# only to float32 precision.  These tolerances are the user's thresholds
+# (1e-5 m, ~0.001 deg) - the measured worst case is far below them.
+_AB_POS_TOL = 1.0e-5       # metres
+_AB_ROT_TOL = 1.0e-5       # quaternion component (~0.001 deg)
+_AB_VALUE_TOL = 1.0e-6
+_OLD_MODULES: dict = {}
+
+
+def _old_module(name: str):
+    """Loads an add-on module as it was before the pose refactor.
+
+    The module is executed with ``__package__ = "sam3d_blender"`` so its
+    relative imports (``from . import rigs``) resolve to the current support
+    modules; ``rigs`` and ``image_formats`` did not change in the refactor.
+    """
+    import subprocess
+    import types
+
+    if name in _OLD_MODULES:
+        return _OLD_MODULES[name]
+
+    source = subprocess.run(
+        ["git", "show", f"{OLD_COMMIT}:addon/sam3d_blender/{name}.py"],
+        cwd=str(REPO),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+    module = types.ModuleType(f"old_{name}")
+    module.__package__ = "sam3d_blender"
+    module.__file__ = f"<{OLD_COMMIT}:{name}.py>"
+    exec(compile(source, f"old_{name}.py", "exec"), module.__dict__)
+
+    if name == "operators":
+        # The old operator code must drive the old appliers, not the current
+        # ones it happened to import.
+        module.pose_applier = _old_module("pose_applier")
+        module.face_applier = _old_module("face_applier")
+
+    _OLD_MODULES[name] = module
+    return module
+
+
+def _old_pose():
+    return _old_module("pose_applier")
+
+
+def _quat_delta(first, second) -> float:
+    """The largest component difference between two quaternions.
+
+    The components are what the applier actually writes, and they are float32
+    in Blender.  Comparing them directly avoids the ``acos`` amplification
+    near ``dot == 1``, where a rounding difference of 1e-7 reads as a tenth of
+    a degree.
+    """
+    if sum(a * b for a, b in zip(first, second)) < 0.0:
+        second = tuple(-value for value in second)
+    return max(abs(a - b) for a, b in zip(first, second))
+
+
+# -- pose inputs ------------------------------------------------------------
+
+
+def _full_pose(base: dict) -> dict:
+    """The extreme pose extended with the metacarpals.
+
+    ``_extreme_pose`` already adds the thirty finger bones; the eight
+    metacarpals are what a MakeHuman/MPFB hand adds on top, and the retargeter
+    gives each of them the wrist rotation.
+    """
+    pose = _extreme_pose(base)
+    rotations = pose["bone_world_rotations"]
+    parents = pose.setdefault("bone_parents", {})
+    for side in ("L", "R"):
+        wrist = rotations.get(f"wrist.{side}", [1.0, 0.0, 0.0, 0.0])
+        for index in (1, 2, 3, 4):
+            name = f"metacarpal{index}.{side}"
+            parents[name] = f"wrist.{side}"
+            rotations[name] = list(wrist)
+    return pose
+
+
+# Hand and leg joints a low-confidence/offscreen estimate would mask.
+_AB_MASKED_BONES = (
+    "lowerleg01.L", "lowerleg02.L",
+    "lowerleg01.R", "lowerleg02.R",
+    "lowerarm02.L",
+    "metacarpal1.L",
+    "finger5-1.R", "finger5-2.R",
+)
+
+
+def _mask_pose(pose: dict) -> dict:
+    """Masks the hand and leg joints the way the retargeter does."""
+    pose = copy.deepcopy(pose)
+    rotations = pose["bone_world_rotations"]
+    parents = pose.get("bone_parents") or {}
+    visibility = pose.setdefault("bone_visibility", {})
+    for name in _AB_MASKED_BONES:
+        if name not in rotations:
+            continue
+        visibility[name] = False
+        parent = parents.get(name)
+        if parent and parent in rotations:
+            rotations[name] = list(rotations[parent])
+    pose["offscreen_masked"] = True
+    return pose
+
+
+def _hands_pose(pose: dict) -> dict:
+    """The pose a ``Hands & Fingers`` run without hand capture would emit."""
+    pose = copy.deepcopy(pose)
+    rotations = pose["bone_world_rotations"]
+    for name in list(rotations):
+        if name.startswith("finger") or name.startswith("metacarpal"):
+            rotations.pop(name, None)
+    return pose
+
+
+# -- rigs -------------------------------------------------------------------
+
+
+def _build_connected_rig(name: str, bones: dict, parents: dict, roll: float):
+    """A full rig with connected bones and a shared roll convention."""
+    armature_data = bpy.data.armatures.new(name)
+    obj = bpy.data.objects.new(name, armature_data)
+    bpy.context.collection.objects.link(obj)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.mode_set(mode="EDIT")
+
+    for bone_name, (head, tail) in bones.items():
+        bone = armature_data.edit_bones.new(bone_name)
+        bone.head = head
+        bone.tail = tail
+        bone.roll = roll
+
+    for bone_name, parent in parents.items():
+        if bone_name not in armature_data.edit_bones:
+            continue
+        child = armature_data.edit_bones[bone_name]
+        if parent and parent in armature_data.edit_bones:
+            mother = armature_data.edit_bones[parent]
+            child.parent = mother
+            child.use_connect = (
+                Vector(child.head) - Vector(mother.tail)
+            ).length < 1.0e-6
+
+    bpy.ops.object.mode_set(mode="OBJECT")
+    return obj
+
+
+def _probe_mesh(armature, name: str, bone: str):
+    """A small mesh skinned to one bone, so ``_lowest_z`` has geometry."""
+    mesh_data = bpy.data.meshes.new(name)
+    verts = [
+        (-0.04, -0.04, 0.0), (0.04, -0.04, 0.0),
+        (0.04, 0.04, 0.0), (-0.04, 0.04, 0.0),
+        (-0.04, -0.04, -0.22), (0.04, -0.04, -0.22),
+        (0.04, 0.04, -0.22), (-0.04, 0.04, -0.22),
+    ]
+    mesh_data.from_pydata(verts, [], [])
+    obj = bpy.data.objects.new(name, mesh_data)
+    bpy.context.collection.objects.link(obj)
+    group = obj.vertex_groups.new(name=bone)
+    group.add(list(range(len(verts))), 1.0, "REPLACE")
+    modifier = obj.modifiers.new(name="Armature", type="ARMATURE")
+    modifier.object = armature
+    return obj
+
+
+# -- snapshots --------------------------------------------------------------
+
+
+def _clear_animation(armature) -> None:
+    armature.animation_data_clear()
+
+
+def _insert_pose_keyframes(armature, mapping: dict, frame: int) -> None:
+    driven: set = set()
+    for targets in mapping.values():
+        if isinstance(targets, str):
+            driven.add(targets)
+        else:
+            driven.update(targets)
+    for pose_bone in armature.pose.bones:
+        if pose_bone.name in driven:
+            pose_bone.keyframe_insert("rotation_quaternion", frame=frame)
+
+
+def _snapshot_bones(armature) -> dict:
+    snapshot = {}
+    for pose_bone in armature.pose.bones:
+        snapshot[pose_bone.name] = (
+            tuple(pose_bone.matrix.translation),
+            tuple(pose_bone.matrix.to_quaternion()),
+            tuple(pose_bone.rotation_quaternion),
+            tuple(pose_bone.location),
+        )
+    return snapshot
+
+
+def _action_fcurves(action):
+    if action is None:
+        return []
+    curves = list(getattr(action, "fcurves", []) or [])
+    if curves:
+        return curves
+    for layer in getattr(action, "layers", []) or []:
+        for strip in getattr(layer, "strips", []) or []:
+            for bag in getattr(strip, "channelbags", []) or []:
+                curves.extend(getattr(bag, "fcurves", []) or [])
+    return curves
+
+
+def _fcurve_map(action) -> dict:
+    result = {}
+    for fcurve in _action_fcurves(action):
+        result[(fcurve.data_path, fcurve.array_index)] = {
+            round(point.co[0], 6): round(point.co[1], 9)
+            for point in fcurve.keyframe_points
+        }
+    return result
+
+
+def _run_ab_pose(module, armature, pose, mapping, source_rig, options, frame):
+    _clear_animation(armature)
+    applied = module.apply_pose(
+        armature,
+        pose,
+        mapping,
+        options["root_height"],
+        source_rig=source_rig,
+        flatten_hands_to_floor=options["flatten_hands"],
+        flatten_feet_to_floor=options["flatten_feet"],
+    )
+    if options["keyframe"]:
+        _insert_pose_keyframes(armature, mapping, frame)
+    bpy.context.view_layer.update()
+    action = getattr(getattr(armature, "animation_data", None), "action", None)
+    return applied, _snapshot_bones(armature), module._lowest_z(armature), _fcurve_map(action)
+
+
+def _ab_pose_options():
+    """Every combination of the six pose options."""
+    for hands in (True, False):
+        for mask in (False, True):
+            for root_height in (False, True):
+                for flatten_hands in (False, True):
+                    for flatten_feet in (False, True):
+                        for keyframe in (False, True):
+                            yield {
+                                "hands": hands,
+                                "mask": mask,
+                                "root_height": root_height,
+                                "flatten_hands": flatten_hands,
+                                "flatten_feet": flatten_feet,
+                                "keyframe": keyframe,
+                            }
+
+
+def test_ab_pose_matrix(pose_path: str) -> None:
+    """Compares HEAD against the pre-refactor applier over every option."""
+    old_pose = _old_pose()
+
+    with open(pose_path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    base = (data.get("people") or [data])[0]
+    positions = _reference_positions()
+
+    full = _full_pose(base)
+    full["source_joint_coords"] = _finger_joint_coords()
+
+    mpfb_names = [name for name in full["bone_world_rotations"] if name in positions]
+    mpfb_bones = {name: positions[name] for name in mpfb_names}
+    mpfb_parents = {
+        name: (full.get("bone_parents") or {}).get(name, "") for name in mpfb_names
+    }
+
+    built = []
+    try:
+        mpfb_old = _build_connected_rig("AB_MPFB_old", mpfb_bones, mpfb_parents, 0.35)
+        mpfb_new = _build_connected_rig("AB_MPFB_new", mpfb_bones, mpfb_parents, 0.35)
+        rigify_old = _rigify_rig(positions)
+        rigify_new = _rigify_rig(positions)
+        built = [mpfb_old, mpfb_new, rigify_old, rigify_new]
+
+        probes = [
+            _probe_mesh(mpfb_old, "AB_probe_mpfb_old", "root"),
+            _probe_mesh(mpfb_new, "AB_probe_mpfb_new", "root"),
+            _probe_mesh(rigify_old, "AB_probe_rigify_old", "torso"),
+            _probe_mesh(rigify_new, "AB_probe_rigify_new", "torso"),
+        ]
+        built += probes
+
+        mpfb_mapping = _identity_mapping([bone.name for bone in mpfb_new.pose.bones])
+        rigify_names = [bone.name for bone in rigify_new.pose.bones]
+        rigify_mapping = rigs.resolve("rigify", rigs.SOURCE_BONES, rigify_names, "")
+
+        cases = (
+            ("mpfb", mpfb_old, mpfb_new, mpfb_mapping, _default_source_rig()),
+            ("rigify", rigify_old, rigify_new, rigify_mapping, rigs.source_rig_data()),
+        )
+
+        frame = 9
+        cases_run = 0
+        worst_position = 0.0
+        worst_angle = 0.0
+        worst_lowest = 0.0
+
+        for options in _ab_pose_options():
+            pose = full
+            if not options["hands"]:
+                pose = _hands_pose(pose)
+            if options["mask"]:
+                pose = _mask_pose(pose)
+
+            for label, old_rig, new_rig, mapping, source_rig in cases:
+                tag = f"pose {label} {options}"
+                try:
+                    old_applied, old_snap, old_low, old_curves = _run_ab_pose(
+                        old_pose, old_rig, pose, mapping, source_rig, options, frame
+                    )
+                    new_applied, new_snap, new_low, new_curves = _run_ab_pose(
+                        pose_applier, new_rig, pose, mapping, source_rig, options, frame
+                    )
+                except Exception as exc:  # noqa: BLE001 - reported as a failure
+                    check(False, f"{tag}: raised {exc!r}")
+                    continue
+
+                cases_run += 1
+                check(old_applied == new_applied,
+                      f"{tag}: applied {old_applied} vs {new_applied}")
+
+                for name in set(old_snap) | set(new_snap):
+                    before = old_snap.get(name)
+                    after = new_snap.get(name)
+                    if before is None or after is None:
+                        check(False, f"{tag}: bone {name} missing on one side")
+                        continue
+                    position_delta = max(
+                        abs(a - b) for a, b in zip(before[0], after[0])
+                    )
+                    location_delta = max(
+                        abs(a - b) for a, b in zip(before[3], after[3])
+                    )
+                    matrix_delta = _quat_delta(before[1], after[1])
+                    rotation_delta = _quat_delta(before[2], after[2])
+                    worst_position = max(worst_position, position_delta, location_delta)
+                    worst_angle = max(worst_angle, matrix_delta, rotation_delta)
+                    if (
+                        position_delta > _AB_POS_TOL
+                        or location_delta > _AB_POS_TOL
+                        or matrix_delta > _AB_ROT_TOL
+                        or rotation_delta > _AB_ROT_TOL
+                    ):
+                        check(
+                            False,
+                            f"{tag}: {name} differs by "
+                            f"{position_delta:.3e} m / "
+                            f"{max(matrix_delta, rotation_delta):.3e} q",
+                        )
+
+                if old_low is not None and new_low is not None:
+                    delta = abs(old_low - new_low)
+                    worst_lowest = max(worst_lowest, delta)
+                    if delta > _AB_POS_TOL:
+                        check(False, f"{tag}: lowest Z differs by {delta:.3e} m")
+
+                if set(old_curves) != set(new_curves):
+                    check(
+                        False,
+                        f"{tag}: keyframe channels differ "
+                        f"({len(old_curves)} vs {len(new_curves)})",
+                    )
+                else:
+                    for channel, old_points in old_curves.items():
+                        new_points = new_curves[channel]
+                        if set(old_points) != set(new_points):
+                            check(False, f"{tag}: keyframe frames differ on {channel}")
+                            continue
+                        for key, value in old_points.items():
+                            if abs(value - new_points[key]) > _AB_VALUE_TOL:
+                                check(
+                                    False,
+                                    f"{tag}: keyframe {channel}@{key} "
+                                    f"{value} vs {new_points[key]}",
+                                )
+
+        print(
+            f"A/B pose matrix: {cases_run} cases, worst "
+            f"{worst_position:.3e} m / {worst_angle:.3e} q, "
+            f"lowest-Z {worst_lowest:.3e} m"
+        )
+    finally:
+        for obj in built:
+            bpy.data.objects.remove(obj, do_unlink=True)
+
+
+# -- face -------------------------------------------------------------------
+
+
+_AB_ALIAS_KEYS = {
+    "jawOpen": "Jaw Open",
+    "mouthSmileLeft": "Smile.L",
+    "mouthSmileRight": "Smile.R",
+    "eyeBlinkLeft": "Blink_L",
+    "eyeBlinkRight": "Blink_R",
+    "mouthPucker": "Pucker",
+    "browDownLeft": "BrowDown_L",
+    "browInnerUp": "Brow Raise Inner",
+    "cheekPuff": "CheekPuff",
+    "noseSneerLeft": "SnearLeft",
+}
+
+_AB_CUSTOM_MAP = (
+    '{"jawOpen": "k0", "mouthSmileLeft": ["k1", "k2"], '
+    '"eyeBlinkLeft": "k3", "browInnerUp": "k4"}'
+)
+
+
+def _ab_shape_key_mesh(name: str, mode: str):
+    mesh_data = bpy.data.meshes.new(name)
+    mesh = bpy.data.objects.new(name, mesh_data)
+    bpy.context.collection.objects.link(mesh)
+    mesh.shape_key_add(name="Basis")
+
+    if mode == "exact":
+        keys = [n for n in face_applier.BLENDSHAPE_NAMES if n != "Basis"]
+    elif mode == "alias":
+        keys = list(_AB_ALIAS_KEYS.values()) + ["BrowDownRight", "jawForward"]
+    else:  # custom
+        keys = ["k0", "k1", "k2", "k3", "k4", "unused"]
+    for key_name in keys:
+        mesh.shape_key_add(name=key_name).value = 0.0
+    return mesh
+
+
+def _ab_custom_mapping(mode: str) -> str:
+    return _AB_CUSTOM_MAP if mode == "custom" else ""
+
+
+def _fake_context(mesh, armature=None):
+    import types
+
+    settings = types.SimpleNamespace(
+        face_mesh=mesh,
+        armature=armature,
+        custom_face_map_path="",
+        custom_face_map="",
+    )
+    scene = types.SimpleNamespace(sam3d_pose=settings)
+    return types.SimpleNamespace(scene=scene, active_object=mesh), settings
+
+
+def _shape_key_values(mesh) -> dict:
+    shape_keys = getattr(getattr(mesh, "data", None), "shape_keys", None)
+    if shape_keys is None:
+        return {}
+    return {block.name: float(block.value) for block in shape_keys.key_blocks}
+
+
+def _shape_key_curves(mesh) -> dict:
+    animation = getattr(getattr(mesh, "data", None).shape_keys, "animation_data", None)
+    action = getattr(animation, "action", None)
+    return _fcurve_map(action)
+
+
+def test_ab_face_matrix(face_path: str) -> None:
+    """Compares HEAD against the pre-refactor face applier."""
+    old_face = _old_module("face_applier")
+
+    with open(face_path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    faces = data.get("faces") or []
+    if not faces:
+        check(False, "the face payload contains no faces")
+        return
+    scores = face_applier.scores_from_result(faces[0])
+
+    cases_run = 0
+    worst_value = 0.0
+    for mode in ("exact", "alias", "custom"):
+        for strength in (0.0, 0.5, 1.0, 1.5):
+            for keyframe in (False, True):
+                tag = f"face {mode} strength={strength} keyframe={keyframe}"
+                old_mesh = _ab_shape_key_mesh(f"AB_face_old_{mode}", mode)
+                new_mesh = _ab_shape_key_mesh(f"AB_face_new_{mode}", mode)
+                mapping = _ab_custom_mapping(mode)
+                try:
+                    old_report = old_face.apply_blendshapes(
+                        old_mesh, scores, mapping,
+                        keyframe=keyframe, frame=5, strength=strength,
+                    )
+                    new_report = face_applier.apply_blendshapes(
+                        new_mesh, scores, mapping,
+                        keyframe=keyframe, frame=5, strength=strength,
+                    )
+                    bpy.context.view_layer.update()
+                    cases_run += 1
+
+                    check(
+                        old_report["matched"] == new_report["matched"],
+                        f"{tag}: matched {old_report['matched']} vs "
+                        f"{new_report['matched']}",
+                    )
+                    check(
+                        old_report["unmatched"] == new_report["unmatched"],
+                        f"{tag}: unmatched blendshapes differ",
+                    )
+
+                    old_values = _shape_key_values(old_mesh)
+                    new_values = _shape_key_values(new_mesh)
+                    if set(old_values) != set(new_values):
+                        check(False, f"{tag}: shape key sets differ")
+                    for key, value in old_values.items():
+                        if key not in new_values:
+                            continue
+                        delta = abs(value - new_values[key])
+                        worst_value = max(worst_value, delta)
+                        if delta > _AB_VALUE_TOL:
+                            check(
+                                False,
+                                f"{tag}: shape key {key} {value} vs "
+                                f"{new_values[key]}",
+                            )
+
+                    old_curves = _shape_key_curves(old_mesh)
+                    new_curves = _shape_key_curves(new_mesh)
+                    if set(old_curves) != set(new_curves):
+                        check(False, f"{tag}: keyframe channels differ")
+                    else:
+                        for channel, old_points in old_curves.items():
+                            new_points = new_curves[channel]
+                            if set(old_points) != set(new_points):
+                                check(False, f"{tag}: keyframe frames differ")
+                                continue
+                            for key, value in old_points.items():
+                                if abs(value - new_points[key]) > _AB_VALUE_TOL:
+                                    check(
+                                        False,
+                                        f"{tag}: keyframe {channel}@{key} differs",
+                                    )
+                finally:
+                    bpy.data.objects.remove(old_mesh, do_unlink=True)
+                    bpy.data.objects.remove(new_mesh, do_unlink=True)
+
+    # The panel warning has to be identical too.
+    _test_ab_face_warning()
+
+    print(
+        f"A/B face matrix: {cases_run} cases, worst shape-key delta "
+        f"{worst_value:.3e}"
+    )
+
+
+def _test_ab_face_warning() -> None:
+    from sam3d_blender import operators as new_operators
+
+    old_operators = _old_module("operators")
+
+    for mode in ("exact", "alias", "custom"):
+        mesh = _ab_shape_key_mesh(f"AB_warning_{mode}", mode)
+        try:
+            context, settings = _fake_context(mesh)
+            settings.custom_face_map = _ab_custom_mapping(mode)
+            old_message = old_operators.face_mode_warning(context, settings)
+            new_message = new_operators.face_mode_warning(context, settings)
+            check(
+                old_message == new_message,
+                f"face_mode_warning {mode}: {old_message!r} vs {new_message!r}",
+            )
+        finally:
+            bpy.data.objects.remove(mesh, do_unlink=True)
+
+    # A mesh with no ARKit shape keys warns, and an unreadable custom map warns
+    # about the map - both have to read the same on the two versions.
+    empty_data = bpy.data.meshes.new("AB_warning_empty")
+    empty = bpy.data.objects.new("AB_warning_empty", empty_data)
+    bpy.context.collection.objects.link(empty)
+    empty.shape_key_add(name="Basis")
+    empty.shape_key_add(name="unrelated").value = 0.0
+    try:
+        context, settings = _fake_context(empty)
+        settings.custom_face_map = "this is not json"
+        old_message = old_operators.face_mode_warning(context, settings)
+        new_message = new_operators.face_mode_warning(context, settings)
+        check(
+            old_message == new_message,
+            f"face_mode_warning unreadable map: {old_message!r} vs {new_message!r}",
+        )
+    finally:
+        bpy.data.objects.remove(empty, do_unlink=True)
+
+
 def main() -> int:
     args = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
     assets = pathlib.Path(__file__).resolve().parent / "assets"
@@ -3988,6 +4605,8 @@ def main() -> int:
     test_mixamo_custom_rig(args[0])
     test_offscreen_mask(args[0])
     test_root_height(args[0])
+    test_ab_pose_matrix(args[0])
+    test_ab_face_matrix(args[1])
     test_face_application(args[1])
     if registered:
         test_face_is_independent_of_the_pose(args[0], args[1])
