@@ -50,6 +50,7 @@ from __future__ import annotations
 import math
 
 import bpy
+import numpy as np
 from mathutils import Matrix, Quaternion, Vector
 
 from . import rigs
@@ -181,16 +182,74 @@ def _parent_world(armature, pb) -> Matrix:
 
 
 def _refresh() -> None:
-    """Evaluates the pose so the next bone sees the new parent orientation.
+    """Evaluates the pose once after a batch of bone writes.
 
-    A Rigify rig drives its deform bones through constraints, so the parent
-    of a control is not at its rest orientation any more once the controls
-    above it have been moved.
+    Blender defers pose evaluation until the depsgraph is asked for it, so a
+    whole pass can be written into ``rotation_quaternion`` before this costs
+    anything.  Calling it per bone made a Rigify apply take seconds; once per
+    pass is enough for the constraints to settle.
     """
     try:
         bpy.context.view_layer.update()
     except AttributeError:  # pragma: no cover - no view layer in this context
         pass
+
+
+def _constrained_bones(armature) -> set:
+    """The pose bones whose evaluated matrix can differ from the FK basis."""
+    return {pb.name for pb in armature.pose.bones if pb.constraints}
+
+
+def _compose_world(parent_world, parent, rest, basis):
+    """The pose matrix of a bone in armature space, from its parent world.
+
+    This is Blender's own pose composition without the depsgraph::
+
+        world = parent_world * parent_rest^-1 * rest * basis
+
+    For an unconstrained chain it is exact, so a parent and all of its
+    children can be resolved top-down in a single in-memory pass.  A bone
+    that a constraint changes is read from the evaluated pose between passes
+    instead.
+    """
+    if parent is None:
+        return rest @ basis
+    return parent_world @ parent.bone.matrix_local.inverted() @ rest @ basis
+
+
+def _snapshot_worlds(armature) -> dict:
+    """The evaluated pose matrices of every bone, indexed by name."""
+    return {pb.name: pb.matrix.copy() for pb in armature.pose.bones}
+
+
+def _invalidate_world(world: dict, pb) -> None:
+    """Drops a bone and its descendants from an in-memory pose cache."""
+    stack = [pb]
+    while stack:
+        current = stack.pop()
+        world.pop(current.name, None)
+        stack.extend(current.children)
+
+
+def _world_matrix(pb, world: dict):
+    """The pose matrix of `pb`, composed from its cached ancestors if needed.
+
+    The floor pass reads a bone's head and tail after its parent has been
+    leveled.  Keeping the matrices in memory lets the children see the new
+    parent orientation without a depsgraph update per bone.
+    """
+    cached = world.get(pb.name)
+    if cached is not None:
+        return cached
+    parent = pb.parent
+    rest = pb.bone.matrix_local
+    basis = pb.matrix_basis
+    if parent is None:
+        matrix = rest @ basis
+    else:
+        matrix = _world_matrix(parent, world) @ parent.bone.matrix_local.inverted() @ rest @ basis
+    world[pb.name] = matrix
+    return matrix
 
 
 # How often the pose is re-derived.  A bone's rotation is computed from the
@@ -462,7 +521,7 @@ def _first_target(targets_of: dict, source: str):
 
 
 def _level_bone(armature, pb, floor, threshold, use_rest_pitch, force=False,
-                palm_world=None) -> bool:
+                palm_world=None, world=None) -> bool:
     """Levels one pose bone against the pose floor.
 
     `use_rest_pitch` keeps the pitch the bone has in the rest pose; without it
@@ -471,23 +530,35 @@ def _level_bone(armature, pb, floor, threshold, use_rest_pitch, force=False,
     palm normal is turned to point straight down instead of its lateral axis
     being laid flat.  `force` skips the height test: the toes/fingers of a
     grounded limb hang off it and rest on the same floor even when the parent's
-    new pitch carries them below the contact that was judged.
+    new pitch carries them below the contact that was judged.  `world` is the
+    in-memory pose cache, so a leveled parent is visible to its children
+    without a depsgraph update.
     """
+    if world is not None:
+        matrix = _world_matrix(pb, world)
+        head = matrix.translation
+        tail = matrix @ Vector((0.0, pb.bone.length, 0.0))
+    else:
+        head = pb.head
+        tail = pb.tail
+
     rest_vector = None
     if use_rest_pitch:
         rest_vector = pb.bone.tail_local - pb.bone.head_local
     if force:
-        direction = rigs.level_direction(pb.tail - pb.head, rest_vector)
+        direction = rigs.level_direction(tail - head, rest_vector)
     else:
         direction = rigs.floor_level_direction(
-            pb.tail - pb.head, pb.head.z, floor, threshold, rest_vector
+            tail - head, head.z, floor, threshold, rest_vector
         )
     if direction is None:
         return False
     palm_local = None
     if palm_world is not None:
         palm_local = pb.bone.matrix_local.to_3x3().inverted() @ palm_world
-    return _flatten_bone(armature, pb, direction, palm_local=palm_local)
+    return _flatten_bone(
+        armature, pb, direction, palm_local=palm_local, world=world
+    )
 
 
 def _palm_normal_direction(armature, hand_name, index_name, pinky_name, thumb_name):
@@ -580,16 +651,24 @@ def _level_frame(pb, target: Vector):
     return Matrix((side, target, up)).transposed()
 
 
-def _flatten_bone(armature, pb, direction, level_bank=True, palm_local=None) -> bool:
+def _flatten_bone(armature, pb, direction, level_bank=True, palm_local=None,
+                  world=None) -> bool:
     """Swings one pose bone's forward axis onto `direction`.
 
     With `palm_local` the bone's palm normal is turned straight down so the
     palm and fingers lie flat; otherwise, with `level_bank`, the bone's
     lateral axis is laid flat so the sole cannot roll sideways.  Only the bone
     itself is rotated.  Its parents - the shin of a foot, the forearm and
-    shoulder of a hand - keep the pose the retargeter gave them.
+    shoulder of a hand - keep the pose the retargeter gave them.  `world` is
+    the in-memory pose cache; it is invalidated for the bone and its children
+    so the next read sees the new orientation without evaluating the
+    depsgraph.
     """
-    current = pb.tail - pb.head
+    if world is not None:
+        matrix = _world_matrix(pb, world)
+        current = matrix @ Vector((0.0, pb.bone.length, 0.0)) - matrix.translation
+    else:
+        current = pb.tail - pb.head
     if current.length < 1.0e-6:
         return False
     current.normalize()
@@ -606,19 +685,26 @@ def _flatten_bone(armature, pb, direction, level_bank=True, palm_local=None) -> 
         swing = _swing_between(current, target, current)
         if swing is None:
             return False
-        desired = swing @ pb.matrix.to_3x3()
+        source_matrix = (
+            _world_matrix(pb, world) if world is not None else pb.matrix
+        )
+        desired = swing @ source_matrix.to_3x3()
 
     rest = pb.bone.matrix_local.to_3x3()
     parent = pb.parent
     if parent is not None and pb.bone.use_inherit_rotation:
         parent_rest = parent.bone.matrix_local.to_3x3()
-        parent_world = _parent_world(armature, pb)
+        if world is not None:
+            parent_world = _world_matrix(parent, world).to_3x3()
+        else:
+            parent_world = _parent_world(armature, pb)
         basis = rest.inverted() @ parent_rest @ parent_world.inverted() @ desired
     else:
         basis = rest.inverted() @ desired
 
     pb.rotation_quaternion = basis.to_quaternion()
-    _refresh()
+    if world is not None:
+        _invalidate_world(world, pb)
     return True
 
 
@@ -650,6 +736,11 @@ def _flatten_to_floor(
     for target, source in primary.items():
         targets_of.setdefault(source, []).append(target)
 
+    # One evaluated snapshot is enough; every bone that is leveled below is
+    # resolved from it in memory, so the children of a contact see the new
+    # parent orientation without a view_layer.update() per bone.
+    world = _snapshot_worlds(armature)
+
     # Every candidate contact: the driven foot/hand and the height of its head.
     # Both kinds are kept here even when one toggle is off: the floor of the
     # pose is where the body actually rests, not where the selected limbs are.
@@ -658,7 +749,8 @@ def _flatten_to_floor(
         for target in targets_of.get(source, ()):
             pb = armature.pose.bones.get(target)
             if pb is not None:
-                contacts[target] = (source, float(pb.head.z), threshold)
+                head_z = float(_world_matrix(pb, world).translation.z)
+                contacts[target] = (source, head_z, threshold)
 
     pose_floor, grounded = rigs.grounded_contacts(
         {target: data[1] for target, data in contacts.items()},
@@ -682,7 +774,8 @@ def _flatten_to_floor(
         palm_world = None
         if foot:
             # The sole keeps the flat pitch of the rest pose.
-            if _level_bone(armature, pb, pose_floor, threshold, True):
+            if _level_bone(armature, pb, pose_floor, threshold, True,
+                           world=world):
                 flattened += 1
         else:
             # A planted palm lies face down, not on its pinky edge.
@@ -694,7 +787,7 @@ def _flatten_to_floor(
                 _first_target(targets_of, f"finger1-1.{side}"),
             )
             if _level_bone(armature, pb, pose_floor, threshold, False,
-                           palm_world=palm_world):
+                           palm_world=palm_world, world=world):
                 flattened += 1
 
         # The toes/fingers of this limb are the sources with the same prefix
@@ -722,7 +815,7 @@ def _flatten_to_floor(
                 continue
             if _level_bone(
                 armature, child, pose_floor, child_threshold, foot, force=True,
-                palm_world=palm_world,
+                palm_world=palm_world, world=world,
             ):
                 flattened += 1
     return flattened
@@ -752,14 +845,17 @@ def _lowest_z(armature) -> float | None:
         if depsgraph is None:
             depsgraph = bpy.context.evaluated_depsgraph_get()
         evaluated = obj.evaluated_get(depsgraph)
-        matrix = evaluated.matrix_world
         vertices = evaluated.data.vertices
-        if not vertices:
+        count = len(vertices)
+        if not count:
             continue
-        if matrix == Matrix.Identity(4):
-            value = min(vertex.co.z for vertex in vertices)
-        else:
-            value = min((matrix @ vertex.co).z for vertex in vertices)
+        # foreach_get hands the whole vertex buffer over in one call; the
+        # Python loop this replaces dominated the root-height pass.
+        coords = np.empty(count * 3, dtype=np.float32)
+        vertices.foreach_get("co", coords)
+        points = coords.reshape(count, 3)
+        matrix = np.array(evaluated.matrix_world, dtype=np.float64)
+        value = float((points @ matrix[2, :3] + matrix[2, 3]).min())
         if lowest is None or value < lowest:
             lowest = value
     if lowest is not None:
@@ -899,49 +995,82 @@ def apply_pose(
 
     reset_pose(armature)
 
-    identity = Matrix.Identity(3)
     applied = 0
     previous: dict[str, Quaternion] = {}
+    constrained = _constrained_bones(armature)
+    order = _hierarchy_order(armature)
 
-    for _pass in range(_MAX_PASSES):
+    for pass_index in range(_MAX_PASSES):
         changed = False
+        rotations: dict[str, Quaternion] = {}
+        worlds: dict[str, Matrix] = {}
 
-        for pb in _hierarchy_order(armature):
+        for pb in order:
             parent = pb.parent
-            rest = pb.bone.matrix_local.to_3x3()
-            parent_rest = parent.bone.matrix_local.to_3x3() if parent is not None else identity
+            rest = pb.bone.matrix_local
+
+            if parent is None:
+                parent_world = None
+            elif parent.name in constrained:
+                # A constrained parent can move without its FK basis, so use
+                # the matrix the last evaluation produced.
+                parent_world = parent.matrix.copy()
+            else:
+                parent_world = worlds.get(parent.name)
+                if parent_world is None:
+                    parent_world = parent.matrix.copy()
 
             entry = target_pose.get(pb.name)
             if entry is None:
-                continue
-            delta, _source = entry
-
-            # The delta is a world frame rotation, so it goes on the left of
-            # the rest orientation.  The source rig supplies the direction
-            # the delta is relative to; the target rig keeps its own roll.
-            base = rest_matrices.get(pb.name, rest)
-            desired = delta @ base
-
-            if parent is not None and pb.bone.use_inherit_rotation:
-                parent_world = _parent_world(armature, pb)
-                basis = rest.inverted() @ parent_rest @ parent_world.inverted() @ desired
+                basis = pb.matrix_basis.copy()
             else:
-                basis = rest.inverted() @ desired
+                delta, _source = entry
 
-            rotation = basis.to_quaternion()
-            old = previous.get(pb.name)
-            if old is None or not _same_rotation(old, rotation):
-                changed = True
-            previous[pb.name] = rotation
-            pb.rotation_quaternion = rotation
+                # The delta is a world frame rotation, so it goes on the left
+                # of the rest orientation.  The source rig supplies the
+                # direction the delta is relative to; the target rig keeps
+                # its own roll.
+                rest3 = rest.to_3x3()
+                base = rest_matrices.get(pb.name, rest3)
+                desired = delta @ base
 
-            if _pass == 0:
-                applied += 1
+                if parent is not None and pb.bone.use_inherit_rotation:
+                    parent_rest = parent.bone.matrix_local.to_3x3()
+                    parent_world3 = parent_world.to_3x3()
+                    basis3 = (
+                        rest3.inverted()
+                        @ parent_rest
+                        @ parent_world3.inverted()
+                        @ desired
+                    )
+                else:
+                    basis3 = rest3.inverted() @ desired
 
-            # The children need the new orientation of this bone.
-            _refresh()
+                rotation = basis3.to_quaternion()
+                old = previous.get(pb.name)
+                if old is None or not _same_rotation(old, rotation):
+                    changed = True
+                previous[pb.name] = rotation
+                rotations[pb.name] = rotation
+                basis = Matrix.LocRotScale(
+                    pb.location, rotation, pb.scale
+                )
+
+            worlds[pb.name] = _compose_world(parent_world, parent, rest, basis)
+
+        for name, rotation in rotations.items():
+            armature.pose.bones[name].rotation_quaternion = rotation
+
+        if pass_index == 0:
+            applied = len(rotations)
+
+        # One evaluation per pass, after every bone of the pass was written.
+        _refresh()
 
         if not changed:
+            break
+        # An unconstrained chain is exact after the first top-down pass.
+        if pass_index == 0 and not constrained:
             break
 
     if apply_root_height and root_translation is not None:
@@ -950,12 +1079,15 @@ def apply_pose(
     # Level the grounded limbs after the height is set, so the root height
     # cannot move a grounded limb out from under the contact it was judged on.
     if flatten_hands_to_floor or flatten_feet_to_floor:
-        _flatten_to_floor(
+        flattened = _flatten_to_floor(
             armature,
             primary,
             flatten_hands_to_floor,
             flatten_feet_to_floor,
         )
+        # All leveling writes happened in memory; evaluate them once.
+        if flattened:
+            _refresh()
 
     return applied
 

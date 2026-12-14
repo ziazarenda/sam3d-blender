@@ -1540,9 +1540,19 @@ class SAM3D_OT_apply_pose(bpy.types.Operator):
         else:
             source_rig = None
 
-        _select_only(context, armature)
+        # The applier writes the pose bones directly; it does not need the
+        # armature to be active, selected or in POSE mode.  Only edit mode
+        # blocks the pose data, and that state is restored afterwards.
+        restore_mode = None
+        if context.object is armature and context.object.mode == "EDIT":
+            try:
+                bpy.ops.object.mode_set(mode="OBJECT")
+                restore_mode = "EDIT"
+            except RuntimeError:
+                pass
 
         try:
+            started = time.perf_counter()
             applied = pose_applier.apply_pose(
                 armature,
                 person,
@@ -1552,9 +1562,20 @@ class SAM3D_OT_apply_pose(bpy.types.Operator):
                 flatten_hands_to_floor=settings.flatten_hands_to_floor,
                 flatten_feet_to_floor=settings.flatten_feet_to_floor,
             )
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            print(
+                f"sam3d: apply_pose {elapsed_ms:.2f} ms "
+                f"({applied} bones, {armature.name})"
+            )
         except Exception as exc:  # noqa: BLE001 - report anything the user can fix
             self.report({"ERROR"}, "Pose application failed: " + str(exc))
             return {"CANCELLED"}
+        finally:
+            if restore_mode is not None:
+                try:
+                    bpy.ops.object.mode_set(mode=restore_mode)
+                except RuntimeError:
+                    pass
 
         if settings.insert_keyframe:
             frame = context.scene.frame_current
