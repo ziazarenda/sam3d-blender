@@ -919,9 +919,64 @@ def test_worker_preload() -> None:
                 check(cold_ms > 0, "load() must report the model load time")
                 check(handle.cold_load_ms == cold_ms, "cold_load_ms must be updated")
                 check(handle.status() == "Loaded", "the worker must be loaded")
+                check(handle.body_loaded, "load() must default to the body model")
+                check(not handle.face_loaded, "load() must not report the face loaded")
                 check(_starts(log_path) == 1, "load() must start exactly one worker")
             finally:
                 handle.stop()
+
+
+def test_worker_model_status() -> None:
+    """The per-model flags track preload and unload targets."""
+    with tempfile.TemporaryDirectory() as work:
+        log_path = os.path.join(work, "starts.log")
+        handle = cli.WorkerHandle(command_builder=_fake_command)
+        with _fake_worker_env("normal", log=log_path):
+            try:
+                check(
+                    not handle.body_loaded and not handle.face_loaded,
+                    "a fresh handle has nothing resident",
+                )
+                handle.load(_worker_settings(timeout=10), target="both")
+                check(
+                    handle.body_loaded and handle.face_loaded,
+                    "load(both) must report both models resident",
+                )
+
+                handle.unload("face")
+                check(
+                    handle.body_loaded and not handle.face_loaded,
+                    "unload(face) must free only the face model",
+                )
+
+                handle.unload("body")
+                check(
+                    not handle.body_loaded and not handle.face_loaded,
+                    "unload(body) must free the body model",
+                )
+
+                handle.load(_worker_settings(timeout=10), target="face")
+                check(
+                    not handle.body_loaded and handle.face_loaded,
+                    "load(face) must load only the face model",
+                )
+
+                handle.unload("all")
+                check(
+                    not handle.body_loaded and not handle.face_loaded,
+                    "unload(all) must free both models",
+                )
+                check(
+                    _starts(log_path) == 1,
+                    "the worker must stay alive across load/unload",
+                )
+            finally:
+                handle.stop()
+
+        check(
+            not handle.body_loaded and not handle.face_loaded,
+            "stopping the worker must clear the resident flags",
+        )
 
 
 def test_worker_preload_fallbacks_for_old_binaries() -> None:
@@ -953,6 +1008,8 @@ def test_worker_infer_roundtrip() -> None:
                 check(response.get("result", {}).get("batch_size") == 1, "bad result payload")
                 check(bool(response.get("pose")), "the pose document is missing")
                 check(response.get("timing_ms", {}).get("total", 0) > 0, "timing_ms is missing")
+                check(handle.body_loaded, "infer must report the body resident")
+                check(not handle.face_loaded, "infer must not report the face resident")
                 check(handle.cold_load_ms > 0, "cold_load_ms is missing")
                 check(handle.idle_seconds() is not None, "a loaded worker must report idle time")
                 check(_starts(log_path) == 1, "exactly one worker must have started")
@@ -1206,6 +1263,7 @@ def test_worker_face_roundtrip() -> None:
                     first.get("timing_ms", {}).get("total", 0) > 0,
                     "timing_ms is missing from the face response",
                 )
+                check(handle.face_loaded, "a face call must report the face resident")
                 check(
                     _starts(log_path) == 1,
                     "the second face call must reuse the running worker",

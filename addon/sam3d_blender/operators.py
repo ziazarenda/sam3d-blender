@@ -401,18 +401,31 @@ class SAM3D_OT_open_preferences(bpy.types.Operator):
 
 class SAM3D_OT_worker_start(bpy.types.Operator):
     bl_idname = "sam3d.worker_start"
-    bl_label = "Load model"
+    bl_label = "Load Models"
     bl_description = (
-        "Start the persistent worker and preload the models into memory"
+        "Start the persistent worker and load the chosen models into memory"
     )
     bl_options = {"REGISTER"}
+
+    target: bpy.props.EnumProperty(
+        name="Target",
+        description="Which models to load into the worker",
+        items=(
+            ("BODY", "Body", "Load the SAM 3D Body (ViT-H) model"),
+            ("FACE", "Face", "Load the face landmarker"),
+            ("BOTH", "Both", "Load both models"),
+        ),
+        default="BOTH",
+    )
 
     _timer = None
     _state = None
 
     @classmethod
     def poll(cls, context):
-        return not cli.WORKER.running and not cli.WORKER.busy
+        # The worker can load the other model while it is already running, so
+        # only a request in flight blocks a load.
+        return not cli.WORKER.busy
 
     def execute(self, context):
         prefs = _preferences(context)
@@ -432,13 +445,15 @@ class SAM3D_OT_worker_start(bpy.types.Operator):
             self.report({"ERROR"}, "Cannot start the worker: " + str(exc))
             return {"CANCELLED"}
 
+        target = self.target.lower()
+
         if getattr(context, "window", None) is None:
             try:
-                cli.WORKER.load(settings)
+                cli.WORKER.load(settings, target=target)
             except Exception as exc:
                 self.report({"ERROR"}, str(exc))
                 return {"CANCELLED"}
-            self.report({"INFO"}, "Models loaded into worker")
+            self.report({"INFO"}, f"{self.target} models loaded into the worker")
             return {"FINISHED"}
 
         state = {"done": False, "error": ""}
@@ -446,7 +461,7 @@ class SAM3D_OT_worker_start(bpy.types.Operator):
 
         def job():
             try:
-                cli.WORKER.load(settings)
+                cli.WORKER.load(settings, target=target)
             except Exception as exc:
                 state["error"] = str(exc)
             finally:
@@ -477,13 +492,47 @@ class SAM3D_OT_worker_start(bpy.types.Operator):
         if state.get("error"):
             self.report({"ERROR"}, state["error"])
             return {"CANCELLED"}
-        self.report({"INFO"}, "Models loaded into worker")
+        self.report({"INFO"}, f"{self.target} models loaded into the worker")
+        return {"FINISHED"}
+
+
+class SAM3D_OT_unload_worker(bpy.types.Operator):
+    bl_idname = "sam3d.unload_worker"
+    bl_label = "Unload Models"
+    bl_description = (
+        "Free the chosen models from the running worker without stopping it, "
+        "releasing their VRAM/RAM immediately"
+    )
+    bl_options = {"REGISTER"}
+
+    target: bpy.props.EnumProperty(
+        name="Target",
+        description="Which models to free from the worker",
+        items=(
+            ("BODY", "Body", "Free the SAM 3D Body (ViT-H) model"),
+            ("FACE", "Face", "Free the face landmarker"),
+            ("ALL", "All", "Free both models"),
+        ),
+        default="ALL",
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return cli.WORKER.running and not cli.WORKER.busy
+
+    def execute(self, context):
+        try:
+            cli.WORKER.unload(self.target.lower())
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"{self.target} models unloaded from the worker")
         return {"FINISHED"}
 
 
 class SAM3D_OT_worker_stop(bpy.types.Operator):
     bl_idname = "sam3d.worker_stop"
-    bl_label = "Unload model"
+    bl_label = "Stop Worker"
     bl_description = (
         "Stop the persistent worker and release the model memory. "
         "The next run loads the models again"
@@ -492,7 +541,7 @@ class SAM3D_OT_worker_stop(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return cli.WORKER.running and not cli.WORKER.loading
+        return cli.WORKER.running and not cli.WORKER.busy
 
     def execute(self, context):
         cli.WORKER.stop()

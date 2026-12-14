@@ -3,9 +3,10 @@
 
 Drives the persistent worker over its stdin/stdout pipes:
 
-    ready -> ping -> preload -> infer -> face (cold + warm) -> malformed
-    line -> failing infer -> infer (base64 + pose) -> oversized line ->
-    ping -> shutdown
+    ready -> ping -> preload (body) -> infer -> face (cold + warm) ->
+    unload (face) -> preload (face, both) -> malformed line -> failing
+    infer -> infer (base64 + pose) -> oversized line -> ping ->
+    unload (all, body) -> shutdown
 
 and asserts that every request is answered, that failures come back as
 error responses instead of killing the worker, that a warm face request
@@ -128,15 +129,19 @@ def run_scenario(
             raise TestFailure(f"ready line lacks a provider: {ready}")
         if not isinstance(ready.get("cold_load_ms"), (int, float)) or ready["cold_load_ms"] <= 0:
             raise TestFailure(f"ready line lacks cold_load_ms: {ready}")
+        if ready.get("body_loaded") is not False or ready.get("face_loaded") is not False:
+            raise TestFailure(f"nothing is resident at startup: {ready}")
 
         # 2. ping
         send({"id": 1, "op": "ping"})
         pong = exchange(CONTROL_TIMEOUT, "ping")
-        if pong != {"id": 1, "ok": True, "op": "pong"}:
+        if pong.get("id") != 1 or pong.get("ok") is not True or pong.get("op") != "pong":
             raise TestFailure(f"bad pong: {pong}")
+        if pong.get("body_loaded") is not False or pong.get("face_loaded") is not False:
+            raise TestFailure(f"ping before any load must report nothing resident: {pong}")
 
-        # 3. preload: the Engine panel's Load button, on-demand body load
-        send({"id": 20, "op": "preload"})
+        # 3. preload: the Engine panel's Body Load button, on-demand body load
+        send({"id": 20, "op": "preload", "target": "body"})
         preloaded = exchange(REQUEST_TIMEOUT, "the preload request")
         if preloaded.get("ok") is not True or preloaded.get("op") != "preloaded":
             raise TestFailure(f"preload failed: {preloaded}")
@@ -144,6 +149,8 @@ def run_scenario(
             raise TestFailure(f"preload did not report a load time: {preloaded}")
         if not preloaded.get("provider"):
             raise TestFailure(f"preload lacks a provider: {preloaded}")
+        if preloaded.get("body_loaded") is not True or preloaded.get("face_loaded") is not False:
+            raise TestFailure(f"preload(body) must load only the body: {preloaded}")
 
         # 4. infer from an image path
         send({"id": 2, "op": "infer", "image_path": image})
@@ -183,6 +190,8 @@ def run_scenario(
         timing = first.get("timing_ms") or {}
         if "backbone" not in timing or "total" not in timing:
             raise TestFailure(f"timing_ms lacks frame phases: {sorted(timing)}")
+        if first.get("body_loaded") is not True:
+            raise TestFailure(f"infer must report the body resident: {first}")
 
         # 5. face inference on the same resident worker, then a warm repeat
         #    that must not reload the landmarker sessions.
@@ -198,6 +207,8 @@ def run_scenario(
                 raise TestFailure(f"face document is missing its schema: {sorted(document)}")
             if face.get("timing_ms", {}).get("total", 0) <= 0:
                 raise TestFailure("face response lacks timing_ms")
+            if face.get("face_loaded") is not True:
+                raise TestFailure(f"the face request must report the face resident: {face}")
 
             send({"id": 4, "op": "face", "image_path": image})
             warm = exchange(REQUEST_TIMEOUT, "the warm face request")
@@ -207,6 +218,31 @@ def run_scenario(
                 raise TestFailure("the warm face document differs from the cold one")
             if (warm.get("timing_ms") or {}).get("pipeline_load") != 0:
                 raise TestFailure("the warm face request reloaded the models")
+
+            # 5b. unloading the face frees only the face and keeps the body.
+            send({"id": 21, "op": "unload", "target": "face"})
+            unloaded_face = exchange(CONTROL_TIMEOUT, "the face unload")
+            if unloaded_face.get("ok") is not True or unloaded_face.get("op") != "unloaded":
+                raise TestFailure(f"unload(face) failed: {unloaded_face}")
+            if (
+                unloaded_face.get("face_loaded") is not False
+                or unloaded_face.get("body_loaded") is not True
+            ):
+                raise TestFailure(f"unload(face) must keep the body resident: {unloaded_face}")
+
+            # 5c. preload can reload a single model again.
+            send({"id": 22, "op": "preload", "target": "face"})
+            face_again = exchange(REQUEST_TIMEOUT, "the face preload")
+            if face_again.get("face_loaded") is not True or face_again.get("body_loaded") is not True:
+                raise TestFailure(f"preload(face) must restore the face: {face_again}")
+
+            # 5d. preload "both" is idempotent and reports both resident.
+            send({"id": 23, "op": "preload", "target": "both"})
+            both = exchange(REQUEST_TIMEOUT, "the both preload")
+            if both.get("op") != "preloaded" or both.get("target") != "both":
+                raise TestFailure(f"preload(both) failed: {both}")
+            if both.get("body_loaded") is not True or both.get("face_loaded") is not True:
+                raise TestFailure(f"preload(both) must leave both resident: {both}")
 
         # 6. a malformed line must not kill the worker
         send(b"this is not json")
@@ -249,8 +285,28 @@ def run_scenario(
         # 8c. the worker survived the oversized line and still answers
         send({"id": 60, "op": "ping"})
         pong2 = exchange(CONTROL_TIMEOUT, "the post-oversize ping")
-        if pong2 != {"id": 60, "ok": True, "op": "pong"}:
+        if pong2.get("id") != 60 or pong2.get("ok") is not True or pong2.get("op") != "pong":
             raise TestFailure(f"the worker died after an oversized line: {pong2}")
+
+        # 8d. unloading everything frees both models without stopping the
+        #     worker, and the next ping reports both gone.
+        send({"id": 61, "op": "unload", "target": "all"})
+        unloaded_all = exchange(CONTROL_TIMEOUT, "the unload-all request")
+        if unloaded_all.get("op") != "unloaded" or unloaded_all.get("target") != "all":
+            raise TestFailure(f"unload(all) failed: {unloaded_all}")
+        if unloaded_all.get("body_loaded") is not False or unloaded_all.get("face_loaded") is not False:
+            raise TestFailure(f"unload(all) must free both models: {unloaded_all}")
+
+        send({"id": 62, "op": "ping"})
+        after_unload = exchange(CONTROL_TIMEOUT, "the ping after unload")
+        if after_unload.get("body_loaded") is not False or after_unload.get("face_loaded") is not False:
+            raise TestFailure(f"the worker still reports resident models: {after_unload}")
+
+        # 8e. a body-only unload is accepted as well (both are already free).
+        send({"id": 63, "op": "unload", "target": "body"})
+        unloaded_body = exchange(CONTROL_TIMEOUT, "the body unload")
+        if unloaded_body.get("ok") is not True or unloaded_body.get("target") != "body":
+            raise TestFailure(f"unload(body) failed: {unloaded_body}")
 
         # 9. graceful shutdown
         send({"id": 7, "op": "shutdown"})

@@ -421,6 +421,28 @@ namespace app
                 body_loaded_ = true;
             }
 
+            // The Engine panel drives the worker model by model: `preload`
+            // with a target loads one or both, `unload` frees the matching
+            // sessions while the process keeps running, and every response
+            // reports which models are still resident.  Freeing the sessions
+            // returns the VRAM/RAM immediately, unlike `shutdown`.
+            bool body_loaded() const noexcept { return body_loaded_; }
+            bool face_loaded() const noexcept { return face_pipeline_.has_value(); }
+
+            void unload_body() noexcept
+            {
+                runner_.reset();
+                // The YOLOX detector is only ever used by the body branch, so
+                // it is released with it instead of pinning its own VRAM.
+                detector_.reset();
+                body_loaded_ = false;
+            }
+
+            void unload_face() noexcept
+            {
+                face_pipeline_.reset();
+            }
+
             inference::ExecutionProvider active_provider() const noexcept
             {
                 return runner_ ? runner_->active_provider()
@@ -802,6 +824,31 @@ namespace app
 
             return LineStatus::Ok;
         }
+
+        // Reads the optional "target" string of a worker request and checks it
+        // against the accepted set, so a typo cannot silently do nothing.
+        std::string read_request_target(
+            const nlohmann::json& request,
+            const std::string& fallback,
+            const std::vector<std::string>& allowed
+        )
+        {
+            std::string target = fallback;
+            if (request.contains("target"))
+            {
+                if (!request["target"].is_string())
+                    throw std::runtime_error("\"target\" must be a string");
+                target = request["target"].get<std::string>();
+            }
+
+            for (const std::string& candidate : allowed)
+            {
+                if (target == candidate)
+                    return target;
+            }
+
+            throw std::runtime_error("unknown target: " + target);
+        }
     }
 
     int run_providers()
@@ -971,6 +1018,8 @@ namespace app
         ready["op"] = "ready";
         ready["provider"] = inference::provider_name(options.provider);
         ready["cold_load_ms"] = std::max(elapsed_ms(t_start), 0.001);
+        ready["body_loaded"] = engine.body_loaded();
+        ready["face_loaded"] = engine.face_loaded();
         emit(ready);
 
         std::string line;
@@ -1013,7 +1062,13 @@ namespace app
 
                 if (op == "ping")
                 {
-                    emit({{"id", id}, {"ok", true}, {"op", "pong"}});
+                    emit({
+                        {"id", id},
+                        {"ok", true},
+                        {"op", "pong"},
+                        {"body_loaded", engine.body_loaded()},
+                        {"face_loaded", engine.face_loaded()},
+                    });
                     continue;
                 }
 
@@ -1025,17 +1080,51 @@ namespace app
 
                 if (op == "preload")
                 {
+                    // An older client sends no target; keep its behaviour by
+                    // loading the body (and the face sessions when the worker
+                    // was started with --face).
+                    const std::string target = read_request_target(
+                        request,
+                        options.run_face ? "both" : "body",
+                        {"body", "face", "both"}
+                    );
+
                     const auto t_load = Clock::now();
-                    engine.load_body();
-                    if (options.run_face)
+                    if (target == "body" || target == "both")
+                        engine.load_body();
+                    if (target == "face" || target == "both")
                         engine.load_face();
 
                     emit({
                         {"id", id},
                         {"ok", true},
                         {"op", "preloaded"},
+                        {"target", target},
                         {"provider", inference::provider_name(engine.active_provider())},
                         {"cold_load_ms", std::max(elapsed_ms(t_load), 0.001)},
+                        {"body_loaded", engine.body_loaded()},
+                        {"face_loaded", engine.face_loaded()},
+                    });
+                    continue;
+                }
+
+                if (op == "unload")
+                {
+                    const std::string target = read_request_target(
+                        request, "all", {"body", "face", "all"}
+                    );
+                    if (target == "body" || target == "all")
+                        engine.unload_body();
+                    if (target == "face" || target == "all")
+                        engine.unload_face();
+
+                    emit({
+                        {"id", id},
+                        {"ok", true},
+                        {"op", "unloaded"},
+                        {"target", target},
+                        {"body_loaded", engine.body_loaded()},
+                        {"face_loaded", engine.face_loaded()},
                     });
                     continue;
                 }
@@ -1057,6 +1146,8 @@ namespace app
                     nlohmann::json response;
                     response["id"] = id;
                     response["ok"] = true;
+                    response["body_loaded"] = engine.body_loaded();
+                    response["face_loaded"] = engine.face_loaded();
                     response["result"] = outcome.document;
                     response["timing_ms"] = {
                         {"image_load", outcome.timings.image_load_ms},
@@ -1128,6 +1219,8 @@ namespace app
                 nlohmann::json response;
                 response["id"] = id;
                 response["ok"] = true;
+                response["body_loaded"] = engine.body_loaded();
+                response["face_loaded"] = engine.face_loaded();
                 response["result"] = outcome.output;
                 response["pose"] = outcome.pose;
                 response["timing_ms"] = timings_to_json(outcome.timings);

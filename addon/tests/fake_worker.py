@@ -2,9 +2,10 @@
 """Fake ``sam3d-cli --worker`` used by the extension logic tests.
 
 It speaks the same JSON-lines protocol
-(ready, ping, preload, infer, face, shutdown) so the WorkerHandle can be
-tested without the model bundle.  Behaviour is selected with environment
-variables:
+(ready, ping, preload, unload, infer, face, shutdown), tracks which models are
+resident and reports ``body_loaded`` / ``face_loaded`` like the real worker,
+so the WorkerHandle can be tested without the model bundle.  Behaviour is
+selected with environment variables:
 
     FAKE_WORKER_MODE    normal | die_once | hang_once | no_preload | no_face
                         | unsupported | pipeline
@@ -106,8 +107,34 @@ def main() -> int:
         sys.stderr.write("sam3d-cli: Unknown command: --worker\n")
         return 1
 
+    # Which models are resident, mirroring the real worker's tracking.
+    loaded = {"body": False, "face": False}
+
+    def status() -> dict:
+        return {"body_loaded": loaded["body"], "face_loaded": loaded["face"]}
+
+    def invalid_target(request_id, target: str):
+        _emit(
+            {
+                "id": request_id,
+                "ok": False,
+                "error": {
+                    "type": "RuntimeError",
+                    "message": "unknown target: " + target,
+                },
+            }
+        )
+
     _log_start()
-    _emit({"ok": True, "op": "ready", "provider": "CPU", "cold_load_ms": 1.0})
+    _emit(
+        {
+            "ok": True,
+            "op": "ready",
+            "provider": "CPU",
+            "cold_load_ms": 1.0,
+            **status(),
+        }
+    )
 
     if MODE == "pipeline":
         return _run_pipelined()
@@ -125,7 +152,7 @@ def main() -> int:
         op = request.get("op")
 
         if op == "ping":
-            _emit({"id": request_id, "ok": True, "op": "pong"})
+            _emit({"id": request_id, "ok": True, "op": "pong", **status()})
         elif op == "shutdown":
             _emit({"id": request_id, "ok": True, "op": "bye"})
             return 0
@@ -142,13 +169,41 @@ def main() -> int:
                     }
                 )
                 continue
+            target = request.get("target", "body")
+            if target not in ("body", "face", "both"):
+                invalid_target(request_id, target)
+                continue
+            if target in ("body", "both"):
+                loaded["body"] = True
+            if target in ("face", "both"):
+                loaded["face"] = True
             _emit(
                 {
                     "id": request_id,
                     "ok": True,
                     "op": "preloaded",
+                    "target": target,
                     "provider": "CPU",
                     "cold_load_ms": 42.0,
+                    **status(),
+                }
+            )
+        elif op == "unload":
+            target = request.get("target", "all")
+            if target not in ("body", "face", "all"):
+                invalid_target(request_id, target)
+                continue
+            if target in ("body", "all"):
+                loaded["body"] = False
+            if target in ("face", "all"):
+                loaded["face"] = False
+            _emit(
+                {
+                    "id": request_id,
+                    "ok": True,
+                    "op": "unloaded",
+                    "target": target,
+                    **status(),
                 }
             )
         elif op == "infer":
@@ -158,6 +213,7 @@ def main() -> int:
             if MODE == "hang_once" and not _has_marker():
                 _touch_marker()
                 time.sleep(3600)  # hang mid-request; the client must time out
+            loaded["body"] = True
             _emit(
                 {
                     "id": request_id,
@@ -165,6 +221,7 @@ def main() -> int:
                     "result": {"batch_size": 1, "active_provider": "CPU"},
                     "pose": {"people": [{"root": []}]},
                     "timing_ms": {"total": 12.5, "backbone": 7.0, "mhr_fwd": 1.0},
+                    **status(),
                 }
             )
         elif op == "face":
@@ -181,6 +238,7 @@ def main() -> int:
                     }
                 )
                 continue
+            loaded["face"] = True
             _emit(
                 {
                     "id": request_id,
@@ -207,6 +265,7 @@ def main() -> int:
                         "infer": 2.0,
                         "total": 3.0,
                     },
+                    **status(),
                 }
             )
         else:

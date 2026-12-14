@@ -331,6 +331,10 @@ class WorkerHandle:
         self._unsupported = False
         self._cancel_generation = 0
         self._loading = False
+        # Which models the worker currently keeps resident, as reported by the
+        # protocol's ``body_loaded`` / ``face_loaded`` flags.
+        self._body_loaded = False
+        self._face_loaded = False
 
     # -- state -------------------------------------------------------------
 
@@ -338,6 +342,18 @@ class WorkerHandle:
     def running(self) -> bool:
         with self._lock:
             return self._proc is not None and self._proc.poll() is None
+
+    @property
+    def body_loaded(self) -> bool:
+        """True while the body (ViT-H) session is resident in the worker."""
+        with self._lock:
+            return self._body_loaded
+
+    @property
+    def face_loaded(self) -> bool:
+        """True while the face landmarker sessions are resident in the worker."""
+        with self._lock:
+            return self._face_loaded
 
     @property
     def cold_load_ms(self) -> float:
@@ -367,12 +383,12 @@ class WorkerHandle:
             return "Loading..."
         return "Loaded" if self.running else "Unloaded"
 
-    def load(self, settings: WorkerSettings) -> float:
-        """Start the worker and preload the models without running inference.
+    def load(self, settings: WorkerSettings, target: str = "body") -> float:
+        """Start the worker and preload the chosen models without inference.
 
-        The worker starts with nothing loaded; the ``preload`` op loads the
-        body model (and the face sessions when the worker was configured for
-        them) and reports how long it took, which the Engine panel shows.
+        ``target`` is ``"body"``, ``"face"`` or ``"both"``.  Whatever is
+        already resident is kept, only the requested models are loaded, and
+        the method returns how long the load took for the Engine panel.
         """
         with self._lock:
             if self._loading:
@@ -381,7 +397,9 @@ class WorkerHandle:
         try:
             self._ensure_running(settings)
             try:
-                response = self._request({"op": "preload"}, settings.timeout)
+                response = self._request(
+                    {"op": "preload", "target": target}, settings.timeout
+                )
             except _WorkerFailure as exc:
                 self._kill()
                 raise Sam3dError("model preload failed: " + str(exc)) from exc
@@ -391,6 +409,11 @@ class WorkerHandle:
                 # A binary from before the preload op loaded its models as
                 # part of ``--worker`` startup, so starting it was enough.
                 if "unknown op" in message:
+                    with self._lock:
+                        if target in ("body", "both"):
+                            self._body_loaded = True
+                        if target in ("face", "both") and settings.face:
+                            self._face_loaded = True
                     return self._cold_load_ms
                 raise Sam3dError(message)
 
@@ -499,6 +522,8 @@ class WorkerHandle:
             self._lines = lines
             self._stderr = stderr_lines
             self._stderr_thread = stderr_thread
+            self._body_loaded = False
+            self._face_loaded = False
 
         try:
             cold_ms = self._wait_ready(settings, lines, stderr_lines, stderr_thread)
@@ -538,6 +563,7 @@ class WorkerHandle:
             )
 
         response = self._parse(line, "the ready line")
+        self._apply_status(response)
         if response.get("ok") is True and response.get("op") == "ready":
             return float(response.get("cold_load_ms") or 0.0)
         raise Sam3dError(self._error_text(response, "the worker failed to start"))
@@ -573,6 +599,47 @@ class WorkerHandle:
         with self._lock:
             if self._proc is proc:
                 self._forget_locked()
+
+    def unload(self, target: str = "all") -> None:
+        """Frees the chosen resident models without stopping the worker.
+
+        ``target`` is ``"body"``, ``"face"`` or ``"all"``.  A worker that is
+        not running has nothing to free, so its flags are cleared directly.
+        A binary that predates the ``unload`` op is stopped instead, which
+        releases the memory the old way.
+        """
+        with self._lock:
+            if self._unsupported:
+                raise WorkerUnsupported("the sam3d-cli binary does not support --worker")
+            proc = self._proc
+            settings = self._settings
+            if proc is None or proc.poll() is not None or settings is None:
+                self._clear_loaded_locked(target)
+                return
+            self._in_flight += 1
+        try:
+            try:
+                response = self._request(
+                    {"op": "unload", "target": target}, settings.timeout
+                )
+            except _WorkerFailure as exc:
+                self._kill()
+                raise Sam3dError("model unload failed: " + str(exc)) from exc
+
+            if response.get("ok") is not True:
+                message = self._error_text(response, "model unload failed")
+                if "unknown op" in message:
+                    # A binary without the unload op frees memory only by
+                    # exiting; stop it the old way.
+                    self.stop()
+                    return
+                raise Sam3dError(message)
+
+            with self._lock:
+                self._last_activity = time.monotonic()
+        finally:
+            with self._lock:
+                self._in_flight -= 1
 
     def cancel(self) -> None:
         """Drops a running request."""
@@ -634,6 +701,9 @@ class WorkerHandle:
         self._lines = None
         self._stderr = None
         self._stderr_thread = None
+        # A worker that is gone has no models resident.
+        self._body_loaded = False
+        self._face_loaded = False
 
     def unload_if_idle(self, minutes: float) -> bool:
         """Stops the worker after `minutes` idle (0 or less = keep loaded)."""
@@ -674,6 +744,23 @@ class WorkerHandle:
             return json.loads(line)
         except ValueError as exc:
             raise _WorkerFailure(f"non-JSON response for {what}: {line[:200]!r}") from exc
+
+    def _apply_status(self, response: dict) -> None:
+        """Syncs the resident-model flags from a worker response."""
+        if not isinstance(response, dict):
+            return
+        with self._lock:
+            if "body_loaded" in response:
+                self._body_loaded = bool(response["body_loaded"])
+            if "face_loaded" in response:
+                self._face_loaded = bool(response["face_loaded"])
+
+    def _clear_loaded_locked(self, target: str) -> None:
+        """Clears the flags of `target` (`self._lock` must be held)."""
+        if target in ("body", "all"):
+            self._body_loaded = False
+        if target in ("face", "all"):
+            self._face_loaded = False
 
     @staticmethod
     def _error_text(response: dict, fallback: str) -> str:
@@ -716,6 +803,7 @@ class WorkerHandle:
                 raise _WorkerFailure(
                     f"response id mismatch: {response.get('id')!r} != {request_id}"
                 )
+            self._apply_status(response)
             return response
 
     def infer(

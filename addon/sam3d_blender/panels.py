@@ -476,6 +476,26 @@ class SAM3D_PT_face_target(bpy.types.Panel):
                         draw_multiline_message(card, context, settings.face_estimate_status)
 
 
+def _draw_model_row(layout, label, target, *, loaded, running, busy) -> None:
+    """One resident-model row: name, state, and its Load/Unload button."""
+    row = layout.row(align=True)
+    row.label(text=label)
+
+    state = row.row(align=True)
+    state.alignment = "RIGHT"
+    state.label(text="Loaded" if loaded else "Unloaded")
+
+    button = row.row(align=True)
+    if loaded:
+        button.enabled = running and not busy
+        op = button.operator("sam3d.unload_worker", text="Unload", icon="CANCEL")
+        op.target = target
+    else:
+        button.enabled = not busy
+        op = button.operator("sam3d.worker_start", text="Load", icon="PLAY")
+        op.target = target
+
+
 class SAM3D_PT_engine(bpy.types.Panel):
     bl_label = "Engine"
     bl_idname = "SAM3D_PT_engine"
@@ -489,31 +509,49 @@ class SAM3D_PT_engine(bpy.types.Panel):
         layout = self.layout
         worker_box = layout.box()
         worker_box.label(text="Model Worker Status")
-        status_str = cli.WORKER.status()
-        draw_value_row(worker_box, "Worker State", status_str)
+
+        running = cli.WORKER.running
+        busy = cli.WORKER.busy
+        draw_value_row(worker_box, "Worker State", cli.WORKER.status())
         idle = cli.WORKER.idle_seconds()
         if idle is not None:
             draw_value_row(worker_box, "Idle Time", f"{idle:.0f}s")
 
-        if cli.WORKER.loading:
-            row = worker_box.row()
-            row.scale_y = BUTTON_SCALE_Y
-            row.enabled = False
-            row.operator("sam3d.worker_start", text="Loading Worker...", icon="TIME")
-        elif cli.WORKER.running:
-            draw_action_button(
-                worker_box,
-                "sam3d.worker_stop",
-                "Unload Worker",
-                icon="CANCEL",
-            )
-        else:
-            draw_action_button(
-                worker_box,
-                "sam3d.worker_start",
-                "Load Worker",
-                icon="PLAY",
-            )
+        _draw_model_row(
+            worker_box,
+            "Body (ViT-H)",
+            "BODY",
+            loaded=cli.WORKER.body_loaded,
+            running=running,
+            busy=busy,
+        )
+        _draw_model_row(
+            worker_box,
+            "Face",
+            "FACE",
+            loaded=cli.WORKER.face_loaded,
+            running=running,
+            busy=busy,
+        )
+
+        actions = worker_box.row(align=True)
+        actions.scale_y = BUTTON_SCALE_Y
+        load_both = actions.row(align=True)
+        load_both.enabled = not busy
+        load_both.operator(
+            "sam3d.worker_start", text="Load Both", icon="PLAY"
+        ).target = "BOTH"
+        unload_all = actions.row(align=True)
+        unload_all.enabled = running and not busy
+        unload_all.operator(
+            "sam3d.unload_worker", text="Unload All", icon="CANCEL"
+        ).target = "ALL"
+
+        if running:
+            stop_row = worker_box.row()
+            stop_row.scale_y = BUTTON_SCALE_Y
+            stop_row.enabled = not busy
+            stop_row.operator("sam3d.worker_stop", text="Stop Worker", icon="X")
 
         tools_box = layout.box()
         tools_box.label(text="Configuration")

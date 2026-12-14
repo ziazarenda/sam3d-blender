@@ -51,6 +51,7 @@ _CLASSES = (
     operators.SAM3D_OT_download_models,
     operators.SAM3D_OT_open_preferences,
     operators.SAM3D_OT_worker_start,
+    operators.SAM3D_OT_unload_worker,
     operators.SAM3D_OT_worker_stop,
     operators.SAM3D_OT_select_image,
     operators.SAM3D_OT_clear_image,
