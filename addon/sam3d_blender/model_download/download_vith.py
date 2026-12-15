@@ -10,6 +10,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+try:  # imported as part of the package
+    from ._common import safe_target, sha256_file
+except ImportError:  # executed directly as a script
+    from _common import safe_target, sha256_file
+
 BODY_ROLES = (
     "backbone",
     "token_initializer.body",
@@ -28,36 +33,12 @@ DEFAULT_REPO = "KitsuMate/sam-3d-body-onnx"
 DEFAULT_SUBDIR = "onnx/vith"
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while chunk := f.read(1024 * 1024):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def verify_existing(path: Path, expected_bytes: int, expected_sha256: str) -> bool:
     if not path.is_file():
         return False
     if path.stat().st_size != expected_bytes:
         return False
     return sha256_file(path).lower() == expected_sha256.lower()
-
-
-def safe_target(dest: Path, rel_path: str) -> Path:
-    """Resolves a manifest path and rejects escapes from ``dest``."""
-    candidate = Path(rel_path)
-    if candidate.is_absolute():
-        raise RuntimeError(f"manifest path must be relative: {rel_path!r}")
-    resolved_dest = dest.resolve()
-    target = (resolved_dest / candidate).resolve()
-    try:
-        target.relative_to(resolved_dest)
-    except ValueError as exc:
-        raise RuntimeError(
-            f"manifest path escapes the destination: {rel_path!r}"
-        ) from exc
-    return target
 
 
 def validate_entry(rel_path: str, expected_bytes: int, expected_sha256: str) -> None:

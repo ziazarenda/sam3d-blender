@@ -10,17 +10,14 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+try:  # imported as part of the package
+    from ._common import sha256_file
+except ImportError:  # executed directly as a script
+    from _common import sha256_file
+
 URL = "https://huggingface.co/hr16/yolox-onnx/resolve/main/yolox_s.onnx"
 EXPECTED_SHA256 = "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063"
 MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while chunk := f.read(1024 * 1024):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def run(

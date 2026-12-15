@@ -1,4 +1,5 @@
 #include "sam3d/model_manifest.hpp"
+#include "sam3d/path_safety.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -13,22 +14,6 @@ namespace sam3d
     namespace
     {
         using Json = nlohmann::json;
-
-        std::filesystem::path checked_relative_path(const std::string& value)
-        {
-            const std::filesystem::path path(value);
-
-            if (path.empty() || path.is_absolute())
-                throw std::runtime_error("Manifest path must be relative");
-
-            for (const auto& part : path)
-            {
-                if (part == "..")
-                    throw std::runtime_error("Manifest path cannot contain ..");
-            }
-
-            return path;
-        }
 
         void validate_sha256(const std::string& hash)
         {

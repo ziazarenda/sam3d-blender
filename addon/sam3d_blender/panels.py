@@ -11,9 +11,11 @@ from .ui import (
     INPUT_SCALE_Y,
     draw_action_button,
     draw_collapsible_box,
+    draw_model_row,
     draw_multiline_message,
     draw_result_card,
     draw_value_row,
+    draw_worker_toggle,
 )
 
 REFERENCE_PREVIEW_SCALE = 10.0
@@ -476,26 +478,6 @@ class SAM3D_PT_face_target(bpy.types.Panel):
                         draw_multiline_message(card, context, settings.face_estimate_status)
 
 
-def _draw_model_row(layout, label, target, *, loaded, running, busy) -> None:
-    """One resident-model row: name, state, and its Load/Unload button."""
-    row = layout.row(align=True)
-    row.label(text=label)
-
-    state = row.row(align=True)
-    state.alignment = "RIGHT"
-    state.label(text="Loaded" if loaded else "Unloaded")
-
-    button = row.row(align=True)
-    if loaded:
-        button.enabled = running and not busy
-        op = button.operator("sam3d.unload_worker", text="Unload", icon="CANCEL")
-        op.target = target
-    else:
-        button.enabled = not busy
-        op = button.operator("sam3d.worker_start", text="Load", icon="PLAY")
-        op.target = target
-
-
 class SAM3D_PT_engine(bpy.types.Panel):
     bl_label = "Engine"
     bl_idname = "SAM3D_PT_engine"
@@ -517,7 +499,7 @@ class SAM3D_PT_engine(bpy.types.Panel):
         if idle is not None:
             draw_value_row(worker_box, "Idle Time", f"{idle:.0f}s")
 
-        _draw_model_row(
+        draw_model_row(
             worker_box,
             "Body (ViT-H)",
             "BODY",
@@ -525,7 +507,7 @@ class SAM3D_PT_engine(bpy.types.Panel):
             running=running,
             busy=busy,
         )
-        _draw_model_row(
+        draw_model_row(
             worker_box,
             "Face",
             "FACE",
@@ -533,20 +515,13 @@ class SAM3D_PT_engine(bpy.types.Panel):
             running=running,
             busy=busy,
         )
-
-        # One button that flips between loading and freeing both models.
-        both_loaded = cli.WORKER.body_loaded and cli.WORKER.face_loaded
-        toggle = worker_box.row()
-        toggle.scale_y = BUTTON_SCALE_Y
-        toggle.enabled = (running and not busy) if both_loaded else (not busy)
-        if both_loaded:
-            toggle.operator(
-                "sam3d.unload_worker", text="Unload All", icon="CANCEL"
-            ).target = "ALL"
-        else:
-            toggle.operator(
-                "sam3d.worker_start", text="Load All", icon="PLAY"
-            ).target = "BOTH"
+        draw_worker_toggle(
+            worker_box,
+            body_loaded=cli.WORKER.body_loaded,
+            face_loaded=cli.WORKER.face_loaded,
+            running=running,
+            busy=busy,
+        )
 
         if running:
             stop_row = worker_box.row()

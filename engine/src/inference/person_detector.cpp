@@ -1,5 +1,6 @@
 #include "inference/person_detector.hpp"
 #include "sam3d/file_integrity.hpp"
+#include "sam3d/path_safety.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -14,25 +15,6 @@ namespace inference
 {
     namespace
     {
-        // The detector manifest names its model with a relative path; the
-        // path must not escape the manifest folder through an absolute path
-        // or a `..` component.
-        std::filesystem::path checked_relative_path(const std::string& value)
-        {
-            const std::filesystem::path path(value);
-
-            if (path.empty() || path.is_absolute())
-                throw std::runtime_error("Detector manifest path must be relative");
-
-            for (const auto& part : path)
-            {
-                if (part == "..")
-                    throw std::runtime_error("Detector manifest path cannot contain ..");
-            }
-
-            return path;
-        }
-
         float compute_iou(const PersonDetection& a, const PersonDetection& b) noexcept
         {
             const float xx1 = std::max(a.x1, b.x1);
@@ -288,8 +270,11 @@ namespace inference
         nlohmann::json root;
         f >> root;
 
-        const std::filesystem::path rel = checked_relative_path(
-            root.at("path").get<std::string>()
+        // The detector manifest names its model with a relative path; the
+        // path must not escape the manifest folder through an absolute path
+        // or a `..` component.
+        const std::filesystem::path rel = sam3d::checked_relative_path(
+            root.at("path").get<std::string>(), "Detector manifest"
         );
         config.expected_bytes = root.at("bytes").get<std::uint64_t>();
         config.expected_sha256 = root.at("sha256").get<std::string>();

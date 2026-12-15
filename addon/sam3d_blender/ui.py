@@ -89,6 +89,46 @@ def draw_value_row(layout, label: str, value):
     return row
 
 
+def draw_model_row(
+    layout, label: str, target: str, *, loaded: bool, running: bool, busy: bool
+) -> None:
+    """One resident-model row: name, state, and its Load/Unload button."""
+    row = layout.row(align=True)
+    row.label(text=label)
+
+    state = row.row(align=True)
+    state.alignment = "RIGHT"
+    state.label(text="Loaded" if loaded else "Unloaded")
+
+    button = row.row(align=True)
+    if loaded:
+        button.enabled = running and not busy
+        op = button.operator("sam3d.unload_worker", text="Unload", icon="CANCEL")
+        op.target = target
+    else:
+        button.enabled = not busy
+        op = button.operator("sam3d.worker_start", text="Load", icon="PLAY")
+        op.target = target
+
+
+def draw_worker_toggle(
+    layout, *, body_loaded: bool, face_loaded: bool, running: bool, busy: bool
+) -> None:
+    """One button that loads both models or frees both, depending on state."""
+    both_loaded = body_loaded and face_loaded
+    row = layout.row()
+    row.scale_y = BUTTON_SCALE_Y
+    row.enabled = (running and not busy) if both_loaded else (not busy)
+    if both_loaded:
+        row.operator(
+            "sam3d.unload_worker", text="Unload All", icon="CANCEL"
+        ).target = "ALL"
+    else:
+        row.operator(
+            "sam3d.worker_start", text="Load All", icon="PLAY"
+        ).target = "BOTH"
+
+
 def draw_result_card(
     layout,
     title: str,

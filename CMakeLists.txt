@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(sam3d_blender
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "Self-contained SAM 3D Body + Face pose engine for Blender"
     LANGUAGES CXX
 )

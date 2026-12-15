@@ -23,6 +23,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+try:  # imported as part of the package
+    from ._common import safe_target, sha256_file
+except ImportError:  # executed directly as a script
+    from _common import safe_target, sha256_file
+
 REPO = "thedemons/mirayu-models"
 SUBDIR = "mediapipe-face-landmarker"
 RESOLVE = "https://huggingface.co/" + REPO + "/resolve/main/" + SUBDIR + "/"
@@ -46,31 +51,6 @@ ROLES = {
     "geometry_pipeline_metadata_landmarks.binarypb": "landmark_subset_metadata",
     "LICENSE": "license",
 }
-
-
-def sha256_file(path):
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while True:
-            chunk = f.read(1024 * 1024)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def safe_target(dest, name):
-    """Resolves a bundle file name and rejects escapes from ``dest``."""
-    candidate = Path(name)
-    if candidate.is_absolute():
-        raise RuntimeError("bundle path must be relative: " + repr(name))
-    resolved_dest = Path(dest).resolve()
-    target = (resolved_dest / candidate).resolve()
-    try:
-        target.relative_to(resolved_dest)
-    except ValueError as exc:
-        raise RuntimeError("bundle path escapes the destination: " + repr(name)) from exc
-    return target
 
 
 MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024

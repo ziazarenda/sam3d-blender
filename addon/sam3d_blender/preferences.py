@@ -6,31 +6,12 @@ import bpy
 from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
 
 from . import cli
-from .ui import BUTTON_SCALE_Y, INPUT_SCALE_Y
-
-
-def _draw_model_row(layout, label, target, *, loaded, running, busy) -> None:
-    """One resident-model row: name, state, and its Load/Unload button.
-
-    Mirrors the Engine panel of the sidebar so the Runtime box of the
-    preferences offers the same per-model controls.
-    """
-    row = layout.row(align=True)
-    row.label(text=label)
-
-    state = row.row(align=True)
-    state.alignment = "RIGHT"
-    state.label(text="Loaded" if loaded else "Unloaded")
-
-    button = row.row(align=True)
-    if loaded:
-        button.enabled = running and not busy
-        op = button.operator("sam3d.unload_worker", text="Unload", icon="CANCEL")
-        op.target = target
-    else:
-        button.enabled = not busy
-        op = button.operator("sam3d.worker_start", text="Load", icon="PLAY")
-        op.target = target
+from .ui import (
+    BUTTON_SCALE_Y,
+    INPUT_SCALE_Y,
+    draw_model_row,
+    draw_worker_toggle,
+)
 
 
 class SAM3D_AP_preferences(bpy.types.AddonPreferences):
@@ -225,7 +206,7 @@ class SAM3D_AP_preferences(bpy.types.AddonPreferences):
         busy = cli.WORKER.busy
 
         runtime.separator(factor=0.4)
-        _draw_model_row(
+        draw_model_row(
             runtime,
             "Body (ViT-H)",
             "BODY",
@@ -233,7 +214,7 @@ class SAM3D_AP_preferences(bpy.types.AddonPreferences):
             running=running,
             busy=busy,
         )
-        _draw_model_row(
+        draw_model_row(
             runtime,
             "Face",
             "FACE",
@@ -241,20 +222,13 @@ class SAM3D_AP_preferences(bpy.types.AddonPreferences):
             running=running,
             busy=busy,
         )
-
-        # One button that flips between loading and freeing both models.
-        both_loaded = cli.WORKER.body_loaded and cli.WORKER.face_loaded
-        toggle = runtime.row()
-        toggle.scale_y = BUTTON_SCALE_Y
-        toggle.enabled = (running and not busy) if both_loaded else (not busy)
-        if both_loaded:
-            toggle.operator(
-                "sam3d.unload_worker", text="Unload All", icon="CANCEL"
-            ).target = "ALL"
-        else:
-            toggle.operator(
-                "sam3d.worker_start", text="Load All", icon="PLAY"
-            ).target = "BOTH"
+        draw_worker_toggle(
+            runtime,
+            body_loaded=cli.WORKER.body_loaded,
+            face_loaded=cli.WORKER.face_loaded,
+            running=running,
+            busy=busy,
+        )
 
         if running:
             stop_row = runtime.row()
