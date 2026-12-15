@@ -499,6 +499,9 @@ class SAM3D_PT_engine(bpy.types.Panel):
         if idle is not None:
             draw_value_row(worker_box, "Idle Time", f"{idle:.0f}s")
 
+        # A wider label column than the preferences: the sidebar is narrower
+        # and the model names need the room, while the state and a compact
+        # button share the rest of the row.
         draw_model_row(
             worker_box,
             "Body (ViT-H)",
@@ -506,6 +509,7 @@ class SAM3D_PT_engine(bpy.types.Panel):
             loaded=cli.WORKER.body_loaded,
             running=running,
             busy=busy,
+            factor=0.4,
         )
         draw_model_row(
             worker_box,
@@ -514,6 +518,7 @@ class SAM3D_PT_engine(bpy.types.Panel):
             loaded=cli.WORKER.face_loaded,
             running=running,
             busy=busy,
+            factor=0.4,
         )
         draw_worker_toggle(
             worker_box,

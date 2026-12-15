@@ -90,17 +90,35 @@ def draw_value_row(layout, label: str, value):
 
 
 def draw_model_row(
-    layout, label: str, target: str, *, loaded: bool, running: bool, busy: bool
+    layout,
+    label: str,
+    target: str,
+    *,
+    loaded: bool,
+    running: bool,
+    busy: bool,
+    factor: float = 0.19,
+    status_factor: float = 0.55,
 ) -> None:
-    """One resident-model row: name, state, and its Load/Unload button."""
-    row = layout.row(align=True)
-    row.label(text=label)
+    """One resident-model row: name, state, and its Load/Unload button.
 
-    state = row.row(align=True)
-    state.alignment = "RIGHT"
-    state.label(text="Loaded" if loaded else "Unloaded")
+    ``factor`` is the width of the label column: pass the ratio the surrounding
+    box uses for its other label/value rows so every row lines up (the
+    preferences use 0.19, like ``Worker:`` and ``Body models:``).  The value
+    column is split again so the state label and the button share it, which
+    keeps the button compact and leaves a clear gap between the two instead of
+    jamming them together.  The button is drawn at ``BUTTON_SCALE_Y``, the same
+    height as every other action button.
+    """
+    split = layout.split(factor=factor, align=True)
+    split.label(text=label)
 
-    button = row.row(align=True)
+    value = split.row(align=True)
+    columns = value.split(factor=status_factor, align=True)
+    columns.label(text="Loaded" if loaded else "Unloaded")
+
+    button = columns.row(align=True)
+    button.scale_y = BUTTON_SCALE_Y
     if loaded:
         button.enabled = running and not busy
         op = button.operator("sam3d.unload_worker", text="Unload", icon="CANCEL")

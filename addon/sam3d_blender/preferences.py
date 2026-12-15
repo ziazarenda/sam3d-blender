@@ -13,6 +13,10 @@ from .ui import (
     draw_worker_toggle,
 )
 
+# The width of the label column of every preferences row.  ``pref_row`` and the
+# worker model rows share it so all labels line up vertically.
+_LABEL_COLUMN = 0.19
+
 
 class SAM3D_AP_preferences(bpy.types.AddonPreferences):
     # Must be the *package* name, not this module's name: Blender keys the
@@ -124,7 +128,7 @@ class SAM3D_AP_preferences(bpy.types.AddonPreferences):
         from .ui import draw_collapsible_box, draw_multiline_message
 
         def pref_row(parent, label: str = ""):
-            split = parent.split(factor=0.19, align=True)
+            split = parent.split(factor=_LABEL_COLUMN, align=True)
             split.label(text=label)
             return split.row(align=True)
 
@@ -213,6 +217,7 @@ class SAM3D_AP_preferences(bpy.types.AddonPreferences):
             loaded=cli.WORKER.body_loaded,
             running=running,
             busy=busy,
+            factor=_LABEL_COLUMN,
         )
         draw_model_row(
             runtime,
@@ -221,6 +226,7 @@ class SAM3D_AP_preferences(bpy.types.AddonPreferences):
             loaded=cli.WORKER.face_loaded,
             running=running,
             busy=busy,
+            factor=_LABEL_COLUMN,
         )
         draw_worker_toggle(
             runtime,
