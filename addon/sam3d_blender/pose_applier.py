@@ -50,6 +50,7 @@ from __future__ import annotations
 import math
 
 import bpy
+import numpy as np
 from mathutils import Matrix, Quaternion, Vector
 
 from . import rigs
@@ -728,6 +729,19 @@ def _flatten_to_floor(
     return flattened
 
 
+def _bound_meshes(armature) -> list:
+    """The mesh objects this armature deforms through an ARMATURE modifier."""
+    return [
+        obj
+        for obj in bpy.data.objects
+        if obj.type == "MESH"
+        and any(
+            modifier.type == "ARMATURE" and modifier.object is armature
+            for modifier in obj.modifiers
+        )
+    ]
+
+
 def _lowest_z(armature) -> float | None:
     """Lowest world point of the geometry this armature deforms.
 
@@ -737,15 +751,7 @@ def _lowest_z(armature) -> float | None:
     toe bone - so it is preferred; a rig with no mesh attached falls back to
     the skeleton.
     """
-    meshes = [
-        obj
-        for obj in bpy.data.objects
-        if obj.type == "MESH"
-        and any(
-            modifier.type == "ARMATURE" and modifier.object is armature
-            for modifier in obj.modifiers
-        )
-    ]
+    meshes = _bound_meshes(armature)
     depsgraph = None
     lowest = None
     for obj in meshes:
@@ -757,7 +763,12 @@ def _lowest_z(armature) -> float | None:
         if not vertices:
             continue
         if matrix == Matrix.Identity(4):
-            value = min(vertex.co.z for vertex in vertices)
+            # ``foreach_get`` hands the whole vertex buffer over in one call;
+            # the min of the float32 z values is exact and order independent,
+            # so this matches the Python loop it replaces bit for bit.
+            coords = np.empty(len(vertices) * 3, dtype=np.float32)
+            vertices.foreach_get("co", coords)
+            value = float(coords[2::3].min())
         else:
             value = min((matrix @ vertex.co).z for vertex in vertices)
         if lowest is None or value < lowest:
@@ -903,46 +914,64 @@ def apply_pose(
     applied = 0
     previous: dict[str, Quaternion] = {}
 
-    for _pass in range(_MAX_PASSES):
-        changed = False
+    # The rotation passes only read the evaluated armature pose, but every
+    # _refresh() also re-runs the whole modifier stack of the meshes the
+    # armature deforms (skin + corrective smooth + subsurf), which dominated
+    # the apply.  Take those meshes out of the depsgraph for the passes and
+    # restore them right after; the pose bones are written exactly as before,
+    # so the result stays bit for bit identical.  Visibility is restored in a
+    # finally so an error cannot leave the scene hidden.
+    hidden_meshes = [(obj, obj.hide_viewport) for obj in _bound_meshes(armature)]
+    for obj, _previous_hidden in hidden_meshes:
+        obj.hide_viewport = True
+    try:
+        for _pass in range(_MAX_PASSES):
+            changed = False
 
-        for pb in _hierarchy_order(armature):
-            parent = pb.parent
-            rest = pb.bone.matrix_local.to_3x3()
-            parent_rest = parent.bone.matrix_local.to_3x3() if parent is not None else identity
+            for pb in _hierarchy_order(armature):
+                parent = pb.parent
+                rest = pb.bone.matrix_local.to_3x3()
+                parent_rest = parent.bone.matrix_local.to_3x3() if parent is not None else identity
 
-            entry = target_pose.get(pb.name)
-            if entry is None:
-                continue
-            delta, _source = entry
+                entry = target_pose.get(pb.name)
+                if entry is None:
+                    continue
+                delta, _source = entry
 
-            # The delta is a world frame rotation, so it goes on the left of
-            # the rest orientation.  The source rig supplies the direction
-            # the delta is relative to; the target rig keeps its own roll.
-            base = rest_matrices.get(pb.name, rest)
-            desired = delta @ base
+                # The delta is a world frame rotation, so it goes on the left of
+                # the rest orientation.  The source rig supplies the direction
+                # the delta is relative to; the target rig keeps its own roll.
+                base = rest_matrices.get(pb.name, rest)
+                desired = delta @ base
 
-            if parent is not None and pb.bone.use_inherit_rotation:
-                parent_world = _parent_world(armature, pb)
-                basis = rest.inverted() @ parent_rest @ parent_world.inverted() @ desired
-            else:
-                basis = rest.inverted() @ desired
+                if parent is not None and pb.bone.use_inherit_rotation:
+                    parent_world = _parent_world(armature, pb)
+                    basis = rest.inverted() @ parent_rest @ parent_world.inverted() @ desired
+                else:
+                    basis = rest.inverted() @ desired
 
-            rotation = basis.to_quaternion()
-            old = previous.get(pb.name)
-            if old is None or not _same_rotation(old, rotation):
-                changed = True
-            previous[pb.name] = rotation
-            pb.rotation_quaternion = rotation
+                rotation = basis.to_quaternion()
+                old = previous.get(pb.name)
+                if old is None or not _same_rotation(old, rotation):
+                    changed = True
+                previous[pb.name] = rotation
+                pb.rotation_quaternion = rotation
 
-            if _pass == 0:
-                applied += 1
+                if _pass == 0:
+                    applied += 1
 
-            # The children need the new orientation of this bone.
-            _refresh()
+                # The children need the new orientation of this bone.
+                _refresh()
 
-        if not changed:
-            break
+            if not changed:
+                break
+    finally:
+        for obj, previous_hidden in hidden_meshes:
+            obj.hide_viewport = previous_hidden
+
+    # The meshes are back in the depsgraph: evaluate the final pose (and their
+    # deformation) once before the height and floor passes read the mesh.
+    _refresh()
 
     if apply_root_height and root_translation is not None:
         _apply_root_height(armature, float(root_translation[2]))
