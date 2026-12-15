@@ -120,7 +120,7 @@ subprocess and applies the JSON result.
 3. The **Models** box lists the body models, the face models and the detector,
    each with a **Ready** or **Missing** icon.  In a bundled install the engine
    line is omitted because the bundled engine is always found first.
-4. Press **Download Missing Models** (~1.8 GB, resumable and SHA-256 verified,
+4. Press **Download Missing Models** (~1.8 GB, per-file resumable (skips already verified files) and SHA-256 verified,
    runs inside Blender with no terminal and no Pixi), or set the **Models
    folder** field to a models directory you already have.  A hand-placed face
    bundle needs its `manifest.json` beside the ONNX files so the engine can
@@ -368,7 +368,7 @@ The preset was audited against the reference rig:
 The downloaders live inside the extension
 (`addon/sam3d_blender/model_download/`) so the download button can run them
 without a checkout.  They are standard library only, SHA-256 verified and
-resumable, and they keep their command line interface:
+per-file resumable, and they keep their command line interface:
 
 ```fish
 pixi run download-detector   # models/detectors/yolox_s.onnx
