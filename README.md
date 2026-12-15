@@ -82,8 +82,8 @@ Artifacts (each validated with `blender --command extension validate`):
 
 | Zip | Contents |
 |---|---|
-| `dist/sam3d_blender-<v>-cpu.zip` | engine + 59 shared libraries, ~23 MB |
-| `dist/sam3d_blender-<v>-cuda.zip` | the same + ONNX Runtime CUDA EP, cuBLAS, cuDNN, nvRTC, ~1.6 GB |
+| `dist/sam3d_blender-0.2.0-cpu.zip` | engine + 59 shared libraries, ~23 MB |
+| `dist/sam3d_blender-0.2.0-cuda.zip` | the same + ONNX Runtime CUDA EP, cuBLAS, cuDNN, nvRTC, ~1.6 GB |
 
 The packaging script:
 
@@ -115,7 +115,10 @@ subprocess and applies the JSON result.
    line is omitted because the bundled engine is always found first.
 4. Press **Download Missing Models** (~1.8 GB, resumable and SHA-256 verified,
    runs inside Blender with no terminal and no Pixi), or set the **Models
-   folder** field to a models directory you already have.
+   folder** field to a models directory you already have.  A hand-placed face
+   bundle needs its `manifest.json` beside the ONNX files so the engine can
+   verify them. Pass `--no-verify` (or turn off **Verify model hashes on every
+   run**) to skip that check when no manifest is available.
 
 The preferences page is the single place to look:
 
@@ -126,9 +129,11 @@ The preferences page is the single place to look:
 * **Runtime**: the **Execution provider** (*Auto* by default, which probes
   `--providers` and looks for an NVIDIA GPU, so a CPU zip on a GPU-less
   machine and a CUDA zip on a GPU machine both work without configuration)
-  and the **Worker** row that shows whether the models are still resident
-  (*Loaded*) or were released (*Unloaded*).  The button next to it loads or
-  unloads the models.
+  and the **Worker** row that shows whether the worker is *Loaded* or
+  *Unloaded*.  A **Body (ViT-H)** and a **Face** row each report whether that
+  model is resident and carry a **Load**/**Unload** button, with a **Load
+  All**/**Unload All** toggle below them.  The face sessions load lazily on
+  the first face request, so a face-only run never touches the ViT-H model.
 * **▸ Advanced / Developer**: a collapsed section with the settings that only
   matter during development.  It holds the **Repository root** of a developer
   checkout, the **Binary** (*Automatic* by default, which prefers the bundled
@@ -208,8 +213,10 @@ The sidebar keeps a fixed order:
    * **Face Target** (closed by default): the mesh picker, the collapsible
      **Shape Key Map**, the ARKit coefficient count, target warnings, **Apply
      Face**, **Reset Face** and the **Last Face Result** card.
-4. **Engine** (closed by default): the model worker status with **Load
-   Worker** and **Unload Worker**, and the **Preferences** shortcut.
+4. **Engine** (closed by default): the model worker status with per-model
+   **Body (ViT-H)** and **Face** rows (**Load**/**Unload**), a **Load
+   All**/**Unload All** toggle and **Stop Worker**, plus the **Preferences**
+   shortcut.
 
 Bone names are translated through a rig preset: **Rigify (FK)** (the default)
 or **Custom map** (a JSON object).  Shape key names are matched by name and
@@ -373,7 +380,7 @@ pixi run download-full       # models/sam3d-body-vith/ (body + hands)
 ## Tests
 
 ```fish
-pixi run test          # 25 ctest suites: engine, CLI and extension
+pixi run test          # 26 ctest suites: engine, CLI and extension
 pixi run test-extension   # rig presets, retargeting maths, image filters and the worker protocol
 pixi run test-blender     # pose and face application, previews, panels, operators and preferences in Blender
 python3 addon/tests/test_packaged_extension.py   # the built zip (skips if none)
