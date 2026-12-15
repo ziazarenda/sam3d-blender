@@ -534,20 +534,19 @@ class SAM3D_PT_engine(bpy.types.Panel):
             busy=busy,
         )
 
-        actions = worker_box.row(align=False)
-        actions.scale_y = BUTTON_SCALE_Y
-        load_both = actions.row(align=False)
-        load_both.enabled = not busy
-        load_both.operator(
-            "sam3d.worker_start", text="Load Both", icon="PLAY"
-        ).target = "BOTH"
-        # A small gap so Unload All cannot be hit by mistake next to Load Both.
-        actions.separator(factor=0.5)
-        unload_all = actions.row(align=False)
-        unload_all.enabled = running and not busy
-        unload_all.operator(
-            "sam3d.unload_worker", text="Unload All", icon="CANCEL"
-        ).target = "ALL"
+        # One button that flips between loading and freeing both models.
+        both_loaded = cli.WORKER.body_loaded and cli.WORKER.face_loaded
+        toggle = worker_box.row()
+        toggle.scale_y = BUTTON_SCALE_Y
+        toggle.enabled = (running and not busy) if both_loaded else (not busy)
+        if both_loaded:
+            toggle.operator(
+                "sam3d.unload_worker", text="Unload All", icon="CANCEL"
+            ).target = "ALL"
+        else:
+            toggle.operator(
+                "sam3d.worker_start", text="Load All", icon="PLAY"
+            ).target = "BOTH"
 
         if running:
             stop_row = worker_box.row()
