@@ -32,6 +32,11 @@ import importlib.util
 REPO = pathlib.Path(__file__).resolve().parents[2]
 DIST = REPO / "dist"
 
+# The leak markers must be exactly the ones the packager scrubs, so they are
+# derived from the same helper rather than hardcoded to this machine.
+sys.path.insert(0, str(REPO / "tools"))
+import package_extension  # noqa: E402 - after REPO is known
+
 FAILURES: list[str] = []
 
 
@@ -92,7 +97,7 @@ def main() -> int:
                 if not path.is_file():
                     continue
                 data = path.read_bytes()
-                for marker in (str(REPO).encode(), b"/run/media/daniel", b"/home/daniel"):
+                for marker in package_extension.local_path_markers():
                     if marker in data:
                         leaks.append(
                             f"{path.relative_to(root)}: "

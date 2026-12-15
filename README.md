@@ -69,6 +69,13 @@ Run `sam3d-cli --help` for the full option list.
 
 ## Blender extension
 
+The extension needs **Blender 4.2 or newer** and is validated on **Blender
+5.3**.  The packaging script and the portable zips it builds target **Linux
+only**: the staged engine carries an ELF `$ORIGIN` RPATH and the zip ships the
+whole `.so` closure.  On Windows and macOS, build and run the engine and the
+extension from source with Pixi and CMake instead (`pixi run configure` then
+`pixi run build`, then load `addon/sam3d_blender` as a source add-on).
+
 ```fish
 pixi run configure-portable && pixi run build-portable            # CPU engine
 pixi run -e cuda configure-portable-cuda && pixi run -e cuda build-portable-cuda   # GPU engine
@@ -91,7 +98,7 @@ The packaging script:
    stale binary whose `--help` has no `--worker`.
 2. rewrites the staged binary's RPATH to exactly `$ORIGIN` and scrubs the
    checkout path from bundled libraries (the Pixi/conda GCC driver always
-   appends `$CONDA_PREFIX/lib`), so the zip runs on any machine.
+   appends `$CONDA_PREFIX/lib`), so the zip runs on any Linux machine.
 3. copies the recursive `ldd` closure into `sam3d_blender/bin/`, plus, for the
    CUDA variant, the libraries ONNX Runtime `dlopen()`s and which `ldd` never
    lists (`libonnxruntime_providers_cuda.so`, cuBLAS, cuDNN, nvRTC).

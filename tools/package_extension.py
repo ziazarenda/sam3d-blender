@@ -17,6 +17,13 @@ needs into ``sam3d_blender/bin/`` and verifies the result runs in a pristine
 environment (no Pixi, no LD_LIBRARY_PATH), so an artist can install the zip
 into Blender and go.
 
+The script and the self-contained portable zip it produces target **Linux
+only**: the staged binary carries an ELF ``$ORIGIN`` RPATH and the bundle
+ships the whole ``.so`` closure.  Windows and macOS build and run the engine
+and the extension from source with Pixi/CMake instead (``pixi run configure``
+and ``pixi run build``).  Running this script on another platform fails early
+with a clear message.
+
 Usage:
     pixi run package-extension                  # CPU + CUDA zips (if built)
     pixi run package-extension -- --variant cpu
@@ -24,15 +31,17 @@ Usage:
     pixi run package-extension -- --no-blender-build
 
 Requirements:
+    * Linux (the ELF $ORIGIN RPATH and the .so closure are Linux specific)
     * a portable build tree:  pixi run build-portable   (or build-portable-cuda)
       configured with -DSAM3D_PORTABLE=ON so the binary carries an $ORIGIN RPATH
-    * Blender 5.x on PATH for `blender --command extension build|validate`
+    * Blender 4.2+ on PATH for `blender --command extension build|validate`
       (falls back to plain zipfile with a warning when Blender is missing)
 """
 
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import pathlib
@@ -251,6 +260,77 @@ def _neutral_prefix(length: int) -> bytes:
     return (prefix + b"/" * max(0, length - len(prefix)))[:length]
 
 
+# A local path marker must have at least this many components: "/" and
+# "/home" alone are too generic and would match unrelated bytes in every
+# bundled library.
+_MIN_MARKER_PARTS = 2
+
+# Prefixes that are never a useful marker on their own.
+_GENERIC_MARKERS = frozenset(
+    {
+        "/",
+        "/home",
+        "/Users",
+        "/run",
+        "/media",
+        "/mnt",
+        "/run/media",
+        "/opt",
+        "/tmp",
+        "/var",
+    }
+)
+
+
+def _username() -> str:
+    try:
+        return getpass.getuser()
+    except Exception:  # noqa: BLE001 - a broken passwd entry must not crash
+        return ""
+
+
+def _home() -> str:
+    try:
+        return str(pathlib.Path.home())
+    except Exception:  # noqa: BLE001 - HOME is not set on every build machine
+        return ""
+
+
+def local_path_markers() -> list[bytes]:
+    """Absolute path prefixes that must never survive into a release bundle.
+
+    The checkout path (``ROOT``) is the primary marker, but the user prefix
+    above it leaks too: a bundled library can embed ``/home/<user>`` or a
+    removable mount such as ``/run/media/<user>`` even when the full checkout
+    path was scrubbed.  Every marker is derived from this machine (``ROOT``,
+    ``Path.home()``, ``getpass.getuser()`` and the ancestors of ``ROOT``), so
+    nothing is hardcoded, and short or generic prefixes are rejected so an
+    unrelated file is never rewritten.  ``SAM3D_LEAK_MARKERS`` (an
+    ``os.pathsep`` separated list) adds extra markers for unusual setups.
+    """
+    user = _username()
+    candidates = {str(ROOT), _home()}
+
+    if user:
+        for ancestor in ROOT.parents:
+            if ancestor.name == user:
+                candidates.add(str(ancestor))
+
+    for extra in os.environ.get("SAM3D_LEAK_MARKERS", "").split(os.pathsep):
+        extra = extra.strip()
+        if extra:
+            candidates.add(extra)
+
+    markers = set()
+    for candidate in candidates:
+        if not candidate or candidate in _GENERIC_MARKERS:
+            continue
+        if len(pathlib.PurePosixPath(candidate).parts) < _MIN_MARKER_PARTS:
+            continue
+        markers.add(candidate.encode())
+    return sorted(markers)
+
+
 def scrub_local_paths(root: pathlib.Path) -> list[str]:
     """Removes this checkout's absolute path from every staged file.
 
@@ -258,7 +338,7 @@ def scrub_local_paths(root: pathlib.Path) -> list[str]:
     (OpenSSL config dirs, assert include paths).  Replace the prefix with a
     same-length neutral path so offsets and string terminators stay intact.
     """
-    markers = [str(ROOT).encode(), b"/run/media/daniel", b"/home/daniel"]
+    markers = local_path_markers()
     replacements = [(marker, _neutral_prefix(len(marker))) for marker in markers]
     changed: list[str] = []
     for path in sorted(root.rglob("*")):
@@ -276,7 +356,7 @@ def scrub_local_paths(root: pathlib.Path) -> list[str]:
 
 
 def assert_no_local_paths(root: pathlib.Path) -> None:
-    markers = (str(ROOT).encode(), b"/run/media/daniel", b"/home/daniel")
+    markers = tuple(local_path_markers())
     hits: list[str] = []
     for path in sorted(root.rglob("*")):
         if not path.is_file():
@@ -635,6 +715,15 @@ def validate_zip(archive: pathlib.Path) -> None:
 
 
 def package(args: argparse.Namespace) -> int:
+    if sys.platform != "linux":
+        raise SystemExit(
+            "tools/package_extension.py produces the self-contained Linux "
+            f"bundle only (detected platform: {sys.platform}).\n"
+            "The bundle relies on an ELF $ORIGIN RPATH and a Linux .so "
+            "closure.  On Windows and macOS, build and run the engine and "
+            "the extension from source with Pixi/CMake (`pixi run configure` "
+            "and `pixi run build`)."
+        )
     if not MANIFEST.is_file():
         raise SystemExit(f"Missing {MANIFEST}")
 
