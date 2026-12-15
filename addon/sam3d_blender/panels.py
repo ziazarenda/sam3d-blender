@@ -509,7 +509,8 @@ class SAM3D_PT_engine(bpy.types.Panel):
             loaded=cli.WORKER.body_loaded,
             running=running,
             busy=busy,
-            factor=0.4,
+            factor=0.45,
+            show_status=False,
         )
         draw_model_row(
             worker_box,
@@ -518,7 +519,8 @@ class SAM3D_PT_engine(bpy.types.Panel):
             loaded=cli.WORKER.face_loaded,
             running=running,
             busy=busy,
-            factor=0.4,
+            factor=0.45,
+            show_status=False,
         )
         draw_worker_toggle(
             worker_box,

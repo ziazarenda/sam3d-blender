@@ -218,6 +218,7 @@ class SAM3D_AP_preferences(bpy.types.AddonPreferences):
             running=running,
             busy=busy,
             factor=_LABEL_COLUMN,
+            status_factor=0.12,
         )
         draw_model_row(
             runtime,
@@ -227,6 +228,7 @@ class SAM3D_AP_preferences(bpy.types.AddonPreferences):
             running=running,
             busy=busy,
             factor=_LABEL_COLUMN,
+            status_factor=0.12,
         )
         draw_worker_toggle(
             runtime,
