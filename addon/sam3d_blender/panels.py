@@ -534,14 +534,16 @@ class SAM3D_PT_engine(bpy.types.Panel):
             busy=busy,
         )
 
-        actions = worker_box.row(align=True)
+        actions = worker_box.row(align=False)
         actions.scale_y = BUTTON_SCALE_Y
-        load_both = actions.row(align=True)
+        load_both = actions.row(align=False)
         load_both.enabled = not busy
         load_both.operator(
             "sam3d.worker_start", text="Load Both", icon="PLAY"
         ).target = "BOTH"
-        unload_all = actions.row(align=True)
+        # A small gap so Unload All cannot be hit by mistake next to Load Both.
+        actions.separator(factor=0.5)
+        unload_all = actions.row(align=False)
         unload_all.enabled = running and not busy
         unload_all.operator(
             "sam3d.unload_worker", text="Unload All", icon="CANCEL"

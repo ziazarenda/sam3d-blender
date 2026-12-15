@@ -9,6 +9,30 @@ from . import cli
 from .ui import BUTTON_SCALE_Y, INPUT_SCALE_Y
 
 
+def _draw_model_row(layout, label, target, *, loaded, running, busy) -> None:
+    """One resident-model row: name, state, and its Load/Unload button.
+
+    Mirrors the Engine panel of the sidebar so the Runtime box of the
+    preferences offers the same per-model controls.
+    """
+    row = layout.row(align=True)
+    row.label(text=label)
+
+    state = row.row(align=True)
+    state.alignment = "RIGHT"
+    state.label(text="Loaded" if loaded else "Unloaded")
+
+    button = row.row(align=True)
+    if loaded:
+        button.enabled = running and not busy
+        op = button.operator("sam3d.unload_worker", text="Unload", icon="CANCEL")
+        op.target = target
+    else:
+        button.enabled = not busy
+        op = button.operator("sam3d.worker_start", text="Load", icon="PLAY")
+        op.target = target
+
+
 class SAM3D_AP_preferences(bpy.types.AddonPreferences):
     # Must be the *package* name, not this module's name: Blender keys the
     # add-on entry by the package ("sam3d_blender" when loaded from the
@@ -197,16 +221,47 @@ class SAM3D_AP_preferences(bpy.types.AddonPreferences):
         hint.enabled = False
         hint.label(text="(keeps models loaded in memory between runs)")
 
+        running = cli.WORKER.running
+        busy = cli.WORKER.busy
+
         runtime.separator(factor=0.4)
-        btn_row = runtime.row()
-        btn_row.scale_y = BUTTON_SCALE_Y
-        if cli.WORKER.loading:
-            btn_row.enabled = False
-            btn_row.operator("sam3d.worker_start", text="Loading Model...", icon="TIME")
-        elif cli.WORKER.running:
-            btn_row.operator("sam3d.worker_stop", text="Unload Model", icon="CANCEL")
-        else:
-            btn_row.operator("sam3d.worker_start", text="Load Model", icon="PLAY")
+        _draw_model_row(
+            runtime,
+            "Body (ViT-H)",
+            "BODY",
+            loaded=cli.WORKER.body_loaded,
+            running=running,
+            busy=busy,
+        )
+        _draw_model_row(
+            runtime,
+            "Face",
+            "FACE",
+            loaded=cli.WORKER.face_loaded,
+            running=running,
+            busy=busy,
+        )
+
+        actions = runtime.row(align=False)
+        actions.scale_y = BUTTON_SCALE_Y
+        load_both = actions.row(align=False)
+        load_both.enabled = not busy
+        load_both.operator(
+            "sam3d.worker_start", text="Load Both", icon="PLAY"
+        ).target = "BOTH"
+        # A small gap so Unload All cannot be hit by mistake next to Load Both.
+        actions.separator(factor=0.5)
+        unload_all = actions.row(align=False)
+        unload_all.enabled = running and not busy
+        unload_all.operator(
+            "sam3d.unload_worker", text="Unload All", icon="CANCEL"
+        ).target = "ALL"
+
+        if running:
+            stop_row = runtime.row()
+            stop_row.scale_y = BUTTON_SCALE_Y
+            stop_row.enabled = not busy
+            stop_row.operator("sam3d.worker_stop", text="Stop Worker", icon="X")
 
         # 3. Problems
         for problem in problems:
